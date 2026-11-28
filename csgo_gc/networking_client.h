@@ -27,15 +27,16 @@ private:
     bool HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message);
     EResult SendRaw(const void *data, uint32_t size);
     void ClearPending();
-    void RequestResync();
+    void RequestResync(const char *reason);
     void Pump(std::chrono::steady_clock::time_point now);
 
     ISteamNetworkingMessages *m_networkingMessages;
     uint64_t m_serverSteamId{};
+    uint64_t m_transportGeneration{};
     uint64_t m_generation{};
-    InventorySync::SyncId m_syncId;
+    InventorySync::SyncId m_cacheSyncId;
     std::unordered_set<uint64_t> m_retiredInstances;
-    uint64_t m_revision{};
+    uint64_t m_cacheRevision{};
     std::queue<std::vector<uint8_t>> m_pending;
     size_t m_pendingBytes{};
     std::vector<uint8_t> m_inFlight;

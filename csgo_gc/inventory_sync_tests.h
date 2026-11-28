@@ -79,7 +79,7 @@ struct Fixture
     {
         const auto size = static_cast<uint32_t>(payload.size());
         if (!server.HandleIncomingMessage(ClientId, payload.data(), size)) return false;
-        auto events = ValidateServerPayload(serverGC, ClientId, server.Generation(ClientId), payload.data(), size);
+        auto events = ValidateServerPayload(serverGC, ClientId, server.CacheGeneration(ClientId), payload.data(), size);
         if (!events) return std::nullopt;
         bool accepted = false;
         for (const auto &event : *events)
@@ -278,7 +278,7 @@ static bool LegacyDeltasWaitForSnapshotCommit()
     {
         const auto size = static_cast<uint32_t>(payload.size());
         if (!fixture.server.HandleIncomingMessage(ClientId, payload.data(), size)) return false;
-        fixture.serverGC.PostToGC(GCEvent::NetMessage, ClientId, payload.data(), size, fixture.server.Generation(ClientId));
+        fixture.serverGC.PostToGC(GCEvent::NetMessage, ClientId, payload.data(), size, fixture.server.CacheGeneration(ClientId));
         return true;
     };
     if (enqueue(first)) return false; // no snapshot has even arrived yet
@@ -305,7 +305,7 @@ static bool MusicKitStateUsesTheBoundSessionAndCommitOrder()
     if (!fixture.clientWire.sentPayloads.empty()) return false;
     fixture.Connect(fixture.serverWire.sentPayloads.front());
     fixture.DrainClient();
-    const auto generation = fixture.server.Generation(ClientId);
+    const auto generation = fixture.server.CacheGeneration(ClientId);
     if (fixture.clientWire.sentPayloads.size() != 1 || !fixture.Deliver(fixture.clientWire.sentPayloads.front())) return false;
     fixture.Status(fixture.serverWire.sentPayloads.back());
     if (fixture.clientWire.sentPayloads.size() != 2) return false;
@@ -360,7 +360,7 @@ static bool MusicKitStateUsesTheBoundSessionAndCommitOrder()
                 return;
             }
             legacy.serverGC.PostToGC(GCEvent::NetMessage, ClientId, payload->data(), size,
-                legacy.server.Generation(ClientId));
+                legacy.server.CacheGeneration(ClientId));
         }
     });
     if (!events || !admitted) return false;
@@ -369,7 +369,7 @@ static bool MusicKitStateUsesTheBoundSessionAndCommitOrder()
         if (event.type == static_cast<int>(HostEvent::ValidatedNetMessage))
             legacy.server.DeliverValidatedEvent(event, [&](uint32_t, std::vector<uint8_t> &&payload)
                 { commits.push_back(std::move(payload)); });
-    return fixture.server.Generation(ClientId) == generation && commits == std::vector{ delta, direct, clear };
+    return fixture.server.CacheGeneration(ClientId) == generation && commits == std::vector{ delta, direct, clear };
 }
 
 static bool SessionGenerationsRejectStaleWork()
@@ -380,7 +380,7 @@ static bool SessionGenerationsRejectStaleWork()
     fixture.DrainClient();
     auto oldRoute = fixture.route;
     auto full = fixture.clientWire.sentPayloads.front();
-    const auto oldGeneration = fixture.server.Generation(ClientId);
+    const auto oldGeneration = fixture.server.CacheGeneration(ClientId);
     auto validated = ValidateServerPayload(fixture.serverGC, ClientId, oldGeneration,
         full.data(), static_cast<uint32_t>(full.size()));
     if (!validated) return false;
@@ -419,7 +419,7 @@ static bool ResyncRebuildsSnapshotAndBoundsPendingWork()
     auto oldId = ConnectId(fixture.serverWire.sentPayloads.front());
     if (!fixture.Deliver(fixture.clientWire.sentPayloads.front())) return false;
     fixture.Status(fixture.serverWire.sentPayloads.back());
-    fixture.client.HandleSessionFailed(ServerId);
+    fixture.Status(Bytes(InventorySync::BuildStatus({ oldId, 0, false })));
     fixture.client.Update(&fixture.clientGC);
     auto request = fixture.clientWire.sentPayloads.back();
     GCMessageRead reader{ 0, request.data(), static_cast<uint32_t>(request.size()) };
@@ -485,13 +485,94 @@ static bool AuthAndStatusesStayBoundToTheCurrentPeer()
         && oldId != newId;
 }
 
+static bool TransportReconnectPreservesCacheBaseline()
+{
+    Fixture fixture;
+    fixture.Connect(fixture.serverWire.sentPayloads.front());
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.empty() || !fixture.Deliver(fixture.clientWire.sentPayloads.back())) return false;
+    fixture.Status(fixture.serverWire.sentPayloads.back());
+
+    const auto cacheId = fixture.server.CacheSyncId(ClientId);
+    const auto transportGeneration = fixture.server.TransportGeneration(ClientId);
+    fixture.Queue(Delta());
+    const auto unacknowledged = fixture.clientWire.sentPayloads.back();
+    if (!fixture.Deliver(unacknowledged)) return false; // drop the ACK for revision 2
+    const auto nextDelta = Delta(2);
+    fixture.Queue(nextDelta);
+    const auto sentBeforeFailure = fixture.clientWire.sentPayloads.size();
+    const auto deliveredBeforeFailure = fixture.delivered.size();
+
+    fixture.client.HandleSessionFailed(ServerId);
+    fixture.server.HandleSessionFailed(ClientId);
+    const auto now = std::chrono::steady_clock::now();
+    fixture.serverWire.queuedSendResults = { k_EResultNoConnection };
+    const auto serverSends = fixture.serverWire.sentPayloads.size();
+    fixture.server.Update(now);
+    if (fixture.serverWire.sentPayloads.size() != serverSends + 1) return false;
+    fixture.server.Update(now + std::chrono::seconds{ 3 });
+    if (fixture.serverWire.sentPayloads.size() != serverSends + 2) return false;
+    const auto reconnect = fixture.serverWire.sentPayloads.back();
+    if (ConnectId(reconnect) != cacheId || fixture.server.CacheSyncId(ClientId) != cacheId
+        || !fixture.server.CacheReady(ClientId) || fixture.server.CacheRevision(ClientId) != 2
+        || fixture.server.TransportGeneration(ClientId) == transportGeneration
+        || fixture.serverWire.closedSteamIds != std::vector<uint64_t>{ ClientId }) return false;
+
+    fixture.Connect(reconnect);
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.size() != sentBeforeFailure + 1
+        || fixture.clientWire.sentPayloads.back() != unacknowledged
+        || !fixture.Rejects(unacknowledged) || fixture.delivered.size() != deliveredBeforeFailure) return false;
+
+    fixture.Status(fixture.serverWire.sentPayloads.back());
+    if (fixture.clientWire.sentPayloads.size() != sentBeforeFailure + 2) return false;
+    const auto &continued = fixture.clientWire.sentPayloads.back();
+    GCMessageRead reader{ 0, continued.data(), static_cast<uint32_t>(continued.size()) };
+    InventorySync::Batch batch;
+    return InventorySync::ReadBatch(reader, batch) && batch.id == cacheId && !batch.full
+        && batch.baseRevision == 2 && batch.revision == 3 && fixture.Deliver(continued)
+        && fixture.delivered.back() == nextDelta && fixture.server.CacheRevision(ClientId) == 3;
+}
+
+static bool CacheResetRequiresNewFullBaseline()
+{
+    Fixture fixture;
+    fixture.Connect(fixture.serverWire.sentPayloads.front());
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.empty() || !fixture.Deliver(fixture.clientWire.sentPayloads.back())) return false;
+    fixture.Status(fixture.serverWire.sentPayloads.back());
+
+    const auto oldId = fixture.server.CacheSyncId(ClientId);
+    const auto transportGeneration = fixture.server.TransportGeneration(ClientId);
+    const auto oldSnapshot = fixture.clientWire.sentPayloads.back();
+    fixture.server.ResetSOCache(ClientId);
+    if (fixture.server.CacheReady(ClientId) || fixture.server.CacheRevision(ClientId) != 0
+        || fixture.server.CacheSyncId(ClientId) == oldId || !fixture.Rejects(oldSnapshot)
+        || fixture.server.TransportGeneration(ClientId) != transportGeneration) return false;
+
+    fixture.server.Update(std::chrono::steady_clock::now());
+    const auto reconnect = fixture.serverWire.sentPayloads.back();
+    if (ConnectId(reconnect) == oldId) return false;
+    fixture.Connect(reconnect);
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.empty()) return false;
+
+    const auto &full = fixture.clientWire.sentPayloads.back();
+    GCMessageRead fullReader{ 0, full.data(), static_cast<uint32_t>(full.size()) };
+    InventorySync::Batch batch;
+    if (!InventorySync::ReadBatch(fullReader, batch) || !batch.full || batch.id != fixture.server.CacheSyncId(ClientId)) return false;
+    if (!fixture.Deliver(full)) return false;
+    fixture.Status(fixture.serverWire.sentPayloads.back());
+    return fixture.server.CacheReady(ClientId) && fixture.server.CacheRevision(ClientId) == 1;
+}
+
 static bool NativeRefreshTargetsOnlyItsOwner()
 {
     Fixture fixture;
     const uint64_t other = ClientId + 1;
     fixture.server.ClientConnected(other, Ticket, sizeof(Ticket));
-    auto original = fixture.server.Generation(ClientId);
-    auto otherGeneration = fixture.server.Generation(other);
+    auto original = fixture.server.CacheGeneration(ClientId);
+    auto otherGeneration = fixture.server.CacheGeneration(other);
     CMsgSOCacheSubscriptionRefresh refresh;
     refresh.mutable_owner_soid()->set_type(SoIdTypeSteamId);
     refresh.mutable_owner_soid()->set_id(ClientId);
@@ -521,11 +602,11 @@ static bool NativeRefreshTargetsOnlyItsOwner()
         std::this_thread::yield();
     }
     if (!sawWelcome || resetOwners != std::vector<uint64_t>{ ClientId }
-        || fixture.server.Generation(ClientId) == original
-        || fixture.server.Generation(other) != otherGeneration) return false;
-    original = fixture.server.Generation(ClientId);
+        || fixture.server.CacheGeneration(ClientId) == original
+        || fixture.server.CacheGeneration(other) != otherGeneration) return false;
+    original = fixture.server.CacheGeneration(ClientId);
     fixture.server.ResetSOCache(); // same path used by server_spawn
-    return fixture.server.Generation(ClientId) != original && fixture.server.Generation(other) != otherGeneration;
+    return fixture.server.CacheGeneration(ClientId) != original && fixture.server.CacheGeneration(other) != otherGeneration;
 }
 
 static bool SyncSnapshotChecksEmptySectionTypes()
@@ -570,7 +651,7 @@ static bool VersionedSnapshotsRejectSanitizationAndPartialBatches()
     batch.messages = { Bytes(GCMessageWrite{ k_ESOMsg_CacheSubscribed, snapshot }) };
     if (!fixture.Rejects(Bytes(InventorySync::BuildBatch(batch))) || !fixture.delivered.empty()) return false;
     // The rejection changed the generation, and old versioned work stays invalid.
-    if (fixture.server.Generation(ClientId) == id.generation) return false;
+    if (fixture.server.CacheSyncId(ClientId).generation == id.generation) return false;
     fixture.server.Update(std::chrono::steady_clock::now() + std::chrono::seconds{ 61 });
     id = ConnectId(fixture.serverWire.sentPayloads.back());
     batch.id = id;

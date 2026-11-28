@@ -428,7 +428,7 @@ static bool AcceptServerSOCache(NetworkingServer &networking, uint64_t steamId,
 {
     if (!networking.HandleIncomingMessage(steamId, data, size)) return false;
     ServerGC gc;
-    auto events = ValidateServerPayload(gc, steamId, networking.Generation(steamId), data, size);
+    auto events = ValidateServerPayload(gc, steamId, networking.CacheGeneration(steamId), data, size);
     if (!events) return false;
     for (const auto &event : *events)
         if (event.type == static_cast<int>(HostEvent::ValidatedNetMessage))
@@ -5187,6 +5187,8 @@ int main(int argc, char **argv)
         { "SyncResyncBoundsPendingWork", SyncTests::ResyncRebuildsSnapshotAndBoundsPendingWork },
         { "SyncSnapshotsRejectSanitization", SyncTests::VersionedSnapshotsRejectSanitizationAndPartialBatches },
         { "SyncAuthAndStatusesStayBoundToPeer", SyncTests::AuthAndStatusesStayBoundToTheCurrentPeer },
+        { "SyncTransportReconnectPreservesCache", SyncTests::TransportReconnectPreservesCacheBaseline },
+        { "SyncCacheResetRequiresFullBaseline", SyncTests::CacheResetRequiresNewFullBaseline },
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
         { "MalformedMessageLengthsAreRejected", MalformedMessageLengthsAreRejected },
         { "InventoryInsertionsSurviveRehash", InventoryInsertionsSurviveRehash },

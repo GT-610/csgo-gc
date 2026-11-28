@@ -67,29 +67,34 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         }
         if (!validTicket) return true;
         if (extension != InventorySync::ExtensionResult::Supported) id = {};
-        if (steamId == m_serverSteamId && m_syncId.IsValid())
+        if (steamId == m_serverSteamId && m_cacheSyncId.IsValid())
         {
             // Once negotiated, neither a delayed legacy packet nor an old epoch may
             // replace this baseline. A repeated handshake is not a new snapshot.
             if (!id.IsValid() || m_retiredInstances.contains(id.instance)
-                || (id.instance == m_syncId.instance && id.generation < m_syncId.generation)) return true;
-            if (id == m_syncId)
+                || (id.instance == m_cacheSyncId.instance && id.generation < m_cacheSyncId.generation)) return true;
+            if (id == m_cacheSyncId)
             {
+                if (m_cacheRevision)
+                    Platform::Print("NetworkingClient: same-cache handshake from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
+                        steamId, m_transportGeneration, m_cacheSyncId.generation, m_cacheRevision);
                 Pump(std::chrono::steady_clock::now());
                 return true;
             }
-            if (id.instance != m_syncId.instance) m_retiredInstances.insert(m_syncId.instance);
+            if (id.instance != m_cacheSyncId.instance) m_retiredInstances.insert(m_cacheSyncId.instance);
         }
         else m_retiredInstances.clear();
         ClearPending();
-        m_syncId = id;
+        m_cacheSyncId = id;
+        if (m_serverSteamId != steamId) ++m_transportGeneration;
         m_serverSteamId = steamId;
         ++m_generation;
         m_resync = false;
         m_clearGCContext = false;
         m_waitingSnapshot = id.IsValid();
-        Platform::Print("NetworkingClient: %s SOCache handshake with %llu (generation %llu)\n",
-            id.IsValid() ? "versioned" : "legacy", steamId, id.generation);
+        Platform::Print("NetworkingClient: %s SOCache handshake with %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
+            id.IsValid() ? "versioned" : "legacy", steamId, m_transportGeneration,
+            id.generation, m_cacheRevision);
         if (gc) gc->PostToGC(GCEvent::SOCacheRequest, steamId, nullptr, 0, m_generation);
         return true;
     }
@@ -97,19 +102,21 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
     {
         InventorySync::Status status;
         if (steamId != m_serverSteamId || !InventorySync::ReadStatus(message, status)
-            || !m_syncId.IsValid() || status.id != m_syncId || m_resync) return true;
+            || !m_cacheSyncId.IsValid() || status.id != m_cacheSyncId || m_resync) return true;
         if (!status.ready)
         {
-            if (m_revision) RequestResync();
+            Platform::Print("NetworkingClient: server reports missing cache (transport generation %llu, cache generation %llu, local revision %llu)\n",
+                m_transportGeneration, status.id.generation, m_cacheRevision);
+            if (m_cacheRevision) RequestResync("server reported a missing baseline");
             return true;
         }
-        if (status.revision <= m_revision) return true; // delayed status is not a rollback
-        if (m_inFlight.empty() || status.revision != m_revision + 1)
+        if (status.revision <= m_cacheRevision) return true; // delayed status is not a rollback
+        if (m_inFlight.empty() || status.revision != m_cacheRevision + 1)
         {
-            RequestResync();
+            RequestResync("server revision did not match the in-flight batch");
             return true;
         }
-        m_revision = status.revision;
+        m_cacheRevision = status.revision;
         m_inFlight.clear();
         m_sendAttempts = 0;
         m_nextSend = {};
@@ -126,25 +133,27 @@ void NetworkingClient::ClearPending()
     m_pending = {};
     m_pendingBytes = 0;
     m_inFlight.clear();
-    m_revision = 0;
+    m_cacheRevision = 0;
     m_sendAttempts = 0;
     m_nextSend = {};
     m_waitingSnapshot = false;
 }
 
-void NetworkingClient::RequestResync()
+void NetworkingClient::RequestResync(const char *reason)
 {
-    if (!m_syncId.IsValid() || m_resync) return;
+    if (!m_cacheSyncId.IsValid() || m_resync) return;
+    const auto previousRevision = m_cacheRevision;
     ClearPending();
     ++m_generation; // invalidate work already queued to or from ClientGC
     m_clearGCContext = true;
     m_resync = true;
-    Platform::Print("NetworkingClient: requesting SOCache resync with %llu\n", m_serverSteamId);
+    Platform::Print("NetworkingClient: requesting SOCache resync with %llu (transport generation %llu, cache generation %llu, previous revision %llu): %s\n",
+        m_serverSteamId, m_transportGeneration, m_cacheSyncId.generation, previousRevision, reason);
 }
 
 void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 {
-    if (!m_serverSteamId || !m_syncId.IsValid() || now < m_nextSend) return;
+    if (!m_serverSteamId || !m_cacheSyncId.IsValid() || now < m_nextSend) return;
     auto scheduleRetry = [&]
     {
         ++m_sendAttempts;
@@ -152,7 +161,7 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
     };
     if (m_resync)
     {
-        auto request = InventorySync::BuildResyncRequest(m_syncId);
+        auto request = InventorySync::BuildResyncRequest(m_cacheSyncId);
         SendRaw(request.Data(), request.Size());
     }
     else
@@ -176,9 +185,9 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
                 continue;
             }
             InventorySync::Batch batch;
-            batch.id = m_syncId;
-            batch.baseRevision = m_revision;
-            batch.revision = m_revision + 1;
+            batch.id = m_cacheSyncId;
+            batch.baseRevision = m_cacheRevision;
+            batch.revision = m_cacheRevision + 1;
             batch.full = inner.TypeUnmasked() == k_ESOMsg_CacheSubscribed;
             m_pendingBytes -= payload.size();
             batch.messages.push_back(std::move(payload));
@@ -199,7 +208,7 @@ void NetworkingClient::SendHostEvent(const EventData &event)
     if (!message.IsValid()) return;
     const bool isSOCache = message.IsProtobuf() && InventorySync::IsSOCacheMessage(message.TypeUnmasked());
     const bool isMusicKitState = !message.IsProtobuf() && message.TypeUnmasked() == k_EMsgNetworkMusicKitMVPState;
-    if (!m_syncId.IsValid() || (!isSOCache && !isMusicKitState))
+    if (!m_cacheSyncId.IsValid() || (!isSOCache && !isMusicKitState))
     {
         SendMessage(event.buffer.data(), static_cast<uint32_t>(event.buffer.size()));
         return;
@@ -207,7 +216,7 @@ void NetworkingClient::SendHostEvent(const EventData &event)
     if (m_resync) return;
     if (message.TypeUnmasked() == k_ESOMsg_CacheSubscribed)
     {
-        if (!m_waitingSnapshot) { RequestResync(); return; }
+        if (!m_waitingSnapshot) { RequestResync("unexpected full snapshot"); return; }
         m_waitingSnapshot = false;
     }
     else if (m_waitingSnapshot) return;
@@ -215,9 +224,9 @@ void NetworkingClient::SendHostEvent(const EventData &event)
     // its exact order; ACK loss replays only the envelope, not the game operation.
     if (event.buffer.size() > InventorySync::MaxPacketBytes - 128
         || m_pendingBytes + event.buffer.size() > InventorySync::MaxPendingBytes
-        || m_revision == UINT64_MAX)
+        || m_cacheRevision == UINT64_MAX)
     {
-        RequestResync();
+        RequestResync("pending sync exceeded its limits");
         return;
     }
     m_pending.push(event.buffer);
@@ -266,7 +275,7 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
         if (it->second.steamId == m_serverSteamId)
         {
             m_serverSteamId = 0;
-            m_syncId = {};
+            m_cacheSyncId = {};
             m_retiredInstances.clear();
             ClearPending();
             ++m_generation;
@@ -279,7 +288,13 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
 
 void NetworkingClient::HandleSessionFailed(uint64_t steamId)
 {
-    if (steamId == m_serverSteamId) RequestResync();
+    if (!steamId || steamId != m_serverSteamId) return;
+
+    ++m_transportGeneration;
+    m_sendAttempts = 0;
+    m_nextSend = {};
+    Platform::Print("NetworkingClient: transport failed for %llu (transport generation %llu, cache generation %llu, revision %llu); retaining pending sync state\n",
+        steamId, m_transportGeneration, m_cacheSyncId.generation, m_cacheRevision);
 }
 
 void NetworkingClient::OnSessionRequest(SteamNetworkingMessagesSessionRequest_t *param)
