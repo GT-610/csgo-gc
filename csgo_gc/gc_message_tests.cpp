@@ -5188,6 +5188,7 @@ int main(int argc, char **argv)
         { "SyncSnapshotsRejectSanitization", SyncTests::VersionedSnapshotsRejectSanitizationAndPartialBatches },
         { "SyncAuthAndStatusesStayBoundToPeer", SyncTests::AuthAndStatusesStayBoundToTheCurrentPeer },
         { "SyncTransportReconnectPreservesCache", SyncTests::TransportReconnectPreservesCacheBaseline },
+        { "SyncServerReconnectShortensClientBackoff", SyncTests::ServerReconnectShortensClientBackoff },
         { "SyncCacheResetRequiresFullBaseline", SyncTests::CacheResetRequiresNewFullBaseline },
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
         { "MalformedMessageLengthsAreRejected", MalformedMessageLengthsAreRejected },

@@ -534,6 +534,44 @@ static bool TransportReconnectPreservesCacheBaseline()
         && fixture.delivered.back() == nextDelta && fixture.server.CacheRevision(ClientId) == 3;
 }
 
+static bool ServerReconnectShortensClientBackoff()
+{
+    Fixture fixture;
+    fixture.Connect(fixture.serverWire.sentPayloads.front());
+    fixture.DrainClient();
+    if (!fixture.Deliver(fixture.clientWire.sentPayloads.back())) return false;
+    fixture.Status(fixture.serverWire.sentPayloads.back());
+
+    const auto cacheId = fixture.server.CacheSyncId(ClientId);
+    const auto delta = Delta();
+    fixture.Queue(delta);
+    const auto uncommitted = fixture.clientWire.sentPayloads.back();
+    const auto now = std::chrono::steady_clock::now();
+    const auto initialSends = fixture.clientWire.sentPayloads.size();
+    // Drop the delta and five fast retries so the client waits another minute.
+    for (int retry = 1; retry <= 5; ++retry)
+        fixture.client.Update(&fixture.clientGC, now + std::chrono::seconds{ 2 * retry });
+    const auto beforeRecovery = fixture.clientWire.sentPayloads.size();
+    if (beforeRecovery != initialSends + 5 || fixture.server.CacheRevision(ClientId) != 1) return false;
+
+    fixture.server.HandleSessionFailed(ClientId);
+    fixture.server.Update();
+    const auto reconnect = fixture.serverWire.sentPayloads.back();
+    if (ConnectId(reconnect) != cacheId) return false;
+    fixture.Connect(reconnect);
+    fixture.Connect(reconnect); // Duplicate probes must not force extra sends.
+    fixture.server.Update();
+    fixture.Status(fixture.serverWire.sentPayloads.back()); // Still at revision 1.
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.size() != beforeRecovery) return false;
+
+    fixture.client.Update(&fixture.clientGC, std::chrono::steady_clock::now() + std::chrono::seconds{ 3 });
+    return fixture.clientWire.sentPayloads.size() == beforeRecovery + 1
+        && fixture.clientWire.sentPayloads.back() == uncommitted
+        && fixture.Deliver(uncommitted) && fixture.delivered.back() == delta
+        && fixture.server.CacheSyncId(ClientId) == cacheId && fixture.server.CacheRevision(ClientId) == 2;
+}
+
 static bool CacheResetRequiresNewFullBaseline()
 {
     Fixture fixture;

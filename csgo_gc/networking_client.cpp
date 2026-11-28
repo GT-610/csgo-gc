@@ -2,6 +2,12 @@
 #include "networking_client.h"
 #include "gc_client.h"
 
+namespace
+{
+constexpr auto FastRetryDelay = std::chrono::seconds{ 2 };
+constexpr auto IdleRetryDelay = std::chrono::seconds{ 60 };
+}
+
 NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages)
     : m_networkingMessages{ networkingMessages }
     , m_sessionRequest{ this, &NetworkingClient::OnSessionRequest }
@@ -19,7 +25,7 @@ void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_poin
 {
     if (m_clearGCContext && gc)
     {
-        gc->PostToGC(GCEvent::SOCacheRequest, 0, nullptr, 0, m_generation);
+        gc->PostToGC(GCEvent::SOCacheRequest, 0, nullptr, 0, m_gcEventGeneration);
         m_clearGCContext = false;
     }
     if (m_tickets.empty() && !m_serverSteamId) return;
@@ -41,7 +47,7 @@ void NetworkingClient::HandleIncomingMessage(ClientGC *gc, uint64_t steamId, con
     if (!message.IsValid()) return;
     if (HandleMessage(gc, steamId, message)) return;
     if (gc && m_serverSteamId && steamId == m_serverSteamId)
-        gc->PostToGC(GCEvent::NetMessage, steamId, data, size, m_generation);
+        gc->PostToGC(GCEvent::NetMessage, steamId, data, size, m_gcEventGeneration);
 }
 
 bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message)
@@ -78,7 +84,11 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
                 if (m_cacheRevision)
                     Platform::Print("NetworkingClient: same-cache handshake from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
                         steamId, m_transportGeneration, m_cacheSyncId.generation, m_cacheRevision);
-                Pump(std::chrono::steady_clock::now());
+                // The server may be the only peer that observed the transport failure.
+                // Shorten slow backoff without sending on every repeated handshake.
+                const auto now = std::chrono::steady_clock::now();
+                m_nextSend = std::min(m_nextSend, now + FastRetryDelay);
+                Pump(now);
                 return true;
             }
             if (id.instance != m_cacheSyncId.instance) m_retiredInstances.insert(m_cacheSyncId.instance);
@@ -88,14 +98,14 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         m_cacheSyncId = id;
         if (m_serverSteamId != steamId) ++m_transportGeneration;
         m_serverSteamId = steamId;
-        ++m_generation;
+        ++m_gcEventGeneration;
         m_resync = false;
         m_clearGCContext = false;
         m_waitingSnapshot = id.IsValid();
         Platform::Print("NetworkingClient: %s SOCache handshake with %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
             id.IsValid() ? "versioned" : "legacy", steamId, m_transportGeneration,
             id.generation, m_cacheRevision);
-        if (gc) gc->PostToGC(GCEvent::SOCacheRequest, steamId, nullptr, 0, m_generation);
+        if (gc) gc->PostToGC(GCEvent::SOCacheRequest, steamId, nullptr, 0, m_gcEventGeneration);
         return true;
     }
     if (message.TypeUnmasked() == k_EMsgNetworkInventoryStatus)
@@ -144,7 +154,7 @@ void NetworkingClient::RequestResync(const char *reason)
     if (!m_cacheSyncId.IsValid() || m_resync) return;
     const auto previousRevision = m_cacheRevision;
     ClearPending();
-    ++m_generation; // invalidate work already queued to or from ClientGC
+    ++m_gcEventGeneration; // invalidate work already queued to or from ClientGC
     m_clearGCContext = true;
     m_resync = true;
     Platform::Print("NetworkingClient: requesting SOCache resync with %llu (transport generation %llu, cache generation %llu, previous revision %llu): %s\n",
@@ -157,7 +167,7 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
     auto scheduleRetry = [&]
     {
         ++m_sendAttempts;
-        m_nextSend = now + (m_sendAttempts < 6 ? std::chrono::seconds{ 2 } : std::chrono::seconds{ 60 });
+        m_nextSend = now + (m_sendAttempts < 6 ? FastRetryDelay : IdleRetryDelay);
     };
     if (m_resync)
     {
@@ -203,7 +213,7 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 
 void NetworkingClient::SendHostEvent(const EventData &event)
 {
-    if (!m_serverSteamId || event.id != m_serverSteamId || event.generation != m_generation) return;
+    if (!m_serverSteamId || event.id != m_serverSteamId || event.generation != m_gcEventGeneration) return;
     GCMessageRead message{ 0, event.buffer.data(), static_cast<uint32_t>(event.buffer.size()) };
     if (!message.IsValid()) return;
     const bool isSOCache = message.IsProtobuf() && InventorySync::IsSOCacheMessage(message.TypeUnmasked());
@@ -278,7 +288,7 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
             m_cacheSyncId = {};
             m_retiredInstances.clear();
             ClearPending();
-            ++m_generation;
+            ++m_gcEventGeneration;
             m_clearGCContext = true;
             m_resync = false;
         }

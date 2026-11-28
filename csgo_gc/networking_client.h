@@ -33,7 +33,7 @@ private:
     ISteamNetworkingMessages *m_networkingMessages;
     uint64_t m_serverSteamId{};
     uint64_t m_transportGeneration{};
-    uint64_t m_generation{};
+    uint64_t m_gcEventGeneration{}; // Invalidates queued work between the host and ClientGC.
     InventorySync::SyncId m_cacheSyncId;
     std::unordered_set<uint64_t> m_retiredInstances;
     uint64_t m_cacheRevision{};
