@@ -12,7 +12,12 @@ class NetworkingServer
 public:
     NetworkingServer(ISteamNetworkingMessages *networkingMessages);
     bool ReceiveMessage(SteamNetworkingMessage_t *&message);
-    uint64_t Generation(uint64_t steamId) const;
+    // Worker results and the game queue belong to a cache baseline.
+    uint64_t CacheGeneration(uint64_t steamId) const;
+    uint64_t TransportGeneration(uint64_t steamId) const;
+    InventorySync::SyncId CacheSyncId(uint64_t steamId) const;
+    uint64_t CacheRevision(uint64_t steamId) const;
+    bool CacheReady(uint64_t steamId) const;
     void ClientConnected(uint64_t steamId, const void *ticket, uint32_t ticketSize);
     void ClientDisconnected(uint64_t steamId);
     void Update(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
@@ -38,14 +43,16 @@ private:
         std::chrono::steady_clock::time_point nextConnect{};
         std::chrono::steady_clock::time_point nextStatus{};
         std::chrono::steady_clock::time_point nextResync{};
-        InventorySync::SyncId syncId;
-        uint64_t revision{};
+        uint64_t transportGeneration{};
+        InventorySync::SyncId cacheSyncId;
+        uint64_t cacheRevision{};
         Protocol protocol{};
-        bool hasSOCache{};
+        bool cacheReady{};
+        bool transportRecoveryPending{};
         bool legacySnapshotReceived{};
     };
 
-    void Restart(ClientSession &session);
+    void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason);
     void SendStatus(uint64_t steamId, ClientSession &session,
         std::chrono::steady_clock::time_point now);
     void SendConnectMessage(uint64_t steamId, ClientSession &session,
@@ -53,7 +60,8 @@ private:
 
     ISteamNetworkingMessages *const m_networkingMessages;
     const uint64_t m_instance;
-    uint64_t m_generation{};
+    uint64_t m_nextTransportGeneration{};
+    uint64_t m_nextCacheGeneration{};
     std::unordered_map<uint64_t, ClientSession> m_clients;
 
     STEAM_GAMESERVER_CALLBACK(NetworkingServer, OnSessionRequest,

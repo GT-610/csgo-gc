@@ -495,6 +495,11 @@ void ClientGC::HandleEvent(GCEvent type, uint64_t id, const std::vector<uint8_t>
         if (id) SendMusicKitMVPStateToGameServer();
         break;
 
+    case GCEvent::RefreshMusicKitState:
+        if (id && id == m_serverPeer && EventGeneration() == m_serverGeneration)
+            SendMusicKitMVPStateToGameServer();
+        break;
+
     case GCEvent::LocalPlayerRoundMVP:
         LocalPlayerRoundMVP();
         break;

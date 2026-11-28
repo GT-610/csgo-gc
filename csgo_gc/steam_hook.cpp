@@ -854,7 +854,7 @@ public:
         if (m_server)
         {
             s_serverGC->m_messageQueue.DiscardStale([](uint64_t peer, uint64_t generation)
-                { return s_serverGC->m_networking.Generation(peer) == generation; });
+                { return s_serverGC->m_networking.CacheGeneration(peer) == generation; });
             return s_serverGC->m_messageQueue.IsMessageAvailable(*pcubMsgSize);
         }
         else
@@ -880,7 +880,7 @@ public:
         if (m_server)
         {
             s_serverGC->m_messageQueue.DiscardStale([](uint64_t peer, uint64_t generation)
-                { return s_serverGC->m_networking.Generation(peer) == generation; });
+                { return s_serverGC->m_networking.CacheGeneration(peer) == generation; });
             result = s_serverGC->m_messageQueue.RetrieveMessage(*punMsgType, pubDest, cubDest, *pcubMsgSize);
         }
         else
@@ -2340,7 +2340,7 @@ static void Hk_SteamGameServer_RunCallbacks()
 
         // run server gc callbacks
         s_serverGC->m_messageQueue.DiscardStale([](uint64_t peer, uint64_t generation)
-            { return s_serverGC->m_networking.Generation(peer) == generation; });
+            { return s_serverGC->m_networking.CacheGeneration(peer) == generation; });
         uint32_t messageSize;
         if (s_serverGC->m_messageQueue.IsMessageAvailable(messageSize))
         {
@@ -2354,12 +2354,11 @@ static void Hk_SteamGameServer_RunCallbacks()
         {
             const uint64_t peer = message->m_identityPeer.GetSteamID64();
             s_serverGC->m_gc.PostToGC(GCEvent::NetMessage, peer, message->GetData(), message->GetSize(),
-                s_serverGC->m_networking.Generation(peer));
+                s_serverGC->m_networking.CacheGeneration(peer));
             message->Release();
         }
 
-        // The connect handshake is sent while players join, which is often before the
-        // P2P session is up. Keep re-sending it until the client's socache arrives.
+        // Drive snapshot requests, transport recovery, and versioned cache status.
         s_serverGC->m_networking.Update();
     }
 }

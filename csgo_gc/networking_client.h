@@ -17,25 +17,29 @@ public:
     void SetNetworkingMessages(ISteamNetworkingMessages *networkingMessages);
     void Update(ClientGC *gc, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void SendMessage(const void *data, uint32_t size);
-    void SendHostEvent(const EventData &event);
-    void HandleIncomingMessage(ClientGC *gc, uint64_t steamId, const void *data, uint32_t size);
+    void SendHostEvent(const EventData &event,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    void HandleIncomingMessage(ClientGC *gc, uint64_t steamId, const void *data, uint32_t size,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void HandleSessionFailed(uint64_t steamId);
     void SetAuthTicket(uint32_t handle, const void *data, uint32_t size);
     void ClearAuthTicket(uint32_t handle);
 
 private:
-    bool HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message);
+    bool HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message,
+        std::chrono::steady_clock::time_point now);
     EResult SendRaw(const void *data, uint32_t size);
     void ClearPending();
-    void RequestResync();
+    void RequestResync(const char *reason);
     void Pump(std::chrono::steady_clock::time_point now);
 
     ISteamNetworkingMessages *m_networkingMessages;
     uint64_t m_serverSteamId{};
-    uint64_t m_generation{};
-    InventorySync::SyncId m_syncId;
+    uint64_t m_transportGeneration{};
+    uint64_t m_gcEventGeneration{}; // Invalidates queued work between the host and ClientGC.
+    InventorySync::SyncId m_cacheSyncId;
     std::unordered_set<uint64_t> m_retiredInstances;
-    uint64_t m_revision{};
+    uint64_t m_cacheRevision{};
     std::queue<std::vector<uint8_t>> m_pending;
     size_t m_pendingBytes{};
     std::vector<uint8_t> m_inFlight;
@@ -44,6 +48,7 @@ private:
     bool m_waitingSnapshot{};
     bool m_resync{};
     bool m_clearGCContext{};
+    bool m_refreshMusicKitState{};
     std::unordered_map<uint32_t, AuthTicket> m_tickets;
 
     STEAM_CALLBACK(NetworkingClient, OnSessionRequest,
