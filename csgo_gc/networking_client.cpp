@@ -34,23 +34,27 @@ void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_poin
     {
         if (message->GetSize() >= 0)
             HandleIncomingMessage(gc, message->m_identityPeer.GetSteamID64(), message->GetData(),
-                static_cast<uint32_t>(message->GetSize()));
+                static_cast<uint32_t>(message->GetSize()), now);
         message->Release();
     }
+    if (gc && std::exchange(m_refreshMusicKitState, false))
+        gc->PostToGC(GCEvent::RefreshMusicKitState, m_serverSteamId, nullptr, 0, m_gcEventGeneration);
     Pump(now);
 }
 
-void NetworkingClient::HandleIncomingMessage(ClientGC *gc, uint64_t steamId, const void *data, uint32_t size)
+void NetworkingClient::HandleIncomingMessage(ClientGC *gc, uint64_t steamId, const void *data, uint32_t size,
+    std::chrono::steady_clock::time_point now)
 {
     if (size > InventorySync::MaxPacketBytes) return;
     GCMessageRead message{ 0, data, size };
     if (!message.IsValid()) return;
-    if (HandleMessage(gc, steamId, message)) return;
+    if (HandleMessage(gc, steamId, message, now)) return;
     if (gc && m_serverSteamId && steamId == m_serverSteamId)
         gc->PostToGC(GCEvent::NetMessage, steamId, data, size, m_gcEventGeneration);
 }
 
-bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message)
+bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message,
+    std::chrono::steady_clock::time_point now)
 {
     if (message.IsProtobuf()) return false;
     if (message.TypeUnmasked() == k_EMsgNetworkConnect)
@@ -86,7 +90,6 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
                         steamId, m_transportGeneration, m_cacheSyncId.generation, m_cacheRevision);
                 // The server may be the only peer that observed the transport failure.
                 // Shorten slow backoff without sending on every repeated handshake.
-                const auto now = std::chrono::steady_clock::now();
                 m_nextSend = std::min(m_nextSend, now + FastRetryDelay);
                 Pump(now);
                 return true;
@@ -101,6 +104,7 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         ++m_gcEventGeneration;
         m_resync = false;
         m_clearGCContext = false;
+        m_refreshMusicKitState = false;
         m_waitingSnapshot = id.IsValid();
         Platform::Print("NetworkingClient: %s SOCache handshake with %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
             id.IsValid() ? "versioned" : "legacy", steamId, m_transportGeneration,
@@ -130,7 +134,7 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         m_inFlight.clear();
         m_sendAttempts = 0;
         m_nextSend = {};
-        Pump(std::chrono::steady_clock::now());
+        Pump(now);
         return true;
     }
     // Private frames never reach client.dll, including unknown/misdirected frames.
@@ -211,7 +215,7 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
     scheduleRetry();
 }
 
-void NetworkingClient::SendHostEvent(const EventData &event)
+void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId || event.id != m_serverSteamId || event.generation != m_gcEventGeneration) return;
     GCMessageRead message{ 0, event.buffer.data(), static_cast<uint32_t>(event.buffer.size()) };
@@ -241,7 +245,7 @@ void NetworkingClient::SendHostEvent(const EventData &event)
     }
     m_pending.push(event.buffer);
     m_pendingBytes += event.buffer.size();
-    Pump(std::chrono::steady_clock::now());
+    Pump(now);
 }
 
 EResult NetworkingClient::SendRaw(const void *data, uint32_t size)
@@ -290,6 +294,7 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
             ClearPending();
             ++m_gcEventGeneration;
             m_clearGCContext = true;
+            m_refreshMusicKitState = false;
             m_resync = false;
         }
     }
@@ -303,6 +308,7 @@ void NetworkingClient::HandleSessionFailed(uint64_t steamId)
     ++m_transportGeneration;
     m_sendAttempts = 0;
     m_nextSend = {};
+    m_refreshMusicKitState = true;
     Platform::Print("NetworkingClient: transport failed for %llu (transport generation %llu, cache generation %llu, revision %llu); retaining pending sync state\n",
         steamId, m_transportGeneration, m_cacheSyncId.generation, m_cacheRevision);
 }

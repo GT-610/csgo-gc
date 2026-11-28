@@ -54,12 +54,13 @@ struct Fixture
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
     }
 
-    void Connect(const std::vector<uint8_t> &payload)
+    void Connect(const std::vector<uint8_t> &payload,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
     {
-        client.HandleIncomingMessage(&clientGC, ServerId, payload.data(), static_cast<uint32_t>(payload.size()));
+        client.HandleIncomingMessage(&clientGC, ServerId, payload.data(), static_cast<uint32_t>(payload.size()), now);
     }
 
-    void DrainClient()
+    void DrainClient(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
     {
         clientGC.RunRconCommand("ping");
         std::vector<EventData> events;
@@ -68,7 +69,7 @@ struct Fixture
             if (event.type == static_cast<int>(HostEvent::NetMessage))
             {
                 route = event;
-                client.SendHostEvent(event);
+                client.SendHostEvent(event, now);
             }
     }
 
@@ -92,16 +93,18 @@ struct Fixture
         return accepted;
     }
 
-    void Status(const std::vector<uint8_t> &payload)
+    void Status(const std::vector<uint8_t> &payload,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
     {
-        client.HandleIncomingMessage(&clientGC, ServerId, payload.data(), static_cast<uint32_t>(payload.size()));
+        client.HandleIncomingMessage(&clientGC, ServerId, payload.data(), static_cast<uint32_t>(payload.size()), now);
     }
 
-    void Queue(const std::vector<uint8_t> &payload)
+    void Queue(const std::vector<uint8_t> &payload,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now())
     {
         auto event = route;
         event.buffer = payload;
-        client.SendHostEvent(event);
+        client.SendHostEvent(event, now);
     }
 };
 
@@ -372,6 +375,44 @@ static bool MusicKitStateUsesTheBoundSessionAndCommitOrder()
     return fixture.server.CacheGeneration(ClientId) == generation && commits == std::vector{ delta, direct, clear };
 }
 
+static bool MusicKitStateIsRepublishedAfterTransportFailure()
+{
+    Fixture fixture;
+    const uint32_t userId = 20;
+    fixture.clientGC.PostToGC(GCEvent::SyncLocalPlayerMusicKitState, 0, &userId, sizeof(userId));
+    fixture.Connect(fixture.serverWire.sentPayloads.front());
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.size() != 1 || !fixture.Deliver(fixture.clientWire.sentPayloads.back())) return false;
+    fixture.Status(fixture.serverWire.sentPayloads.back());
+    if (fixture.clientWire.sentPayloads.size() != 2) return false;
+    // Steam accepted this state, but drop it before it reaches the server.
+    const auto lostState = fixture.clientWire.sentPayloads.back();
+    GCMessageRead state{ 0, lostState.data(), static_cast<uint32_t>(lostState.size()) };
+    if (!state.IsValid() || state.TypeUnmasked() != k_EMsgNetworkMusicKitMVPState || state.ReadUint32() != userId)
+        return false;
+
+    const auto cacheId = fixture.server.CacheSyncId(ClientId);
+    const auto first = Delta(1);
+    const auto second = Delta(2);
+    const auto now = std::chrono::steady_clock::now();
+    fixture.Queue(first, now);
+    fixture.Queue(second, now);
+    const auto inFlight = fixture.clientWire.sentPayloads.back();
+    fixture.client.HandleSessionFailed(ServerId);
+    fixture.client.Update(&fixture.clientGC, now);
+    fixture.DrainClient(now);
+    if (fixture.clientWire.sentPayloads.size() != 4 || fixture.clientWire.sentPayloads.back() != inFlight
+        || !fixture.Deliver(inFlight) || fixture.delivered.back() != first) return false;
+
+    fixture.Status(fixture.serverWire.sentPayloads.back(), now);
+    if (fixture.clientWire.sentPayloads.size() != 5 || !fixture.Deliver(fixture.clientWire.sentPayloads.back())
+        || fixture.delivered.back() != second) return false;
+    fixture.Status(fixture.serverWire.sentPayloads.back(), now);
+    return fixture.clientWire.sentPayloads.size() == 6 && fixture.clientWire.sentPayloads.back() == lostState
+        && fixture.Deliver(lostState) && fixture.server.CacheSyncId(ClientId) == cacheId
+        && fixture.server.CacheRevision(ClientId) == 3;
+}
+
 static bool SessionGenerationsRejectStaleWork()
 {
     Fixture fixture;
@@ -544,9 +585,9 @@ static bool ServerReconnectShortensClientBackoff()
 
     const auto cacheId = fixture.server.CacheSyncId(ClientId);
     const auto delta = Delta();
-    fixture.Queue(delta);
-    const auto uncommitted = fixture.clientWire.sentPayloads.back();
     const auto now = std::chrono::steady_clock::now();
+    fixture.Queue(delta, now);
+    const auto uncommitted = fixture.clientWire.sentPayloads.back();
     const auto initialSends = fixture.clientWire.sentPayloads.size();
     // Drop the delta and five fast retries so the client waits another minute.
     for (int retry = 1; retry <= 5; ++retry)
@@ -555,21 +596,60 @@ static bool ServerReconnectShortensClientBackoff()
     if (beforeRecovery != initialSends + 5 || fixture.server.CacheRevision(ClientId) != 1) return false;
 
     fixture.server.HandleSessionFailed(ClientId);
-    fixture.server.Update();
+    const auto serverNow = std::chrono::steady_clock::now();
+    const auto serverSends = fixture.serverWire.sentPayloads.size();
+    fixture.server.Update(serverNow);
+    if (fixture.serverWire.sentPayloads.size() != serverSends + 1
+        || ConnectId(fixture.serverWire.sentPayloads.back()) != cacheId) return false;
+    // Drop the first recovery handshake even though Steam accepted the send.
+    fixture.server.Update(serverNow + std::chrono::seconds{ 2 });
     const auto reconnect = fixture.serverWire.sentPayloads.back();
-    if (ConnectId(reconnect) != cacheId) return false;
-    fixture.Connect(reconnect);
-    fixture.Connect(reconnect); // Duplicate probes must not force extra sends.
-    fixture.server.Update();
-    fixture.Status(fixture.serverWire.sentPayloads.back()); // Still at revision 1.
-    fixture.DrainClient();
+    if (fixture.serverWire.sentPayloads.size() != serverSends + 2 || ConnectId(reconnect) != cacheId) return false;
+
+    const auto receivedAt = now + std::chrono::seconds{ 12 };
+    const auto retryAt = receivedAt + std::chrono::seconds{ 2 };
+    fixture.Connect(reconnect, receivedAt);
+    fixture.Connect(reconnect, receivedAt + std::chrono::seconds{ 1 });
+    fixture.server.Update(serverNow + std::chrono::seconds{ 3 });
+    fixture.Status(fixture.serverWire.sentPayloads.back(), receivedAt + std::chrono::seconds{ 1 });
+    fixture.DrainClient(receivedAt + std::chrono::seconds{ 1 });
     if (fixture.clientWire.sentPayloads.size() != beforeRecovery) return false;
 
-    fixture.client.Update(&fixture.clientGC, std::chrono::steady_clock::now() + std::chrono::seconds{ 3 });
-    return fixture.clientWire.sentPayloads.size() == beforeRecovery + 1
-        && fixture.clientWire.sentPayloads.back() == uncommitted
-        && fixture.Deliver(uncommitted) && fixture.delivered.back() == delta
-        && fixture.server.CacheSyncId(ClientId) == cacheId && fixture.server.CacheRevision(ClientId) == 2;
+    fixture.client.Update(&fixture.clientGC, retryAt);
+    if (fixture.clientWire.sentPayloads.size() != beforeRecovery + 1
+        || fixture.clientWire.sentPayloads.back() != uncommitted
+        || !fixture.Deliver(uncommitted) || fixture.delivered.back() != delta
+        || fixture.server.CacheSyncId(ClientId) != cacheId || fixture.server.CacheRevision(ClientId) != 2) return false;
+
+    const auto afterRecovery = fixture.serverWire.sentPayloads.size();
+    fixture.server.Update(serverNow + std::chrono::seconds{ 6 });
+    return fixture.serverWire.sentPayloads.size() == afterRecovery;
+}
+
+static bool TransportRecoveryProbesAreBounded()
+{
+    Fixture fixture;
+    fixture.Connect(fixture.serverWire.sentPayloads.front());
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.empty() || !fixture.Deliver(fixture.clientWire.sentPayloads.back())) return false;
+    const auto cacheId = fixture.server.CacheSyncId(ClientId);
+
+    fixture.server.HandleSessionFailed(ClientId);
+    const auto now = std::chrono::steady_clock::now();
+    for (int attempt = 0; attempt < 6; ++attempt)
+    {
+        const auto sends = fixture.serverWire.sentPayloads.size();
+        fixture.server.Update(now + std::chrono::seconds{ 30 * attempt });
+        if (fixture.serverWire.sentPayloads.size() != sends + 1
+            || ConnectId(fixture.serverWire.sentPayloads.back()) != cacheId) return false;
+    }
+
+    fixture.server.Update(now + std::chrono::seconds{ 240 });
+    const auto &payload = fixture.serverWire.sentPayloads.back();
+    GCMessageRead reader{ 0, payload.data(), static_cast<uint32_t>(payload.size()) };
+    InventorySync::Status status;
+    return InventorySync::ReadStatus(reader, status) && status.id == cacheId
+        && status.ready && status.revision == 1 && fixture.server.CacheSyncId(ClientId) == cacheId;
 }
 
 static bool CacheResetRequiresNewFullBaseline()

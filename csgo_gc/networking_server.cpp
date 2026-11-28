@@ -102,6 +102,8 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
             || session.protocol == Protocol::Legacy) return false;
         if (session.cacheReady && batch.revision <= session.cacheRevision)
         {
+            // A replay for the retained cache shows the peer can send inventory again.
+            session.transportRecoveryPending = false;
             SendStatus(steamId, session, std::chrono::steady_clock::now());
             return false;
         }
@@ -112,7 +114,10 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
             SendConnectMessage(steamId, session, std::chrono::steady_clock::now());
             return false;
         }
-        return true; // bodies and owner are checked by ServerGC before commit
+        // A batch for the current baseline shows that the peer can send again.
+        // The worker still validates the bodies before any revision is committed.
+        session.transportRecoveryPending = false;
+        return true;
     }
     if (message.IsProtobuf() && InventorySync::IsSOCacheMessage(message.TypeUnmasked()))
     {
@@ -143,6 +148,7 @@ void NetworkingServer::InvalidateCache(uint64_t steamId, ClientSession &session,
     const auto revision = session.cacheRevision;
     session.cacheSyncId = { m_instance, ++m_nextCacheGeneration };
     session.cacheReady = false;
+    session.transportRecoveryPending = false;
     session.legacySnapshotReceived = false;
     session.cacheRevision = 0;
     session.connectAttempts = 0;
@@ -170,7 +176,7 @@ void NetworkingServer::SendConnectMessage(uint64_t steamId, ClientSession &sessi
     }
     if (session.transportRecoveryPending && result == k_EResultOK)
     {
-        session.transportRecoveryPending = false;
+        // Steam accepted the send, but the peer may never receive the handshake.
         session.nextStatus = now;
         Platform::Print("NetworkingServer: queued transport recovery handshake for %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
             steamId, session.transportGeneration, session.cacheSyncId.generation, session.cacheRevision);
@@ -178,10 +184,16 @@ void NetworkingServer::SendConnectMessage(uint64_t steamId, ClientSession &sessi
     if (!session.cacheReady && session.connectAttempts == 0)
         Platform::Print("NetworkingServer: requesting full SOCache from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
             steamId, session.transportGeneration, session.cacheSyncId.generation, session.cacheRevision);
-    else if (session.connectAttempts == MaxConnectAttempts - 1)
+    else if (!session.cacheReady && session.connectAttempts == MaxConnectAttempts - 1)
         Platform::Print("NetworkingServer: %llu exhausted fast probes (transport generation %llu); continuing every 60s\n",
             steamId, session.transportGeneration);
     if (session.connectAttempts < MaxConnectAttempts) ++session.connectAttempts;
+    if (session.connectAttempts == MaxConnectAttempts && session.transportRecoveryPending)
+    {
+        session.transportRecoveryPending = false;
+        Platform::Print("NetworkingServer: %llu exhausted transport recovery probes; retaining cache generation %llu\n",
+            steamId, session.cacheSyncId.generation);
+    }
     session.nextConnect = now + (session.connectAttempts >= MaxConnectAttempts
         ? ConnectRetryIdleDelay : ConnectRetryDelay(session.connectAttempts));
 }
@@ -199,8 +211,7 @@ void NetworkingServer::Update(std::chrono::steady_clock::time_point now)
     for (auto &[steamId, session] : m_clients)
     {
         if ((!session.cacheReady || session.transportRecoveryPending) && now >= session.nextConnect) SendConnectMessage(steamId, session, now);
-        else if (session.cacheReady && !session.transportRecoveryPending
-            && session.protocol == Protocol::Versioned && now >= session.nextStatus)
+        else if (session.cacheReady && session.protocol == Protocol::Versioned && now >= session.nextStatus)
             SendStatus(steamId, session, now);
     }
 }
@@ -342,8 +353,9 @@ void NetworkingServer::HandleSessionRequest(uint64_t steamId)
     identity.SetSteamID64(steamId);
     m_networkingMessages->AcceptSessionWithUser(identity);
     auto &session = it->second;
-    if (!session.cacheReady || session.transportRecoveryPending)
-        SendConnectMessage(steamId, session, std::chrono::steady_clock::now());
+    const auto now = std::chrono::steady_clock::now();
+    if (!session.cacheReady || (session.transportRecoveryPending && now >= session.nextConnect))
+        SendConnectMessage(steamId, session, now);
 }
 
 void NetworkingServer::HandleSessionFailed(uint64_t steamId)
@@ -352,14 +364,14 @@ void NetworkingServer::HandleSessionFailed(uint64_t steamId)
     if (it == m_clients.end()) return;
     auto &session = it->second;
     session.transportGeneration = ++m_nextTransportGeneration;
-    session.transportRecoveryPending = true;
-    session.connectAttempts = 0;
-    session.nextConnect = std::chrono::steady_clock::now();
     if (session.protocol != Protocol::Versioned || !session.cacheReady)
     {
         InvalidateCache(steamId, session, "transport failed without a versioned baseline");
         return;
     }
+    session.transportRecoveryPending = true;
+    session.connectAttempts = 0;
+    session.nextConnect = std::chrono::steady_clock::now();
     // Keep the cache generation, including work already accepted into the game
     // queue. A replay of the in-flight batch will be deduplicated by revision.
     Platform::Print("NetworkingServer: transport failed for %llu (transport generation %llu, keeping cache generation %llu, revision %llu)\n",

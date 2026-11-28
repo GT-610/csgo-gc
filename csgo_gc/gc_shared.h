@@ -23,6 +23,7 @@ enum class GCEvent
     ClientSOCacheUnsubscribe, // sent to server gc when a client disconnects, id contains the steam id
     RconCommand, // sent to client gc, buffer contains an owned RconCommand holder pointer
     NetMessageCommitted, // server inventory queued or ordered private MVP state accepted
+    RefreshMusicKitState, // client republishes its current state for the bound server session
 };
 
 struct EventData
