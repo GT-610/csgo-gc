@@ -5,6 +5,7 @@
 #include "graffiti.h"
 #include "item_utils.h"
 #include "keyvalue.h"
+#include "legacy_tournaments.h"
 #include "mm_probe.h"
 #include "music_kit.h"
 #include "networking_shared.h"
@@ -1467,19 +1468,32 @@ void ClientGC::HandleAccountPrivacySettings(GCMessageRead &messageRead)
 
 void ClientGC::HandleMatchListRequest(GCMessageRead &messageRead)
 {
-    if (messageRead.JobId() == JobIdInvalid)
+    const uint32_t requestType = messageRead.TypeUnmasked();
+    const bool tournamentGames = requestType == k_EMsgGCCStrike15_v2_MatchListRequestTournamentGames;
+    const bool tournamentPredictions = requestType == k_EMsgGCCStrike15_v2_MatchListRequestTournamentPredictions;
+    // The final client's tournament requests are notifications without a job ID.
+    if (messageRead.JobId() == JobIdInvalid && !tournamentGames && !tournamentPredictions)
     {
         return;
     }
 
-    const uint32_t requestType = messageRead.TypeUnmasked();
-    if (requestType == k_EMsgGCCStrike15_v2_MatchListRequestTournamentPredictions)
+    if (tournamentPredictions)
     {
+        CMsgGCCStrike15_v2_Predictions request;
+        if (!messageRead.ReadProtobuf(request))
+        {
+            return;
+        }
         CMsgGCCStrike15_v2_Predictions response;
+        if (request.has_event_id())
+        {
+            response.set_event_id(request.event_id());
+        }
         SendMessageToGame(false, requestType, response, messageRead.JobId());
         return;
     }
 
+    CMsgGCCStrike15_v2_MatchList response;
     uint32_t responseAccountId = AccountId();
     if (requestType == k_EMsgGCCStrike15_v2_MatchListRequestRecentUserGames)
     {
@@ -1493,16 +1507,24 @@ void ClientGC::HandleMatchListRequest(GCMessageRead &messageRead)
             responseAccountId = request.accountid();
         }
     }
-    else if (requestType == k_EMsgGCCStrike15_v2_MatchListRequestTournamentGames)
+    else if (tournamentGames)
     {
         CMsgGCCStrike15_v2_MatchListRequestTournamentGames request;
         if (!messageRead.ReadProtobuf(request))
         {
             return;
         }
+        if (const auto *snapshot = LegacyTournaments::FindEvent(request.eventid()))
+        {
+            response = *snapshot;
+        }
+        if (request.eventid() > 0)
+        {
+            // For 9146 replies this field identifies the event, not the viewer.
+            responseAccountId = static_cast<uint32_t>(request.eventid());
+        }
     }
 
-    CMsgGCCStrike15_v2_MatchList response;
     response.set_msgrequestid(requestType);
     response.set_accountid(responseAccountId);
     response.set_servertime(static_cast<uint32_t>(std::time(nullptr)));

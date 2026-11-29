@@ -87,7 +87,20 @@ source_group("Protobufs" REGULAR_EXPRESSION "\\.pb\\.(cc|h)$")
 target_include_directories(csgo_gc_protobufs PUBLIC ${PROTOC_OUT_DIR})
 target_link_libraries(csgo_gc_protobufs PUBLIC protobuf::libprotobuf-lite)
 
+set(tournament_archive "${CMAKE_CURRENT_SOURCE_DIR}/data/legacy_tournaments.pb")
+set(tournament_embed_script "${CMAKE_CURRENT_SOURCE_DIR}/data/embed_tournament_archive.cmake")
+set(tournament_data_include "${PROTOC_OUT_DIR}/legacy_tournaments_data.inc")
+add_custom_command(OUTPUT "${tournament_data_include}"
+    COMMAND ${CMAKE_COMMAND} "-DINPUT_FILE=${tournament_archive}"
+        "-DOUTPUT_FILE=${tournament_data_include}" -P "${tournament_embed_script}"
+    DEPENDS "${tournament_archive}" "${tournament_embed_script}"
+    VERBATIM)
+add_library(legacy_tournaments STATIC legacy_tournaments.cpp "${tournament_data_include}")
+set_target_properties(legacy_tournaments PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(legacy_tournaments PRIVATE csgo_gc_protobufs)
+
 target_link_libraries(csgo_gc PRIVATE
+    legacy_tournaments
     MbedTLS::mbedcrypto
     csgo_gc_protobufs
     funchook-static
@@ -492,7 +505,7 @@ if (BUILD_TESTING)
         "${CMAKE_CURRENT_BINARY_DIR}/watch_passthrough_test_workdir")
     file(MAKE_DIRECTORY "${WATCH_PASSTHROUGH_TEST_WORKING_DIRECTORY}/csgo_gc")
     file(WRITE "${WATCH_PASSTHROUGH_TEST_WORKING_DIRECTORY}/csgo_gc/config.txt"
-        "\"watch_passthrough\" { \"enabled\" \"1\" \"hello_version\" \"9999\" }\n")
+        "\"appid_override\" \"730\"\n\"watch_passthrough\" { \"enabled\" \"1\" \"hello_version\" \"9999\" }\n")
     add_test(NAME watch_passthrough_tests COMMAND watch_passthrough_tests)
     set_tests_properties(watch_passthrough_tests PROPERTIES
         WORKING_DIRECTORY "${WATCH_PASSTHROUGH_TEST_WORKING_DIRECTORY}" TIMEOUT 20)
@@ -503,4 +516,16 @@ if (BUILD_TESTING)
     add_test(NAME watch_passthrough_disabled COMMAND watch_passthrough_tests config)
     set_tests_properties(watch_passthrough_disabled PROPERTIES
         WORKING_DIRECTORY "${WATCH_PASSTHROUGH_DISABLED_WORKING_DIRECTORY}" TIMEOUT 10)
+
+    set(watch_custom_app_workdir "${CMAKE_CURRENT_BINARY_DIR}/watch_custom_app_test")
+    file(MAKE_DIRECTORY "${watch_custom_app_workdir}/csgo_gc")
+    file(WRITE "${watch_custom_app_workdir}/csgo_gc/config.txt"
+        "\"appid_override\" \"4465480\"\n\"watch_passthrough\" { \"enabled\" \"1\" }\n")
+    add_test(NAME watch_passthrough_custom_app COMMAND watch_passthrough_tests config)
+    set_tests_properties(watch_passthrough_custom_app PROPERTIES
+        WORKING_DIRECTORY "${watch_custom_app_workdir}" TIMEOUT 10)
+
+    foreach(target gc_message_tests gc_message_non_prime_tests overwatch_tests)
+        target_link_libraries(${target} PRIVATE legacy_tournaments)
+    endforeach()
 endif()

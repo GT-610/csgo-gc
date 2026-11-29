@@ -815,13 +815,11 @@ public:
             {
                 if (ForwardRequest(unMsgType, pubData, cubData))
                 {
-                    // The real GC owns this job now; answering it here as well
-                    // would deliver a second, empty reply for the same job id.
+                    // The real GC owns the request. Suppress the local reply.
                     return k_EGCResultOK;
                 }
 
-                // No upstream session (or the Steam call failed), so the game
-                // gets the same empty answer it would get without the option.
+                // The Steam call failed, so let the local GC answer.
                 Platform::Print("watch passthrough: could not forward %s, answering locally\n",
                     MessageName(unMsgType & ~ProtobufMask));
             }
