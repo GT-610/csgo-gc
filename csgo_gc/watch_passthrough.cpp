@@ -122,7 +122,8 @@ bool RewriteHelloVersion(const void *data, uint32_t size, uint32_t version,
 
 bool IsEnabled()
 {
-    return GetConfig().m_watchPassthrough;
+    const auto &config = GetConfig();
+    return config.m_watchPassthrough && config.m_appIdOverride == 730;
 }
 
 uint32_t HelloVersionOverride()

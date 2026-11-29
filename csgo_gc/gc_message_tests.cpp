@@ -4596,7 +4596,8 @@ static bool OfflineGCRequestsReceiveMinimalResponses()
         && privacySettingsResponse.settings(0).setting_value() == 3;
 
     auto checkEmptyMatchList = [&gc, &event](uint32_t requestType,
-        const void *requestData, uint32_t requestSize, uint64_t jobId)
+        const void *requestData, uint32_t requestSize, uint64_t jobId,
+        uint32_t responseAccountId)
     {
         if (!SendGCProtobufJobData(gc, requestType, requestData, requestSize, jobId))
         {
@@ -4608,27 +4609,68 @@ static bool OfflineGCRequestsReceiveMinimalResponses()
         return WaitForHostMessage(gc, k_EMsgGCCStrike15_v2_MatchList, event)
             && ParseHostJobProtobuf(event, jobId, matchList)
             && matchList.msgrequestid() == requestType
-            && matchList.accountid() == static_cast<uint32_t>(SteamId)
+            && matchList.accountid() == responseAccountId
             && matchList.servertime() != 0
             && matchList.matches_size() == 0;
     };
 
     valid &= checkEmptyMatchList(k_EMsgGCCStrike15_v2_MatchListRequestCurrentLiveGames,
-        nullptr, 0, 8105);
+        nullptr, 0, 8105, static_cast<uint32_t>(SteamId));
 
     CMsgGCCStrike15_v2_MatchListRequestRecentUserGames recentGames;
     recentGames.set_accountid(static_cast<uint32_t>(SteamId));
     std::string recentGamesData;
     valid &= recentGames.SerializeToString(&recentGamesData)
         && checkEmptyMatchList(k_EMsgGCCStrike15_v2_MatchListRequestRecentUserGames,
-            recentGamesData.data(), static_cast<uint32_t>(recentGamesData.size()), 8109);
+            recentGamesData.data(), static_cast<uint32_t>(recentGamesData.size()), 8109,
+            static_cast<uint32_t>(SteamId));
 
     CMsgGCCStrike15_v2_MatchListRequestTournamentGames tournamentGames;
-    tournamentGames.set_eventid(2023);
+    tournamentGames.set_eventid(22);
     std::string tournamentGamesData;
     valid &= tournamentGames.SerializeToString(&tournamentGamesData)
         && checkEmptyMatchList(k_EMsgGCCStrike15_v2_MatchListRequestTournamentGames,
-            tournamentGamesData.data(), static_cast<uint32_t>(tournamentGamesData.size()), 8106);
+            tournamentGamesData.data(), static_cast<uint32_t>(tournamentGamesData.size()), 8106, 22);
+
+    constexpr uint32_t LegacyCutoff = 1695859200; // 2023-09-28 00:00 UTC
+    struct ArchivedEvent { int id; int matchCount; bool hasBracket; };
+    for (const ArchivedEvent test : { ArchivedEvent{ 1, 44, false },
+             ArchivedEvent{ 3, 37, false }, ArchivedEvent{ 20, 117, true },
+             ArchivedEvent{ 21, 118, true } })
+    {
+        const int eventId = test.id;
+        tournamentGames.set_eventid(eventId);
+        SendGCProtobuf(gc, k_EMsgGCCStrike15_v2_MatchListRequestTournamentGames, tournamentGames);
+        event = {};
+        CMsgGCCStrike15_v2_MatchList response;
+        valid &= WaitForHostMessage(gc, k_EMsgGCCStrike15_v2_MatchList, event)
+            && ParseHostProtobuf(event, response)
+            && response.msgrequestid() == k_EMsgGCCStrike15_v2_MatchListRequestTournamentGames
+            && response.accountid() == static_cast<uint32_t>(eventId)
+            && response.servertime() != 0
+            && response.streams().empty()
+            && response.matches_size() == test.matchCount;
+        if (test.hasBracket)
+        {
+            valid &= response.tournamentinfo().tournament_event().event_id() == eventId
+                && response.tournamentinfo().sections_size() == 5
+                && response.tournamentinfo().tournament_teams_size() == 24;
+        }
+        for (const auto &match : response.matches())
+        {
+            valid &= match.matchid() != 0 && match.matchtime() > 0 && match.matchtime() < LegacyCutoff;
+        }
+    }
+
+    CMsgGCCStrike15_v2_Predictions predictionRequest;
+    predictionRequest.set_event_id(21);
+    SendGCProtobuf(gc, k_EMsgGCCStrike15_v2_MatchListRequestTournamentPredictions, predictionRequest);
+    event = {};
+    CMsgGCCStrike15_v2_Predictions predictionResponse;
+    valid &= WaitForHostMessage(gc, k_EMsgGCCStrike15_v2_MatchListRequestTournamentPredictions, event)
+        && ParseHostProtobuf(event, predictionResponse)
+        && predictionResponse.event_id() == 21
+        && predictionResponse.group_match_team_picks().empty();
 
     constexpr uint64_t TournamentPredictionsJobId = 8107;
     valid &= SendGCProtobufJobData(gc, k_EMsgGCCStrike15_v2_MatchListRequestTournamentPredictions,

@@ -4,23 +4,13 @@
 
 // Watch page passthrough (issue #152).
 //
-// The local ClientGC answers every match list request with an empty
-// CMsgGCCStrike15_v2_MatchList and answers tournament prediction requests with an
-// empty CMsgGCCStrike15_v2_Predictions. The Watch page therefore renders the baked
-// tournament scaffold and then has nothing to show, and Pick'em never leaves its
-// loading state.
-//
-// With "watch_passthrough" enabled in csgo_gc/config.txt the client hello and the
-// tournament requests are forwarded to the real Valve GC on the game's own Steam
-// pipe, and the replies that carry tournament data are folded back into the local
-// message queue. The local GC keeps answering everything else, so inventory, the
-// store and matchmaking are unaffected. The real welcome and whatever SOCache
-// traffic follows it are dropped on purpose: the local GC already owns that
-// conversation, and a second inventory subscription would fight it.
-//
-// This is a diagnostic mode. It only produces data while the app the game is
-// logged on to still has a live CS:GO GC, which is app 4465480 for the standalone
-// legacy listing.
+// With "watch_passthrough" enabled in csgo_gc/config.txt and AppID 730, the
+// client hello and tournament requests go to the real Valve GC on the game's
+// Steam pipe. Tournament replies are folded into the local message queue.
+// Inventory, the store and matchmaking stay local. The upstream welcome and
+// SOCache traffic are dropped so there is only one inventory subscription.
+// The bundled legacy tournament archive is used when passthrough is off or the
+// game runs under a custom AppID.
 
 namespace WatchPassthrough
 {

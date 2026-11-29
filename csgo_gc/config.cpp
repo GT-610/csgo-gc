@@ -124,11 +124,15 @@ void GCConfig::PrintDiagnostics() const
             m_unknownMusicKitStatTrak.c_str());
     }
 
-    if (m_watchPassthrough)
+    if (m_watchPassthrough && m_appIdOverride == 730)
     {
         Platform::Print("config: watch_passthrough enabled, advertising client version %u in the "
                         "forwarded hello\n",
             m_watchPassthroughHelloVersion);
+    }
+    else if (m_watchPassthrough)
+    {
+        Platform::Print("config: watch_passthrough requires AppID 730, using the local tournament archive\n");
     }
 }
 

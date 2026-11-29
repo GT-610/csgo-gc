@@ -1,0 +1,12 @@
+syntax = "proto2";
+
+package csgo_gc;
+
+import "cstrike15_gcmessages.proto";
+
+option optimize_for = LITE_RUNTIME;
+
+// Build-time data bundle, not a GC wire message.
+message LegacyTournamentArchive {
+    repeated CMsgGCCStrike15_v2_MatchList events = 1;
+}
