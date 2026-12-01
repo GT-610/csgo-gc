@@ -26,6 +26,7 @@ constexpr int32_t SourceRconAuth = 3;
 constexpr int32_t SourceRconAuthResponse = 2;
 constexpr int32_t SourceRconMinPacketSize = 10; // request id + type + two null bytes
 constexpr int32_t SourceRconMaxPacketSize = 4096;
+constexpr size_t MaxConcurrentConnections = 32;
 
 #ifdef _WIN32
 using SocketType = SOCKET;
@@ -82,6 +83,21 @@ int LastSocketError()
 #endif
 }
 
+bool IsLoopbackAddress(const addrinfo &address)
+{
+    if (address.ai_family == AF_INET && address.ai_addrlen >= sizeof(sockaddr_in))
+    {
+        const auto *ipv4 = reinterpret_cast<const sockaddr_in *>(address.ai_addr);
+        return (ntohl(ipv4->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (address.ai_family == AF_INET6 && address.ai_addrlen >= sizeof(sockaddr_in6))
+    {
+        const auto *ipv6 = reinterpret_cast<const sockaddr_in6 *>(address.ai_addr);
+        return IN6_IS_ADDR_LOOPBACK(&ipv6->sin6_addr);
+    }
+    return false;
+}
+
 int32_t ReadInt32LE(const char *data)
 {
     const auto *bytes = reinterpret_cast<const unsigned char *>(data);
@@ -132,7 +148,8 @@ bool SendSourcePacket(SocketType socket, int32_t requestId, int32_t type, std::s
 {
     if (body.size() > static_cast<size_t>(SourceRconMaxPacketSize - SourceRconMinPacketSize))
     {
-        body = body.substr(0, static_cast<size_t>(SourceRconMaxPacketSize - SourceRconMinPacketSize));
+        // Existing clients expect one response packet per command.
+        body = "ERR response_too_long";
     }
 
     std::string packet;
@@ -322,11 +339,19 @@ void RconServer::ThreadMain()
         return;
     }
 
+    const bool hasPassword = !GetConfig().m_rconPassword.empty();
+    bool allowedAddress = false;
     SocketType listenSocket = InvalidSocket;
     const char *failedOperation = "socket";
     int socketError = 0;
     for (addrinfo *it = result; it; it = it->ai_next)
     {
+        if (!hasPassword && !IsLoopbackAddress(*it))
+        {
+            continue;
+        }
+        allowedAddress = true;
+
         listenSocket = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (listenSocket == InvalidSocket)
         {
@@ -359,6 +384,14 @@ void RconServer::ThreadMain()
     }
 
     freeaddrinfo(result);
+
+    if (!allowedAddress)
+    {
+        MarkListenerFailed();
+        Platform::Print("RCON: a password is required for a non-loopback bind address (%s); disabled for this process\n",
+            GetConfig().m_rconBindAddress.c_str());
+        return;
+    }
 
     if (listenSocket == InvalidSocket)
     {
@@ -403,14 +436,28 @@ void RconServer::ThreadMain()
             break;
         }
 
-        {
-            std::lock_guard lock{ m_mutex };
-            auto finished = std::make_shared<std::atomic<bool>>(false);
-            m_connectionThreads.push_back(ConnectionWorker{
-                std::thread{&RconServer::HandleConnection, this, ToHandle(clientSocket), finished},
-                finished });
-        }
         ReapFinishedConnectionThreads();
+
+        std::lock_guard lock{ m_mutex };
+        if (m_connectionThreads.size() >= MaxConcurrentConnections)
+        {
+            CloseSocket(clientSocket);
+            continue;
+        }
+
+        auto finished = std::make_shared<std::atomic<bool>>(false);
+        auto &worker = m_connectionThreads.emplace_back();
+        worker.finished = finished;
+        try
+        {
+            worker.thread = std::thread{ &RconServer::HandleConnection, this, ToHandle(clientSocket), finished };
+        }
+        catch (const std::system_error &error)
+        {
+            m_connectionThreads.pop_back();
+            CloseSocket(clientSocket);
+            Platform::Print("RCON: failed to start connection thread (error %d)\n", error.code().value());
+        }
     }
 
     {
@@ -451,10 +498,12 @@ void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::a
 #ifdef _WIN32
     DWORD timeoutMs = 1000;
     setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
+    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
 #else
     timeval timeout{};
     timeout.tv_sec = 1;
     setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 #endif
 
     std::string buffer;

@@ -402,6 +402,11 @@ if (BUILD_TESTING)
     add_test(NAME rcon_server_tests COMMAND rcon_server_tests)
     set_tests_properties(rcon_server_tests PROPERTIES
         WORKING_DIRECTORY "${RCON_SERVER_TEST_WORKING_DIRECTORY}")
+    set(rcon_no_password_workdir "${CMAKE_CURRENT_BINARY_DIR}/rcon_no_password_test_workdir")
+    file(MAKE_DIRECTORY "${rcon_no_password_workdir}")
+    add_test(NAME rcon_non_loopback_requires_password COMMAND rcon_server_tests --no-password)
+    set_tests_properties(rcon_non_loopback_requires_password PROPERTIES
+        WORKING_DIRECTORY "${rcon_no_password_workdir}" TIMEOUT 15)
 
     add_executable(saved_item_shuffles_tests
         saved_item_shuffles.cpp

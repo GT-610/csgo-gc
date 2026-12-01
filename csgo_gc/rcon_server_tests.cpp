@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "gc_client.h"
+#include "keyvalue.h"
 #include "rcon_server.h"
 #include "test_filesystem.h"
 
@@ -35,32 +36,23 @@ std::mutex s_logMutex;
 std::condition_variable s_logChanged;
 std::vector<std::string> s_logMessages;
 
-bool WriteConfig()
+bool WriteConfig(bool withPassword = true)
 {
     if (!TestFilesystem::MakeDirectory("csgo_gc"))
     {
         return false;
     }
 
-    constexpr std::string_view config{
-        "\"rcon\"\n"
-        "{\n"
-        "    \"enabled\" \"1\"\n"
-        "    \"bind_address\" \"192.0.2.1\"\n"
-        "    \"port\" \"37016\"\n"
-        "    \"password\" \"test-password\"\n"
-        "}\n"
-    };
-
-    FILE *file = fopen("csgo_gc/config.txt", "wb");
-    if (!file)
+    KeyValue config{ "root" };
+    KeyValue &rcon = config.AddSubkey("rcon");
+    rcon.AddNumber("enabled", 1);
+    rcon.AddString("bind_address", "192.0.2.1");
+    rcon.AddNumber("port", 37016);
+    if (withPassword)
     {
-        return false;
+        rcon.AddString("password", "test-password");
     }
-
-    bool success = fwrite(config.data(), 1, config.size(), file) == config.size();
-    success &= fclose(file) == 0;
-    return success;
+    return config.WriteToFile("csgo_gc/config.txt");
 }
 
 bool WaitForLog(std::string_view fragment)
@@ -100,6 +92,18 @@ bool ListenerFailureDisablesRconWithoutRetrying()
 
     return CountLogs("RCON: starting listener thread") == 1
         && CountLogs("RCON: disabled for this process after listener failure") == 1;
+}
+
+bool NonLoopbackListenerRequiresPassword()
+{
+    if (!WriteConfig(false))
+    {
+        return false;
+    }
+
+    RconServer server;
+    server.Start();
+    return WaitForLog("RCON: a password is required for a non-loopback bind address");
 }
 
 bool FinishedConnectionThreadsAreReapedWithoutBlocking()
@@ -155,10 +159,18 @@ std::string ClientGC::RconCommandUsageList()
     return {};
 }
 
-int main()
+int main(int argc, char **argv)
 {
-    bool success = ListenerFailureDisablesRconWithoutRetrying();
-    success &= FinishedConnectionThreadsAreReapedWithoutBlocking();
+    bool success;
+    if (argc == 2 && std::string_view{ argv[1] } == "--no-password")
+    {
+        success = NonLoopbackListenerRequiresPassword();
+    }
+    else
+    {
+        success = ListenerFailureDisablesRconWithoutRetrying();
+        success &= FinishedConnectionThreadsAreReapedWithoutBlocking();
+    }
 
     TestFilesystem::RemoveFile("csgo_gc/config.txt");
     TestFilesystem::RemoveDirectory("csgo_gc");
