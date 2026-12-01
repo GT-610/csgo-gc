@@ -1923,20 +1923,27 @@ static bool ShouldHookCallback(int id)
 class CallbackAccessor : public CCallbackBase
 {
 public:
-    bool IsGameServer()
+    static bool IsGameServer(const CCallbackBase &callback)
     {
-        return m_nCallbackFlags & CCallbackBase::k_ECallbackFlagsGameServer;
+        return (callback.*Flags) & k_ECallbackFlagsGameServer;
     }
 
-    void SetRegistered()
+    static void SetRegistered(CCallbackBase &callback, bool registered)
     {
-        m_nCallbackFlags |= CCallbackBase::k_ECallbackFlagsRegistered;
+        if (registered)
+        {
+            (callback.*Flags) |= k_ECallbackFlagsRegistered;
+        }
+        else
+        {
+            (callback.*Flags) &= ~k_ECallbackFlagsRegistered;
+        }
     }
 
-    void UnsetRegistered()
-    {
-        m_nCallbackFlags &= ~CCallbackBase::k_ECallbackFlagsRegistered;
-    }
+private:
+    // The protected member belongs to CCallbackBase. Access it on the base
+    // subobject, since none of the registered callbacks are CallbackAccessors.
+    static constexpr uint8 CCallbackBase::*Flags = &CallbackAccessor::m_nCallbackFlags;
 };
 
 class CallbackHooks
@@ -1954,7 +1961,7 @@ public:
         CallbackHook callbackHook{ id, callback };
         m_hooks.push_back(callbackHook);
 
-        static_cast<CallbackAccessor *>(callback)->SetRegistered();
+        CallbackAccessor::SetRegistered(*callback, true);
         return true;
     }
 
@@ -1979,7 +1986,7 @@ public:
 
         if (unregistered)
         {
-            static_cast<CallbackAccessor *>(callback)->UnsetRegistered();
+            CallbackAccessor::SetRegistered(*callback, false);
             return true;
         }
 
@@ -1992,7 +1999,7 @@ public:
         std::vector<CCallbackBase *> callbacks;
         for (const CallbackHook &hook : m_hooks)
         {
-            bool serverCallback = static_cast<CallbackAccessor *>(hook.callback)->IsGameServer();
+            bool serverCallback = CallbackAccessor::IsGameServer(*hook.callback);
             if (server == serverCallback && hook.id == id)
             {
                 callbacks.push_back(hook.callback);
@@ -2007,7 +2014,7 @@ public:
                 return entry.callback == callback && entry.id == id;
             });
             if (hook != m_hooks.end()
-                && server == static_cast<CallbackAccessor *>(callback)->IsGameServer())
+                && server == CallbackAccessor::IsGameServer(*callback))
             {
                 callback->Run(param);
             }
