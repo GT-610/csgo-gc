@@ -83,8 +83,8 @@
 	"hello_version"	"0"
 }
 
-// local Source RCON. keep bind_address on localhost unless you use a password.
-// empty password accepts any Source RCON password.
+// Source RCON requires a password for non-loopback bind addresses.
+// On loopback, an empty password accepts any Source RCON password.
 "rcon"
 {
 	"enabled"		"0"

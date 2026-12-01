@@ -222,11 +222,6 @@ void RconServer::Start()
         return;
     }
 
-    if (config.m_rconPassword.empty())
-    {
-        Platform::Print("WARNING: RCON is enabled with an empty password; any Source RCON password will authenticate. Keep bind_address local or set rcon.password.\n");
-    }
-
     switch (m_listenerState.load())
     {
     case ListenerState::Starting:
@@ -421,6 +416,10 @@ void RconServer::ThreadMain()
         m_listenSocket = ToHandle(listenSocket);
     }
 
+    if (!hasPassword)
+    {
+        Platform::Print("WARNING: RCON is listening on loopback without password authentication.\n");
+    }
     Platform::Print("RCON: listening on %s:%s\n", GetConfig().m_rconBindAddress.c_str(), port.c_str());
 
     while (m_running.load())
