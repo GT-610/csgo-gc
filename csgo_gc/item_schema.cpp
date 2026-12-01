@@ -1232,7 +1232,7 @@ static void ParseAttributeAndItemName(std::string_view input, std::string_view &
     attribute = {};
     item = input;
 
-    if (input[0] != '[')
+    if (input.empty() || input.front() != '[')
         return;
 
     size_t attribEnd = input.find(']', 1);

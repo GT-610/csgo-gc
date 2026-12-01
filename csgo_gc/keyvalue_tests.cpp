@@ -69,6 +69,13 @@ bool DetailedFileResultsAreReported()
     return true;
 }
 
+bool RawFileReadsPreserveBytes()
+{
+    constexpr std::string_view Bytes{ "A\0\r\nB", 5 };
+    return WriteBytes(OutputPath, Bytes) && LoadFile(OutputPath) == Bytes
+        && LoadFile(MissingPath).empty() && LoadFile(".").empty();
+}
+
 bool Utf8BomIsAccepted()
 {
     constexpr std::string_view Contents{ "\xef\xbb\xbf\"value\" \"42\"\n" };
@@ -123,6 +130,7 @@ int main()
     RemoveTestFiles();
 
     bool success = DetailedFileResultsAreReported()
+        && RawFileReadsPreserveBytes()
         && Utf8BomIsAccepted()
         && ExistingFileIsAtomicallyReplaced()
         && SubkeysCanBeRemoved();

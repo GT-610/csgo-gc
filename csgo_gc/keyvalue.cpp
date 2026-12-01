@@ -130,33 +130,7 @@ private:
     int m_lineNumber;
 };
 
-std::string LoadFile(const char *path)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f)
-    {
-        return {};
-    }
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    std::string buffer;
-    buffer.resize(size);
-    long bytesRead = static_cast<long>(fread(buffer.data(), 1, size, f));
-
-    fclose(f);
-
-    if (bytesRead != size)
-    {
-        return {};
-    }
-
-    return buffer;
-}
-
-static KeyValueFileResult LoadKeyValueFile(const char *path, std::string &buffer)
+static KeyValueFileResult LoadFileContents(const char *path, std::string &buffer)
 {
     errno = 0;
     FILE *f = fopen(path, "rb");
@@ -172,7 +146,8 @@ static KeyValueFileResult LoadKeyValueFile(const char *path, std::string &buffer
     }
 
     long size = ftell(f);
-    if (size < 0 || fseek(f, 0, SEEK_SET) != 0)
+    if (size < 0 || static_cast<unsigned long>(size) > buffer.max_size()
+        || fseek(f, 0, SEEK_SET) != 0)
     {
         fclose(f);
         return KeyValueFileResult::ReadError;
@@ -192,6 +167,16 @@ static KeyValueFileResult LoadKeyValueFile(const char *path, std::string &buffer
     return readFailed ? KeyValueFileResult::ReadError : KeyValueFileResult::Success;
 }
 
+std::string LoadFile(const char *path)
+{
+    std::string buffer;
+    if (LoadFileContents(path, buffer) != KeyValueFileResult::Success)
+    {
+        return {};
+    }
+    return buffer;
+}
+
 KeyValue::KeyValue(std::string_view name)
     : m_name{ name }
 {
@@ -205,7 +190,7 @@ bool KeyValue::ParseFromFile(const char *path)
 KeyValueFileResult KeyValue::ParseFromFileDetailed(const char *path)
 {
     std::string data;
-    KeyValueFileResult result = LoadKeyValueFile(path, data);
+    KeyValueFileResult result = LoadFileContents(path, data);
     if (result != KeyValueFileResult::Success)
     {
         return result;

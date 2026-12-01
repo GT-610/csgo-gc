@@ -127,6 +127,26 @@ static bool MalformedMessageLengthsAreRejected()
     return !largeBody.ReadProtobuf(emptyBody) && !largeBody.IsValid();
 }
 
+static bool ProtobufHeaderAcceptsOptionalRoutingFields()
+{
+    constexpr uint32_t Type = k_EMsgGCClientHello | ProtobufMask;
+    CMsgProtoBufHeader header;
+    header.set_source_app_id(730);
+    header.set_job_id_target(42);
+    std::vector<uint8_t> frame(2 * sizeof(uint32_t) + header.ByteSizeLong());
+    const auto headerSize = static_cast<uint32_t>(header.ByteSizeLong());
+    std::memcpy(frame.data(), &Type, sizeof(Type));
+    std::memcpy(frame.data() + sizeof(Type), &headerSize, sizeof(headerSize));
+    if (!header.SerializeToArray(frame.data() + 2 * sizeof(uint32_t), headerSize))
+    {
+        return false;
+    }
+
+    GCMessageRead reader{ 0, frame.data(), static_cast<uint32_t>(frame.size()) };
+    CMsgClientHello hello;
+    return reader.IsValid() && reader.JobId() == JobIdInvalid && reader.ReadProtobuf(hello);
+}
+
 static bool ExtendedCraftResponseSerialization()
 {
     constexpr int16_t responseIndex = 12;
@@ -2099,6 +2119,61 @@ static bool WriteStatTrakFixtures()
         && inventory.WriteToFile("csgo_gc/inventory.txt")
         && unusualLootLists.WriteToFile("csgo_gc/unusual_loot_lists.txt")
         && gcLootLists.WriteToFile("csgo_gc/gc_loot_lists.txt");
+}
+
+static bool ItemAcknowledgementPreservesAttributeBits()
+{
+    struct Cleanup
+    {
+        ~Cleanup() { RemoveStatTrakFixtures(); }
+    } cleanup;
+    if (!TestFilesystem::MakeDirectory("csgo")
+        || !TestFilesystem::MakeDirectory("csgo/scripts")
+        || !TestFilesystem::MakeDirectory("csgo/scripts/items")
+        || !TestFilesystem::MakeDirectory("csgo_gc"))
+    {
+        return false;
+    }
+
+    KeyValue schema{ "root" };
+    KeyValue &itemsGame = schema.AddSubkey("items_game");
+    itemsGame.AddSubkey("items").AddSubkey("7").AddString("name", "weapon_ak47");
+    KeyValue &attributes = itemsGame.AddSubkey("attributes");
+    attributes.AddSubkey("8").AddNumber("stored_as_integer", 0);
+    attributes.AddSubkey("80").AddNumber("stored_as_integer", 1);
+
+    KeyValue fixture{ "inventory" };
+    fixture.AddNumber("format_version", 1);
+    KeyValue &item = fixture.AddSubkey("items").AddSubkey("1");
+    item.AddNumber("def_index", 7);
+    KeyValue &itemAttributes = item.AddSubkey("attributes");
+    itemAttributes.AddNumber("8", 0.375f);
+    itemAttributes.AddNumber("80", 12345);
+    if (!schema.WriteToFile("csgo/scripts/items/items_game.txt")
+        || !fixture.WriteToFile("csgo_gc/inventory.txt"))
+    {
+        return false;
+    }
+
+    constexpr uint64_t SteamId = 76561197960265729ull;
+    constexpr uint64_t ItemId = (uint64_t{ 1 } << 32) | (SteamId & UINT32_MAX);
+    Inventory inventory{ SteamId };
+    CMsgSetItemPositions request;
+    auto *position = request.add_item_positions();
+    position->set_item_id(ItemId);
+    position->set_position(1);
+    std::vector<CMsgItemAcknowledged> acknowledgements;
+    CMsgSOMultipleObjects update;
+    if (!inventory.SetItemPositions(request, acknowledgements, update)
+        || acknowledgements.size() != 1)
+    {
+        return false;
+    }
+
+    const auto &preview = acknowledgements.front().iteminfo();
+    return preview.itemid() == ItemId
+        && preview.has_paintwear() && preview.paintwear() == 0x3ec00000u // 0.375f
+        && preview.has_killeatervalue() && preview.killeatervalue() == 12345;
 }
 
 static bool MegaBundlesCreateAllEventPacks()
@@ -5236,6 +5311,8 @@ int main(int argc, char **argv)
         { "SyncCacheResetRequiresFullBaseline", SyncTests::CacheResetRequiresNewFullBaseline },
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
         { "MalformedMessageLengthsAreRejected", MalformedMessageLengthsAreRejected },
+        { "ProtobufHeaderAcceptsOptionalRoutingFields", ProtobufHeaderAcceptsOptionalRoutingFields },
+        { "ItemAcknowledgementPreservesAttributeBits", ItemAcknowledgementPreservesAttributeBits },
         { "InventoryInsertionsSurviveRehash", InventoryInsertionsSurviveRehash },
         { "JoinServerAddressHasNoTrailingWhitespace", JoinServerAddressHasNoTrailingWhitespace },
         { "SouvenirOpeningPublishesOnlyValidObjects", SouvenirOpeningPublishesOnlyValidObjects },

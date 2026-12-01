@@ -9,6 +9,8 @@
 #include "random.h"
 #include "souvenir.h"
 
+#include <bit>
+
 constexpr const char *InventoryFilePath = "csgo_gc/inventory.txt";
 constexpr uint64_t StatsSubscriptionCycleSeconds = 30ull * 24 * 60 * 60;
 
@@ -1652,37 +1654,6 @@ bool Inventory::OpenSouvenirPackage(uint64_t packageId,
     return true;
 }
 
-static int ItemWearLevel(float wearFloat)
-{
-    if (wearFloat < 0.07f)
-    {
-        // factory new
-        return 0;
-    }
-
-    if (wearFloat < 0.15f)
-    {
-        // minimal wear
-        return 1;
-    }
-
-    if (wearFloat < 0.37f)
-    {
-        // field tested
-        return 2;
-    }
-
-    if (wearFloat < 0.45f)
-    {
-        // well worn
-        return 3;
-    }
-
-    // battle scarred
-    return 4;
-}
-
-
 void Inventory::ItemToPreviewDataBlock(const CSOEconItem &item, CEconItemPreviewDataBlock &block)
 {
     block.set_accountid(item.account_id());
@@ -1710,13 +1681,13 @@ void Inventory::ItemToPreviewDataBlock(const CSOEconItem &item, CEconItemPreview
             break;
 
         case ItemSchema::AttributeTextureWear:
-        {
-            int wearLevel = ItemWearLevel(m_itemSchema.AttributeFloat(&attribute));
-            block.set_paintwear(wearLevel);
+            // The preview consumer treats this uint32 field as float bits.
+            block.set_paintwear(std::bit_cast<uint32_t>(m_itemSchema.AttributeFloat(&attribute)));
             break;
-        }
 
         case ItemSchema::AttributeKillEater:
+            // Kill eater is stored as an integer attribute, even though the
+            // client copies its bits through a float slot when building the view.
             block.set_killeatervalue(m_itemSchema.AttributeUint32(&attribute));
             break;
 
