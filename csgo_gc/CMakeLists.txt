@@ -153,6 +153,8 @@ if (BUILD_TESTING)
         gc_shared.cpp
         graffiti.cpp
         gc_message_tests.cpp
+        gc_message_non_prime_tests.cpp
+        overwatch_tests.cpp
         gc_server.cpp
         rcon_server.cpp
         gc_message.cpp
@@ -168,6 +170,7 @@ if (BUILD_TESTING)
 
     target_precompile_headers(gc_message_tests PRIVATE stdafx.h)
     target_link_libraries(gc_message_tests PRIVATE
+        legacy_tournaments
         MbedTLS::mbedcrypto
         csgo_gc_protobufs
         steam_api
@@ -236,89 +239,19 @@ if (BUILD_TESTING)
             WORKING_DIRECTORY "${config_workdir}" TIMEOUT 10)
     endforeach()
 
-    add_executable(overwatch_tests
-        appid.cpp
-        case_opening.cpp
-        config.cpp
-        gc_client.cpp
-        gcmm_client.cpp
-        gcmm_reservation.cpp
-        mm_probe.cpp
-        gc_shared.cpp
-        graffiti.cpp
-        gc_message.cpp
-        inventory.cpp
-        music_kit.cpp
-        game_types.cpp
-        item_schema.cpp
-        item_utils.cpp
-        keyvalue.cpp
-        networking_client.cpp
-        overwatch_tests.cpp
-        souvenir.cpp)
-
-    target_precompile_headers(overwatch_tests PRIVATE stdafx.h)
-    target_link_libraries(overwatch_tests PRIVATE
-        MbedTLS::mbedcrypto
-        csgo_gc_protobufs
-        steam_api
-        Threads::Threads)
-
-    if (MSVC)
-        target_compile_options(overwatch_tests PRIVATE /W4 /wd4244 /wd4819)
-        target_compile_definitions(overwatch_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
-    else()
-        target_compile_options(overwatch_tests PRIVATE -Wall -Wextra)
-    endif()
-
     set(OVERWATCH_TEST_WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/overwatch_test_workdir")
     file(MAKE_DIRECTORY "${OVERWATCH_TEST_WORKING_DIRECTORY}/csgo_gc")
     file(WRITE "${OVERWATCH_TEST_WORKING_DIRECTORY}/csgo_gc/config.txt"
         "\"overwatch_enabled\"\t\"1\"\n")
-    add_test(NAME overwatch_tests COMMAND overwatch_tests)
+    add_test(NAME overwatch_tests COMMAND gc_message_tests --overwatch)
     set_tests_properties(overwatch_tests PROPERTIES
         WORKING_DIRECTORY "${OVERWATCH_TEST_WORKING_DIRECTORY}")
-
-    add_executable(gc_message_non_prime_tests
-        appid.cpp
-        case_opening.cpp
-        config.cpp
-        gc_client.cpp
-        gcmm_client.cpp
-        gcmm_reservation.cpp
-        mm_probe.cpp
-        gc_shared.cpp
-        gc_message_non_prime_tests.cpp
-        gc_message.cpp
-        inventory.cpp
-        music_kit.cpp
-        game_types.cpp
-        item_schema.cpp
-        item_utils.cpp
-        keyvalue.cpp
-        graffiti.cpp
-        networking_client.cpp
-        souvenir.cpp)
-
-    target_precompile_headers(gc_message_non_prime_tests PRIVATE stdafx.h)
-    target_link_libraries(gc_message_non_prime_tests PRIVATE
-        MbedTLS::mbedcrypto
-        csgo_gc_protobufs
-        steam_api
-        Threads::Threads)
-
-    if (MSVC)
-        target_compile_options(gc_message_non_prime_tests PRIVATE /W4 /wd4244 /wd4819)
-        target_compile_definitions(gc_message_non_prime_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
-    else()
-        target_compile_options(gc_message_non_prime_tests PRIVATE -Wall -Wextra)
-    endif()
 
     set(NON_PRIME_TEST_WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gc_message_non_prime_test_workdir")
     file(MAKE_DIRECTORY "${NON_PRIME_TEST_WORKING_DIRECTORY}/csgo_gc")
     file(WRITE "${NON_PRIME_TEST_WORKING_DIRECTORY}/csgo_gc/config.txt"
         "\"prime_status\"\t\t\"0\"\n")  # trailing newline required by the keyvalue parser
-    add_test(NAME gc_message_non_prime_tests COMMAND gc_message_non_prime_tests)
+    add_test(NAME gc_message_non_prime_tests COMMAND gc_message_tests --non-prime)
     set_tests_properties(gc_message_non_prime_tests PROPERTIES
         WORKING_DIRECTORY "${NON_PRIME_TEST_WORKING_DIRECTORY}")
 
@@ -530,7 +463,13 @@ if (BUILD_TESTING)
     set_tests_properties(watch_passthrough_custom_app PROPERTIES
         WORKING_DIRECTORY "${watch_custom_app_workdir}" TIMEOUT 10)
 
-    foreach(target gc_message_tests gc_message_non_prime_tests overwatch_tests)
-        target_link_libraries(${target} PRIVATE legacy_tournaments)
+    # Keep each config mode in a separate process, and bound tests that do not
+    # already specify their own deadline (including the integration suite).
+    get_property(gc_tests DIRECTORY PROPERTY TESTS)
+    foreach(test IN LISTS gc_tests)
+        get_property(has_timeout TEST ${test} PROPERTY TIMEOUT SET)
+        if(NOT has_timeout)
+            set_tests_properties(${test} PROPERTIES TIMEOUT 60)
+        endif()
     endforeach()
 endif()

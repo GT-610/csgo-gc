@@ -58,9 +58,6 @@ bool IsEquippedMusicKit(const CSOEconItem &item, uint32_t musicKitSlot);
 // nullopt when the attribute is absent or not a 4-byte value.
 std::optional<uint32_t> ReadIntegerAttribute(const CSOEconItem &item, uint32_t attributeDefIndex);
 
-// Writes an attribute whose schema entry is marked "stored_as_integer".
-bool WriteIntegerAttribute(CSOEconItem &item, uint32_t attributeDefIndex, uint32_t value);
-
 // Decodes the music kit attributes of an item.
 AttributeValues ReadAttributeValues(const CSOEconItem &item);
 

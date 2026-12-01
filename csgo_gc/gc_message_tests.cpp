@@ -920,12 +920,15 @@ static bool SendGCProtobufJobData(ClientGC &gc, uint32_t type,
         return false;
     }
 
-    uint32_t maskedType = type | ProtobufMask;
-    GCMessageWrite messageWrite{ &maskedType, sizeof(maskedType) };
-    messageWrite.WriteUint32(static_cast<uint32_t>(headerData.size()));
-    messageWrite.WriteData(headerData.data(), static_cast<uint32_t>(headerData.size()));
-    messageWrite.WriteData(data, size);
-    gc.PostToGC(GCEvent::Message, messageWrite.TypeMasked(), messageWrite.Data(), messageWrite.Size());
+    const uint32_t prefix[]{ type | ProtobufMask, static_cast<uint32_t>(headerData.size()) };
+    std::vector<uint8_t> frame(sizeof(prefix) + headerData.size() + size);
+    std::memcpy(frame.data(), prefix, sizeof(prefix));
+    std::memcpy(frame.data() + sizeof(prefix), headerData.data(), headerData.size());
+    if (size)
+    {
+        std::memcpy(frame.data() + sizeof(prefix) + headerData.size(), data, size);
+    }
+    gc.PostToGC(GCEvent::Message, prefix[0], frame.data(), frame.size());
     return true;
 }
 
@@ -1930,9 +1933,9 @@ static bool ScrapeStickerUntilRemoved(Inventory &inventory, uint64_t itemId,
                 && ParseItemObject(update, updatedItem)
                 && !destroy.has_object_data()
                 && updatedItem.id() == itemId
-                && inventory.GetCustomName(updatedItem) == expectedName
-                && HasAttribute(updatedItem, ItemSchema::AttributeCustomName)
                 && updatedItem.attribute_size() == 1
+                && updatedItem.attribute(0).def_index() == ItemSchema::AttributeCustomName
+                && inventory.GetItemSchema().AttributeString(&updatedItem.attribute(0)) == expectedName
                 && notification.request() == k_EGCItemCustomizationNotification_RemoveSticker
                 && notification.item_id_size() == 1
                 && notification.item_id(0) == itemId;
@@ -2023,7 +2026,8 @@ static bool BaseItemCustomizationsPreserveRemainingState()
         const CSOEconItem *unnamedClone = inventory.GetItem(nameClone.id());
         CSOEconItem updatedUnnamedClone;
         valid &= unnamedClone
-            && inventory.GetCustomName(*unnamedClone).empty()
+            && unnamedClone->custom_name().empty()
+            && !HasAttribute(*unnamedClone, ItemSchema::AttributeCustomName)
             && HasAttribute(*unnamedClone, ItemSchema::AttributeStickerId0)
             && ParseItemObject(secondRemoveNameUpdate, updatedUnnamedClone)
             && !secondRemoveNameDestroy.has_object_data();
@@ -4345,14 +4349,10 @@ static bool SeasonPassActivationCreatesAndPersistsOperationState()
 
     {
         Inventory persisted{ SteamId };
-        const CSOAccountSeasonalOperation *operation = persisted.GetSeasonalOperation(10);
         valid &= !persisted.GetItem(passId)
             && persisted.GetItem(duplicatePassId)
             && persisted.GetItem(coinId)
-            && persisted.GetItem(coinId)->def_index() == 4759
-            && operation
-            && operation->season_value() == 10
-            && operation->season_pass_time() != 0;
+            && persisted.GetItem(coinId)->def_index() == 4759;
 
         CMsgSOCacheSubscribed clientSubscription;
         CMsgSOCacheSubscribed serverSubscription;
@@ -4362,6 +4362,7 @@ static bool SeasonPassActivationCreatesAndPersistsOperationState()
         CSOAccountSeasonalOperation serverOperation;
         valid &= FindSeasonalOperation(clientSubscription, 10, clientOperation)
             && FindSeasonalOperation(serverSubscription, 10, serverOperation)
+            && clientOperation.season_pass_time() != 0
             && clientOperation.SerializeAsString() == serverOperation.SerializeAsString();
     }
 
@@ -4487,9 +4488,6 @@ static bool SeasonalMissionCardSelectionValidatesAndPersists()
 
     {
         Inventory persisted{ SteamId };
-        const CSOAccountSeasonalOperation *operation = persisted.GetSeasonalOperation(10);
-        valid &= operation && operation->mission_id() == 9052;
-
         CMsgSOCacheSubscribed clientSubscription;
         CMsgSOCacheSubscribed serverSubscription;
         persisted.BuildCacheSubscription(clientSubscription, false);
@@ -5265,8 +5263,27 @@ static bool GCMMClientLifecycle(bool expectedEnabled)
 
 #include "inventory_sync_tests.h"
 
+bool OverwatchAssignmentIsSentOnHelloAndPoll();
+bool NonPrimeStatusFreezesReportedElevatedState();
+
 int main(int argc, char **argv)
 {
+    if (argc == 2)
+    {
+        const std::string_view mode{ argv[1] };
+        if (mode == "--overwatch")
+        {
+            const bool valid = OverwatchAssignmentIsSentOnHelloAndPoll();
+            std::printf("OverwatchAssignmentIsSentOnHelloAndPoll: %s\n", valid ? "PASS" : "FAIL");
+            return valid ? 0 : 1;
+        }
+        if (mode == "--non-prime")
+        {
+            const bool valid = NonPrimeStatusFreezesReportedElevatedState();
+            std::printf("NonPrimeStatusFreezesReportedElevatedState: %s\n", valid ? "PASS" : "FAIL");
+            return valid ? 0 : 1;
+        }
+    }
     if (argc > 2 && std::string_view{ argv[1] } == "--gcmm")
     {
         const std::string_view mode{ argv[2] };

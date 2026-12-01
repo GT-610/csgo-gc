@@ -215,12 +215,6 @@ const CSOEconItem *Inventory::GetItem(uint64_t itemId) const
     return &it->second;
 }
 
-std::string Inventory::GetCustomName(const CSOEconItem &item) const
-{
-    std::string name = GetCustomNameAttribute(m_itemSchema, item);
-    return name.empty() ? item.custom_name() : name;
-}
-
 bool Inventory::HasItemDefinition(uint32_t defIndex) const
 {
     return std::any_of(m_items.begin(), m_items.end(), [defIndex](const auto &pair) {
@@ -248,12 +242,6 @@ std::optional<Inventory::StatsSubscriptionState> Inventory::GetStatsSubscription
     }
 
     return std::nullopt;
-}
-
-const CSOAccountSeasonalOperation *Inventory::GetSeasonalOperation(uint32_t seasonValue) const
-{
-    auto operation = m_seasonalOperations.find(seasonValue);
-    return operation == m_seasonalOperations.end() ? nullptr : &operation->second;
 }
 
 std::optional<Inventory::PrestigeMedalPlan> Inventory::GetPrestigeMedalPlan(uint32_t year) const

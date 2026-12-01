@@ -50,26 +50,6 @@ std::optional<uint32_t> ReadIntegerAttribute(const CSOEconItem &item, uint32_t a
     return std::nullopt;
 }
 
-bool WriteIntegerAttribute(CSOEconItem &item, uint32_t attributeDefIndex, uint32_t value)
-{
-    for (int i = 0; i < item.attribute_size(); i++)
-    {
-        CSOEconItemAttribute *attribute = item.mutable_attribute(i);
-        if (attribute->def_index() != attributeDefIndex)
-        {
-            continue;
-        }
-
-        attribute->set_value_bytes(&value, sizeof(value));
-        return true;
-    }
-
-    CSOEconItemAttribute *attribute = item.add_attribute();
-    attribute->set_def_index(attributeDefIndex);
-    attribute->set_value_bytes(&value, sizeof(value));
-    return true;
-}
-
 // Decodes the music kit attributes of an item using the raw integer encoding.
 //
 // The ServerGC has no item schema loaded, so it cannot decode attributes through

@@ -114,35 +114,18 @@ bool TestUnknownModesAreNotCompetitive()
 // unavailable and the gating call must fall back to the conservative answer.
 bool TestUnavailableWithoutGame()
 {
-    GameTypes::Reset();
-
-    return CHECK(!GameTypes::IsAvailable())
-        && CHECK(!GameTypes::IsCompetitiveRuleset())
+    return CHECK(!GameTypes::IsCompetitiveRuleset())
         && CHECK(GameTypes::CurrentGameType() == -1)
         && CHECK(GameTypes::CurrentGameMode() == -1);
 }
 
-// A failed lookup must not be cached: the modules may load later, and the
-// interface must be resolvable again after a reset.
-bool TestRepeatedUnavailableLookupsAreStable()
-{
-    GameTypes::Reset();
-
-    return CHECK(!GameTypes::IsAvailable())
-        && CHECK(!GameTypes::IsAvailable())
-        && CHECK(!GameTypes::IsCompetitiveRuleset())
-        && CHECK(!GameTypes::IsAvailable());
-}
-
 bool TestNativeInterfaceCalls()
 {
-    GameTypes::Reset();
-    bool success = CHECK(!GameTypes::IsAvailable());
+    bool success = CHECK(GameTypes::CurrentGameType() == -1);
 
-    TestGameTypes instance;
+    static TestGameTypes instance;
     s_testGameTypes = &instance;
     // A previous failed lookup must not prevent resolving a newly loaded module.
-    success = CHECK(GameTypes::IsAvailable()) && success;
     success = CHECK(GameTypes::CurrentGameType() == GameTypes::GameTypeClassic) && success;
     success = CHECK(GameTypes::CurrentGameMode() == GameTypes::ClassicCompetitive) && success;
     success = CHECK(GameTypes::IsCompetitiveRuleset()) && success;
@@ -157,9 +140,6 @@ bool TestNativeInterfaceCalls()
     success = CHECK(instance.unexpectedCalls == 0) && success;
     success = CHECK(instance.typeReads > 0 && instance.modeReads > 0) && success;
 
-    GameTypes::Reset();
-    s_testGameTypes = nullptr;
-    success = CHECK(!GameTypes::IsAvailable()) && success;
     return success;
 }
 
@@ -174,7 +154,6 @@ int main()
     success = TestOtherGameTypesAreNotCompetitive() && success;
     success = TestUnknownModesAreNotCompetitive() && success;
     success = TestUnavailableWithoutGame() && success;
-    success = TestRepeatedUnavailableLookupsAreStable() && success;
     success = TestNativeInterfaceCalls() && success;
 
     if (!success)

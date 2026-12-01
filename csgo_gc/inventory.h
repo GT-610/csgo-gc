@@ -194,7 +194,6 @@ public:
         StorageResult outcome;
         
         bool Succeeded() const { return outcome == StorageResult::Success; }
-        bool ReachedCapacity() const { return outcome == StorageResult::CapacityExceeded; }
     };
 
     StorageTransaction DepositItemToStorage(uint64_t storageId, uint64_t itemId);
@@ -218,15 +217,12 @@ public:
         CMsgSOSingleObject weaponBUpdate;
         uint64_t weaponAId;
         uint64_t weaponBId;
-        
-        bool IsValid() const { return status == CounterSwapStatus::Completed; }
     };
 
     CounterSwapResult PerformCounterSwap(uint64_t toolId, uint64_t weaponAId, uint64_t weaponBId);
 
     const CSOEconItem *GetItem(uint64_t itemId) const;
     const ItemSchema &GetItemSchema() const { return m_itemSchema; }
-    std::string GetCustomName(const CSOEconItem &item) const;
 
     // Trade-up contract: craft 10 items of same rarity into 1 item of next rarity
     // Returns true on success, false on validation failure
@@ -258,7 +254,6 @@ public:
     };
 
     std::optional<StatsSubscriptionState> GetStatsSubscription() const;
-    const CSOAccountSeasonalOperation *GetSeasonalOperation(uint32_t seasonValue) const;
     const std::set<uint64_t> &EventFavorites() const { return m_eventFavorites; }
     bool SetEventFavorite(uint64_t eventId, bool favorite);
     bool Save() const { return WriteToFile(); }

@@ -17,18 +17,9 @@ static std::atomic<uint64_t> s_temporaryFileCounter{};
 // for writing binary keyvalues
 enum class BinaryCommand : uint8_t
 {
-    Subkey,
-    String,
-    Int,
-    Float,
-    Ptr,
-    Wstring,
-    Color,
-    Uint64,
-    CompiledIntByte,
-    CompiledInt0,
-    CompiledInt1,
-    Terminate
+    Subkey = 0,
+    String = 1,
+    Terminate = 11
 };
 
 class KeyValueParser
@@ -37,7 +28,6 @@ public:
     KeyValueParser(std::string_view str)
         : m_ptr{ str.begin() }
         , m_end{ str.end() }
-        , m_lineNumber{ 1 }
     {
     }
 
@@ -55,11 +45,6 @@ public:
             if (*m_ptr > ' ')
             {
                 break;
-            }
-
-            if (*m_ptr == '\n')
-            {
-                m_lineNumber++;
             }
 
             m_ptr++;
@@ -125,9 +110,6 @@ private:
 
     std::string_view::const_iterator m_ptr;
     std::string_view::const_iterator m_end;
-
-    // for error reports
-    int m_lineNumber;
 };
 
 static KeyValueFileResult LoadFileContents(const char *path, std::string &buffer)

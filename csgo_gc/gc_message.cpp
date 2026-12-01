@@ -162,13 +162,6 @@ GCMessageWrite::GCMessageWrite(uint32_t type, StructHeader header)
     }
 }
 
-GCMessageWrite::GCMessageWrite(const void *data, uint32_t size)
-{
-    assert(size >= sizeof(uint32_t));
-    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(data);
-    m_buffer.assign(bytes, bytes + size);
-}
-
 void GCMessageWrite::WriteData(const void *data, uint32_t size)
 {
     const uint8_t *bytes = reinterpret_cast<const uint8_t *>(data);
