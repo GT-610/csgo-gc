@@ -1131,23 +1131,36 @@ void ItemSchema::ParseAttributes(const KeyValue *attributesKey)
     }
 }
 
+// References to unordered_map entries survive rehash. Keep the first named
+// definition accepted for a numeric ID, in schema file order.
+template<typename Info, typename... Args>
+static void AddIndexedDefinition(std::unordered_map<std::string, Info> &byName,
+    std::unordered_map<uint32_t, const Info *> &byDefIndex, std::string_view name, Args &&...args)
+{
+    auto [it, inserted] = byName.try_emplace(std::string{ name }, std::forward<Args>(args)...);
+    if (inserted)
+    {
+        byDefIndex.try_emplace(it->second.m_defIndex, &it->second);
+    }
+}
+
 void ItemSchema::ParseStickerKits(const KeyValue *stickerKitsKey)
 {
     m_stickerKitInfo.reserve(stickerKitsKey->SubkeyCount());
+    m_stickerKitByDefIndex.reserve(stickerKitsKey->SubkeyCount());
 
     for (const KeyValue &stickerKitKey : *stickerKitsKey)
     {
         std::string_view name = stickerKitKey.GetString("name");
 
-        m_stickerKitInfo.emplace(std::piecewise_construct,
-            std::forward_as_tuple(name),
-            std::forward_as_tuple(stickerKitKey));
+        AddIndexedDefinition(m_stickerKitInfo, m_stickerKitByDefIndex, name, stickerKitKey);
     }
 }
 
 void ItemSchema::ParsePaintKits(const KeyValue *paintKitsKey)
 {
     m_paintKitInfo.reserve(paintKitsKey->SubkeyCount());
+    m_paintKitByDefIndex.reserve(paintKitsKey->SubkeyCount());
 
     float defaultMinFloat = 0.0f;
     float defaultMaxFloat = 1.0f;
@@ -1161,9 +1174,7 @@ void ItemSchema::ParsePaintKits(const KeyValue *paintKitsKey)
     {
         std::string_view name = paintKitKey.GetString("name");
 
-        m_paintKitInfo.emplace(std::piecewise_construct,
-            std::forward_as_tuple(name),
-            std::forward_as_tuple(paintKitKey, defaultMinFloat, defaultMaxFloat));
+        AddIndexedDefinition(m_paintKitInfo, m_paintKitByDefIndex, name, paintKitKey, defaultMinFloat, defaultMaxFloat);
     }
 }
 
@@ -1215,14 +1226,13 @@ void ItemSchema::ParsePaintKitRarities(const KeyValue *raritiesKey)
 void ItemSchema::ParseMusicDefinitions(const KeyValue *musicDefinitionsKey)
 {
     m_musicDefinitionInfo.reserve(musicDefinitionsKey->SubkeyCount());
+    m_musicDefinitionByDefIndex.reserve(musicDefinitionsKey->SubkeyCount());
 
     for (const KeyValue &musicDefinitionKey : *musicDefinitionsKey)
     {
         std::string_view name = musicDefinitionKey.GetString("name");
 
-        m_musicDefinitionInfo.emplace(std::piecewise_construct,
-            std::forward_as_tuple(name),
-            std::forward_as_tuple(musicDefinitionKey));
+        AddIndexedDefinition(m_musicDefinitionInfo, m_musicDefinitionByDefIndex, name, musicDefinitionKey);
     }
 }
 
@@ -1650,15 +1660,8 @@ std::vector<const StickerKitInfo *> ItemSchema::TournamentStickerKits(
 
 const StickerKitInfo *ItemSchema::StickerKitInfoByDefIndex(uint32_t defIndex) const
 {
-    for (const auto &pair : m_stickerKitInfo)
-    {
-        if (pair.second.m_defIndex == defIndex)
-        {
-            return &pair.second;
-        }
-    }
-
-    return nullptr;
+    auto it = m_stickerKitByDefIndex.find(defIndex);
+    return it == m_stickerKitByDefIndex.end() ? nullptr : it->second;
 }
 
 PaintKitInfo *ItemSchema::PaintKitInfoByName(std::string_view name)
@@ -1674,15 +1677,8 @@ PaintKitInfo *ItemSchema::PaintKitInfoByName(std::string_view name)
 
 const PaintKitInfo *ItemSchema::PaintKitInfoByDefIndex(uint32_t defIndex) const
 {
-    for (const auto &pair : m_paintKitInfo)
-    {
-        if (pair.second.m_defIndex == defIndex)
-        {
-            return &pair.second;
-        }
-    }
-
-    return nullptr;
+    auto it = m_paintKitByDefIndex.find(defIndex);
+    return it == m_paintKitByDefIndex.end() ? nullptr : it->second;
 }
 
 MusicDefinitionInfo *ItemSchema::MusicDefinitionInfoByName(std::string_view name)
@@ -1699,15 +1695,8 @@ MusicDefinitionInfo *ItemSchema::MusicDefinitionInfoByName(std::string_view name
 
 const MusicDefinitionInfo *ItemSchema::MusicDefinitionInfoByDefIndex(uint32_t defIndex) const
 {
-    for (const auto &pair : m_musicDefinitionInfo)
-    {
-        if (pair.second.m_defIndex == defIndex)
-        {
-            return &pair.second;
-        }
-    }
-
-    return nullptr;
+    auto it = m_musicDefinitionByDefIndex.find(defIndex);
+    return it == m_musicDefinitionByDefIndex.end() ? nullptr : it->second;
 }
 
 bool ItemSchema::GetCollectionsForPaintedItem(uint32_t defIndex, uint32_t paintKitDefIndex,

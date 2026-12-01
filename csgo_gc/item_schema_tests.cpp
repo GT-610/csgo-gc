@@ -116,6 +116,26 @@ public:
             && partiallyOverridden->m_maxFloat == 0.5f;
     }
 
+    bool DefinitionIndexLookupsShareNamedDefinitions()
+    {
+        KeyValue stickers{ "sticker_kits" };
+        stickers.AddSubkey("10").AddString("name", "first_sticker");
+        stickers.AddSubkey("11").AddString("name", "second_sticker");
+        schema.ParseStickerKits(&stickers);
+
+        KeyValue music{ "music_definitions" };
+        music.AddSubkey("10").AddString("name", "first_music");
+        music.AddSubkey("11").AddString("name", "second_music");
+        schema.ParseMusicDefinitions(&music);
+
+        const auto *sticker = schema.StickerKitInfoByDefIndex(11);
+        const auto *definition = schema.MusicDefinitionInfoByDefIndex(10);
+        return sticker && sticker == schema.FindStickerKitInfoByName("second_sticker")
+            && definition && definition == schema.MusicDefinitionInfoByName("first_music")
+            && !schema.StickerKitInfoByDefIndex(12)
+            && !schema.MusicDefinitionInfoByDefIndex(12);
+    }
+
     bool ParsePrestigeMedals()
     {
         KeyValue prefabs{ "prefabs" };
@@ -318,16 +338,15 @@ public:
         invalidCoupon.m_lootListName = "stattrak_invalid";
         invalidCoupon.m_willProduceStatTrak = true;
 
-        KeyValue paintKitKey{ "1" };
-        paintKitKey.AddString("name", "paint_test");
-        auto paintKit = schema.m_paintKitInfo.emplace("paint_test",
-            PaintKitInfo{ paintKitKey, 0.0f, 1.0f });
+        KeyValue paintKits{ "paint_kits" };
+        paintKits.AddSubkey("1").AddString("name", "paint_test");
+        schema.ParsePaintKits(&paintKits);
 
         const ItemInfo *targetInfo = schema.ItemInfoByDefIndex(100);
         LootListItem validLootItem;
         validLootItem.itemInfo = targetInfo;
         validLootItem.type = LootListItemPaintable;
-        validLootItem.paintKitInfo = &paintKit.first->second;
+        validLootItem.paintKitInfo = schema.PaintKitInfoByDefIndex(1);
         validLootItem.rarity = ItemSchema::RarityCommon;
         validLootItem.quality = ItemSchema::QualityUnique;
         schema.m_lootLists["stattrak_valid"].items.push_back(validLootItem);
@@ -403,7 +422,7 @@ static bool StickerSlotCountsFollowPrefabData()
 static bool PaintKitWearRangesInheritDefaults()
 {
     ItemSchemaTestFixture fixture;
-    return fixture.ParsePaintKitWearRanges();
+    return fixture.ParsePaintKitWearRanges() && fixture.DefinitionIndexLookupsShareNamedDefinitions();
 }
 
 static bool PrestigeMedalsUseSchemaYearAndSortedDefIndexes()
