@@ -46,7 +46,8 @@ bool WriteBytes(const char *path, std::string_view data)
 bool DetailedFileResultsAreReported()
 {
     KeyValue key{ "test" };
-    if (key.ParseFromFileDetailed(MissingPath) != KeyValueFileResult::NotFound)
+    if (key.ParseFromFileDetailed(MissingPath) != KeyValueFileResult::NotFound
+        || key.ParseFromFileDetailed(".") != KeyValueFileResult::ReadError)
     {
         return false;
     }

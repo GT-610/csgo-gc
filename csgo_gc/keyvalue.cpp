@@ -2,6 +2,7 @@
 #include "keyvalue.h"
 #include <cerrno>
 #include <cstdio>
+#include <sys/stat.h>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -115,36 +116,39 @@ private:
 static KeyValueFileResult LoadFileContents(const char *path, std::string &buffer)
 {
     errno = 0;
-    FILE *f = fopen(path, "rb");
-    if (!f)
+    std::unique_ptr<FILE, decltype(&fclose)> file{ fopen(path, "rb"), fclose };
+    if (!file)
     {
         return errno == ENOENT ? KeyValueFileResult::NotFound : KeyValueFileResult::ReadError;
     }
 
-    if (fseek(f, 0, SEEK_END) != 0)
+    // Query the open file: a directory can open successfully but its seek offsets
+    // are not byte counts and must never be used to size the buffer.
+#if defined(_WIN32)
+    struct _stat64 info{};
+    if (_fstat64(_fileno(file.get()), &info) != 0 || (info.st_mode & _S_IFMT) != _S_IFREG)
+#else
+    struct stat info{};
+    if (fstat(fileno(file.get()), &info) != 0 || !S_ISREG(info.st_mode))
+#endif
     {
-        fclose(f);
         return KeyValueFileResult::ReadError;
     }
 
-    long size = ftell(f);
-    if (size < 0 || static_cast<unsigned long>(size) > buffer.max_size()
-        || fseek(f, 0, SEEK_SET) != 0)
+    if (info.st_size < 0 || static_cast<uintmax_t>(info.st_size) > buffer.max_size())
     {
-        fclose(f);
         return KeyValueFileResult::ReadError;
     }
 
-    if (size == 0)
+    if (info.st_size == 0)
     {
-        fclose(f);
         return KeyValueFileResult::Empty;
     }
 
-    buffer.resize(static_cast<size_t>(size));
-    size_t bytesRead = fread(buffer.data(), 1, buffer.size(), f);
-    bool readFailed = bytesRead != buffer.size() || ferror(f);
-    readFailed |= fclose(f) != 0;
+    buffer.resize(static_cast<size_t>(info.st_size));
+    size_t bytesRead = fread(buffer.data(), 1, buffer.size(), file.get());
+    bool readFailed = bytesRead != buffer.size() || ferror(file.get());
+    readFailed |= fclose(file.release()) != 0;
 
     return readFailed ? KeyValueFileResult::ReadError : KeyValueFileResult::Success;
 }
