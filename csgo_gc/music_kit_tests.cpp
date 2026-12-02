@@ -160,38 +160,6 @@ bool TestEquippedMusicKitSlotDetection()
     return CHECK(!MusicKit::IsEquippedMusicKit(unequipped, MusicKitSlot));
 }
 
-// The raw integer encoding is shared so the schema-less server path reads the
-// same value the client wrote.
-bool TestIntegerAttributeRoundTrip()
-{
-    CSOEconItem item;
-    item.set_id(1);
-
-    if (!CHECK(!MusicKit::ReadIntegerAttribute(item, ItemSchema::AttributeKillEater)))
-    {
-        return false;
-    }
-
-    if (!CHECK(MusicKit::WriteIntegerAttribute(item, ItemSchema::AttributeKillEater, 12345)))
-    {
-        return false;
-    }
-
-    if (!CHECK(MusicKit::ReadIntegerAttribute(item, ItemSchema::AttributeKillEater) == 12345))
-    {
-        return false;
-    }
-
-    // Writing again replaces rather than appending.
-    if (!CHECK(MusicKit::WriteIntegerAttribute(item, ItemSchema::AttributeKillEater, 999)))
-    {
-        return false;
-    }
-
-    return CHECK(item.attribute_size() == 1)
-        && CHECK(MusicKit::ReadIntegerAttribute(item, ItemSchema::AttributeKillEater) == 999);
-}
-
 // An attribute stored in a non-integer width must be rejected rather than
 // reinterpreted as a bogus counter.
 bool TestWrongWidthAttributeIsRejected()
@@ -248,8 +216,6 @@ bool TestCompetitiveGate()
 // Without the game, the competitive gate must refuse rather than assume yes.
 bool TestCompetitiveGateFailsClosedWithoutGame()
 {
-    GameTypes::Reset();
-
     return CHECK(!MusicKit::ShouldTrackStatTrak(MusicKit::StatTrakGate::CompetitiveRuleset))
         && CHECK(MusicKit::ShouldTrackStatTrak(MusicKit::StatTrakGate::Always));
 }
@@ -265,7 +231,6 @@ int main()
     success = TestWeaponScoreTypeIsNotMusicKitStatTrak() && success;
     success = TestMissingScoreTypeIsNotStatTrak() && success;
     success = TestEquippedMusicKitSlotDetection() && success;
-    success = TestIntegerAttributeRoundTrip() && success;
     success = TestWrongWidthAttributeIsRejected() && success;
     success = TestCompetitiveGate() && success;
     success = TestCompetitiveGateFailsClosedWithoutGame() && success;

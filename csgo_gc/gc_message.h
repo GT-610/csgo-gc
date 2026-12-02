@@ -89,9 +89,6 @@ public:
     GCMessageWrite(uint32_t type);
     GCMessageWrite(uint32_t type, StructHeader header);
 
-    // already serialized data that just gets copied over, type parsed from the message
-    GCMessageWrite(const void *data, uint32_t size);
-
     GCMessageWrite(GCMessageWrite &&) = default;
     GCMessageWrite &operator=(GCMessageWrite &&) = default;
 

@@ -50,19 +50,8 @@ bool IsCompetitiveRuleset(int gameType, int gameMode);
 // gate behavior on it.
 bool IsCompetitiveRuleset();
 
-// Whether the game type and mode could be read at all. Distinguished from
-// IsCompetitiveRuleset() so a caller can tell "not competitive" apart from "we
-// could not tell", for example to log the difference.
-bool IsAvailable();
-
 // Raw current game type and mode, or -1 when unavailable. For logging.
 int CurrentGameType();
 int CurrentGameMode();
-
-// Forget the cached interface pointer so the next query resolves it again.
-// A failed lookup is not cached in the first place, so this exists for callers
-// that want to force a fresh resolution; the tests use it to put the module back
-// into a known state. Safe to call at any time.
-void Reset();
 
 } // namespace GameTypes

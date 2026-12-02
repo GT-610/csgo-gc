@@ -176,6 +176,10 @@ class ItemSchema
 public:
     ItemSchema();
 
+    // Loot lists and indices refer to definitions owned by this schema.
+    ItemSchema(const ItemSchema &) = delete;
+    ItemSchema &operator=(const ItemSchema &) = delete;
+
     float AttributeFloat(const CSOEconItemAttribute *attribute) const;
     uint32_t AttributeUint32(const CSOEconItemAttribute *attribute) const;
     std::string AttributeString(const CSOEconItemAttribute *attribute) const;
@@ -343,7 +347,6 @@ public:
         AttributeOperationDropsAwardedPurchased = 237,
         AttributeOperationDropsAwardedRedeemed = 240,
 
-        AttributeUpgradeLevel = 268,
         AttributeCasketItemsCount = 270,
         AttributeCasketModificationDate = 271,
         AttributeCasketIdLow = 272,
@@ -389,6 +392,11 @@ private:
     std::unordered_map<std::string, StickerKitInfo> m_stickerKitInfo;
     std::unordered_map<std::string, PaintKitInfo> m_paintKitInfo;
     std::unordered_map<std::string, MusicDefinitionInfo> m_musicDefinitionInfo;
+
+    std::unordered_map<uint32_t, const StickerKitInfo *> m_stickerKitByDefIndex;
+    std::unordered_map<uint32_t, const PaintKitInfo *> m_paintKitByDefIndex;
+    std::unordered_map<uint32_t, const MusicDefinitionInfo *> m_musicDefinitionByDefIndex;
+
     std::unordered_map<std::string, LootList> m_lootLists;
 
     std::unordered_map<std::string, ItemSet> m_itemSets;

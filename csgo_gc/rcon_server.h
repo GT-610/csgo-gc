@@ -35,8 +35,9 @@ private:
 
     void ThreadMain();
     void MarkListenerFailed();
-    void HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::atomic<bool>> finished);
-    bool HandlePacketBuffer(uintptr_t socketHandle, std::string &buffer, bool &authenticated);
+    using Clock = std::chrono::steady_clock;
+    void HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::atomic<bool>> finished, Clock::time_point authDeadline);
+    bool HandlePacketBuffer(uintptr_t socketHandle, std::string &buffer, bool &authenticated, Clock::time_point authDeadline);
     bool HandlePacket(uintptr_t socketHandle, int32_t requestId, int32_t type, std::string_view body, bool &authenticated);
     bool IsSourceRconPassword(std::string_view password) const;
     std::string ExecuteCommand(std::string command);

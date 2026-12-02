@@ -2,6 +2,7 @@
 #include "keyvalue.h"
 #include <cerrno>
 #include <cstdio>
+#include <sys/stat.h>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -17,18 +18,9 @@ static std::atomic<uint64_t> s_temporaryFileCounter{};
 // for writing binary keyvalues
 enum class BinaryCommand : uint8_t
 {
-    Subkey,
-    String,
-    Int,
-    Float,
-    Ptr,
-    Wstring,
-    Color,
-    Uint64,
-    CompiledIntByte,
-    CompiledInt0,
-    CompiledInt1,
-    Terminate
+    Subkey = 0,
+    String = 1,
+    Terminate = 11
 };
 
 class KeyValueParser
@@ -37,7 +29,6 @@ public:
     KeyValueParser(std::string_view str)
         : m_ptr{ str.begin() }
         , m_end{ str.end() }
-        , m_lineNumber{ 1 }
     {
     }
 
@@ -55,11 +46,6 @@ public:
             if (*m_ptr > ' ')
             {
                 break;
-            }
-
-            if (*m_ptr == '\n')
-            {
-                m_lineNumber++;
             }
 
             m_ptr++;
@@ -125,71 +111,56 @@ private:
 
     std::string_view::const_iterator m_ptr;
     std::string_view::const_iterator m_end;
-
-    // for error reports
-    int m_lineNumber;
 };
 
-std::string LoadFile(const char *path)
-{
-    FILE *f = fopen(path, "rb");
-    if (!f)
-    {
-        return {};
-    }
-
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    std::string buffer;
-    buffer.resize(size);
-    long bytesRead = static_cast<long>(fread(buffer.data(), 1, size, f));
-
-    fclose(f);
-
-    if (bytesRead != size)
-    {
-        return {};
-    }
-
-    return buffer;
-}
-
-static KeyValueFileResult LoadKeyValueFile(const char *path, std::string &buffer)
+static KeyValueFileResult LoadFileContents(const char *path, std::string &buffer)
 {
     errno = 0;
-    FILE *f = fopen(path, "rb");
-    if (!f)
+    std::unique_ptr<FILE, decltype(&fclose)> file{ fopen(path, "rb"), fclose };
+    if (!file)
     {
         return errno == ENOENT ? KeyValueFileResult::NotFound : KeyValueFileResult::ReadError;
     }
 
-    if (fseek(f, 0, SEEK_END) != 0)
+    // Query the open file: a directory can open successfully but its seek offsets
+    // are not byte counts and must never be used to size the buffer.
+#if defined(_WIN32)
+    struct _stat64 info{};
+    if (_fstat64(_fileno(file.get()), &info) != 0 || (info.st_mode & _S_IFMT) != _S_IFREG)
+#else
+    struct stat info{};
+    if (fstat(fileno(file.get()), &info) != 0 || !S_ISREG(info.st_mode))
+#endif
     {
-        fclose(f);
         return KeyValueFileResult::ReadError;
     }
 
-    long size = ftell(f);
-    if (size < 0 || fseek(f, 0, SEEK_SET) != 0)
+    if (info.st_size < 0 || static_cast<uintmax_t>(info.st_size) > buffer.max_size())
     {
-        fclose(f);
         return KeyValueFileResult::ReadError;
     }
 
-    if (size == 0)
+    if (info.st_size == 0)
     {
-        fclose(f);
         return KeyValueFileResult::Empty;
     }
 
-    buffer.resize(static_cast<size_t>(size));
-    size_t bytesRead = fread(buffer.data(), 1, buffer.size(), f);
-    bool readFailed = bytesRead != buffer.size() || ferror(f);
-    readFailed |= fclose(f) != 0;
+    buffer.resize(static_cast<size_t>(info.st_size));
+    size_t bytesRead = fread(buffer.data(), 1, buffer.size(), file.get());
+    bool readFailed = bytesRead != buffer.size() || ferror(file.get());
+    readFailed |= fclose(file.release()) != 0;
 
     return readFailed ? KeyValueFileResult::ReadError : KeyValueFileResult::Success;
+}
+
+std::string LoadFile(const char *path)
+{
+    std::string buffer;
+    if (LoadFileContents(path, buffer) != KeyValueFileResult::Success)
+    {
+        return {};
+    }
+    return buffer;
 }
 
 KeyValue::KeyValue(std::string_view name)
@@ -205,7 +176,7 @@ bool KeyValue::ParseFromFile(const char *path)
 KeyValueFileResult KeyValue::ParseFromFileDetailed(const char *path)
 {
     std::string data;
-    KeyValueFileResult result = LoadKeyValueFile(path, data);
+    KeyValueFileResult result = LoadFileContents(path, data);
     if (result != KeyValueFileResult::Success)
     {
         return result;

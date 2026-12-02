@@ -76,7 +76,6 @@ enum SOTypeId : uint32_t
 {
     SOTypeItem = 1,
     SOTypePersonaDataPublic = 2,
-    SOTypeEquipSlot = 3,
     SOTypeGameAccountClient = 7,
     SOTypeAccountRecurringSubscription = 39,
     SOTypeAccountSeasonalOperation = 41,

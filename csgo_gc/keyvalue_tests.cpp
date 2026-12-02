@@ -46,7 +46,8 @@ bool WriteBytes(const char *path, std::string_view data)
 bool DetailedFileResultsAreReported()
 {
     KeyValue key{ "test" };
-    if (key.ParseFromFileDetailed(MissingPath) != KeyValueFileResult::NotFound)
+    if (key.ParseFromFileDetailed(MissingPath) != KeyValueFileResult::NotFound
+        || key.ParseFromFileDetailed(".") != KeyValueFileResult::ReadError)
     {
         return false;
     }
@@ -67,6 +68,13 @@ bool DetailedFileResultsAreReported()
     }
 
     return true;
+}
+
+bool RawFileReadsPreserveBytes()
+{
+    constexpr std::string_view Bytes{ "A\0\r\nB", 5 };
+    return WriteBytes(OutputPath, Bytes) && LoadFile(OutputPath) == Bytes
+        && LoadFile(MissingPath).empty() && LoadFile(".").empty();
 }
 
 bool Utf8BomIsAccepted()
@@ -123,6 +131,7 @@ int main()
     RemoveTestFiles();
 
     bool success = DetailedFileResultsAreReported()
+        && RawFileReadsPreserveBytes()
         && Utf8BomIsAccepted()
         && ExistingFileIsAtomicallyReplaced()
         && SubkeysCanBeRemoved();

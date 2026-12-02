@@ -13,6 +13,14 @@ permissions:
   contents: read
 
 jobs:
+  gcmm-coordinator-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@v4
+    - name: Test the GCMM coordinator
+      run: python3 -m unittest discover -s examples/gcmm -p test_coordinator.py -v
+
   build:
     runs-on: ${{ matrix.os }}
 
@@ -400,7 +408,7 @@ jobs:
 
   publish:
     if: github.event_name != 'pull_request'
-    needs: build
+    needs: [build, gcmm-coordinator-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write

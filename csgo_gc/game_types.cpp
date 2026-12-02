@@ -120,11 +120,6 @@ bool IsCompetitiveRuleset(int gameType, int gameMode)
             || gameMode == ClassicScrimComp5v5);
 }
 
-bool IsAvailable()
-{
-    return ReadValue(GetCurrentGameTypeIndex).has_value();
-}
-
 int CurrentGameType()
 {
     return ReadValue(GetCurrentGameTypeIndex).value_or(-1);
@@ -150,12 +145,6 @@ bool IsCompetitiveRuleset()
     }
 
     return IsCompetitiveRuleset(*gameType, *gameMode);
-}
-
-void Reset()
-{
-    std::lock_guard<std::mutex> lock{ s_mutex };
-    s_gameTypes = nullptr;
 }
 
 } // namespace GameTypes

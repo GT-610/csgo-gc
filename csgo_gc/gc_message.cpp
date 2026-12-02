@@ -42,18 +42,8 @@ GCMessageRead::GCMessageRead(uint32_t type, const void *data, uint32_t size)
                 return;
             }
 
-            assert(header.client_steam_id() == 0);
-            assert(header.client_session_id() == 0);
-            assert(header.source_app_id() == 0);
-            assert(header.job_id_source() != JobIdInvalid);
-            assert(header.job_id_target() == JobIdInvalid);
-            assert(header.target_job_name() == "");
-            assert(header.eresult() == 2);
-            assert(header.error_message() == "");
-            assert(header.ip() == 0);
-            assert(header.gc_msg_src() == 0);
-            assert(header.gc_dir_index_source() == 0);
-
+            // The generic reader only consumes the source job ID. Optional
+            // routing and status fields may be populated by other peers.
             m_jobId = header.job_id_source();
         }
     }
@@ -170,13 +160,6 @@ GCMessageWrite::GCMessageWrite(uint32_t type, StructHeader header)
         WriteUint64(JobIdInvalid);
         WriteUint64(JobIdInvalid);
     }
-}
-
-GCMessageWrite::GCMessageWrite(const void *data, uint32_t size)
-{
-    assert(size >= sizeof(uint32_t));
-    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(data);
-    m_buffer.assign(bytes, bytes + size);
 }
 
 void GCMessageWrite::WriteData(const void *data, uint32_t size)

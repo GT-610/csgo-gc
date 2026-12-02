@@ -17,6 +17,7 @@ struct RconServerTestAccess
     }
 };
 
+#include <bit>
 #include <cstring>
 #include <cstdio>
 
@@ -125,6 +126,26 @@ static bool MalformedMessageLengthsAreRejected()
     // payload before calling protobuf's int-sized ParseFromArray API.
     GCMessageRead largeBody{ 0, header, 0xffffffffu };
     return !largeBody.ReadProtobuf(emptyBody) && !largeBody.IsValid();
+}
+
+static bool ProtobufHeaderAcceptsOptionalRoutingFields()
+{
+    constexpr uint32_t Type = k_EMsgGCClientHello | ProtobufMask;
+    CMsgProtoBufHeader header;
+    header.set_source_app_id(730);
+    header.set_job_id_target(42);
+    std::vector<uint8_t> frame(2 * sizeof(uint32_t) + header.ByteSizeLong());
+    const auto headerSize = static_cast<uint32_t>(header.ByteSizeLong());
+    std::memcpy(frame.data(), &Type, sizeof(Type));
+    std::memcpy(frame.data() + sizeof(Type), &headerSize, sizeof(headerSize));
+    if (!header.SerializeToArray(frame.data() + 2 * sizeof(uint32_t), headerSize))
+    {
+        return false;
+    }
+
+    GCMessageRead reader{ 0, frame.data(), static_cast<uint32_t>(frame.size()) };
+    CMsgClientHello hello;
+    return reader.IsValid() && reader.JobId() == JobIdInvalid && reader.ReadProtobuf(hello);
 }
 
 static bool ExtendedCraftResponseSerialization()
@@ -900,12 +921,15 @@ static bool SendGCProtobufJobData(ClientGC &gc, uint32_t type,
         return false;
     }
 
-    uint32_t maskedType = type | ProtobufMask;
-    GCMessageWrite messageWrite{ &maskedType, sizeof(maskedType) };
-    messageWrite.WriteUint32(static_cast<uint32_t>(headerData.size()));
-    messageWrite.WriteData(headerData.data(), static_cast<uint32_t>(headerData.size()));
-    messageWrite.WriteData(data, size);
-    gc.PostToGC(GCEvent::Message, messageWrite.TypeMasked(), messageWrite.Data(), messageWrite.Size());
+    const uint32_t prefix[]{ type | ProtobufMask, static_cast<uint32_t>(headerData.size()) };
+    std::vector<uint8_t> frame(sizeof(prefix) + headerData.size() + size);
+    std::memcpy(frame.data(), prefix, sizeof(prefix));
+    std::memcpy(frame.data() + sizeof(prefix), headerData.data(), headerData.size());
+    if (size)
+    {
+        std::memcpy(frame.data() + sizeof(prefix) + headerData.size(), data, size);
+    }
+    gc.PostToGC(GCEvent::Message, prefix[0], frame.data(), frame.size());
     return true;
 }
 
@@ -1910,9 +1934,9 @@ static bool ScrapeStickerUntilRemoved(Inventory &inventory, uint64_t itemId,
                 && ParseItemObject(update, updatedItem)
                 && !destroy.has_object_data()
                 && updatedItem.id() == itemId
-                && inventory.GetCustomName(updatedItem) == expectedName
-                && HasAttribute(updatedItem, ItemSchema::AttributeCustomName)
                 && updatedItem.attribute_size() == 1
+                && updatedItem.attribute(0).def_index() == ItemSchema::AttributeCustomName
+                && inventory.GetItemSchema().AttributeString(&updatedItem.attribute(0)) == expectedName
                 && notification.request() == k_EGCItemCustomizationNotification_RemoveSticker
                 && notification.item_id_size() == 1
                 && notification.item_id(0) == itemId;
@@ -2003,7 +2027,8 @@ static bool BaseItemCustomizationsPreserveRemainingState()
         const CSOEconItem *unnamedClone = inventory.GetItem(nameClone.id());
         CSOEconItem updatedUnnamedClone;
         valid &= unnamedClone
-            && inventory.GetCustomName(*unnamedClone).empty()
+            && unnamedClone->custom_name().empty()
+            && !HasAttribute(*unnamedClone, ItemSchema::AttributeCustomName)
             && HasAttribute(*unnamedClone, ItemSchema::AttributeStickerId0)
             && ParseItemObject(secondRemoveNameUpdate, updatedUnnamedClone)
             && !secondRemoveNameDestroy.has_object_data();
@@ -2099,6 +2124,98 @@ static bool WriteStatTrakFixtures()
         && inventory.WriteToFile("csgo_gc/inventory.txt")
         && unusualLootLists.WriteToFile("csgo_gc/unusual_loot_lists.txt")
         && gcLootLists.WriteToFile("csgo_gc/gc_loot_lists.txt");
+}
+
+static bool ItemAcknowledgementPreservesAttributeBits()
+{
+    struct Cleanup
+    {
+        ~Cleanup() { RemoveStatTrakFixtures(); }
+    } cleanup;
+    if (!TestFilesystem::MakeDirectory("csgo")
+        || !TestFilesystem::MakeDirectory("csgo/scripts")
+        || !TestFilesystem::MakeDirectory("csgo/scripts/items")
+        || !TestFilesystem::MakeDirectory("csgo_gc"))
+    {
+        return false;
+    }
+
+    KeyValue schema{ "root" };
+    KeyValue &itemsGame = schema.AddSubkey("items_game");
+    itemsGame.AddSubkey("items").AddSubkey("7").AddString("name", "weapon_ak47");
+    KeyValue &attributes = itemsGame.AddSubkey("attributes");
+    attributes.AddSubkey("8").AddNumber("stored_as_integer", 0);
+    attributes.AddSubkey("80").AddNumber("stored_as_integer", 1);
+
+    const struct WearCase
+    {
+        const char *text;
+        float value;
+    } wearCases[]{
+        { "0.375000", 0.375f },
+        { "0.0000004", 0.0000004f },
+        { "0.6543219", 0.6543219f },
+    };
+
+    constexpr uint64_t SteamId = 76561197960265729ull;
+    constexpr uint32_t KillEaterValue = 12345;
+    KeyValue fixture{ "inventory" };
+    fixture.AddNumber("format_version", 1);
+    KeyValue &items = fixture.AddSubkey("items");
+    CMsgSetItemPositions request;
+    for (size_t i = 0; i < std::size(wearCases); ++i)
+    {
+        const uint64_t highItemId = i + 1;
+        KeyValue &item = items.AddSubkey(std::to_string(highItemId));
+        item.AddNumber("def_index", 7);
+        KeyValue &itemAttributes = item.AddSubkey("attributes");
+        itemAttributes.AddString("8", wearCases[i].text);
+        itemAttributes.AddNumber("80", KillEaterValue);
+
+        auto *position = request.add_item_positions();
+        position->set_item_id((highItemId << 32) | (SteamId & UINT32_MAX));
+        position->set_position(static_cast<uint32_t>(highItemId));
+    }
+    if (!schema.WriteToFile("csgo/scripts/items/items_game.txt")
+        || !fixture.WriteToFile("csgo_gc/inventory.txt"))
+    {
+        return false;
+    }
+
+    const auto checkPreviews = [&](Inventory &inventory)
+    {
+        std::vector<CMsgItemAcknowledged> acknowledgements;
+        CMsgSOMultipleObjects update;
+        if (!inventory.SetItemPositions(request, acknowledgements, update)
+            || acknowledgements.size() != std::size(wearCases))
+        {
+            return false;
+        }
+
+        for (size_t i = 0; i < std::size(wearCases); ++i)
+        {
+            const auto &preview = acknowledgements[i].iteminfo();
+            if (preview.itemid() != request.item_positions(static_cast<int>(i)).item_id()
+                || !preview.has_paintwear() || preview.paintwear() != std::bit_cast<uint32_t>(wearCases[i].value)
+                || !preview.has_killeatervalue() || preview.killeatervalue() != KillEaterValue)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    };
+
+    {
+        Inventory inventory{ SteamId };
+        if (!checkPreviews(inventory) || !inventory.Save())
+        {
+            return false;
+        }
+    }
+
+    Inventory reloaded{ SteamId };
+    return checkPreviews(reloaded);
 }
 
 static bool MegaBundlesCreateAllEventPacks()
@@ -4270,14 +4387,10 @@ static bool SeasonPassActivationCreatesAndPersistsOperationState()
 
     {
         Inventory persisted{ SteamId };
-        const CSOAccountSeasonalOperation *operation = persisted.GetSeasonalOperation(10);
         valid &= !persisted.GetItem(passId)
             && persisted.GetItem(duplicatePassId)
             && persisted.GetItem(coinId)
-            && persisted.GetItem(coinId)->def_index() == 4759
-            && operation
-            && operation->season_value() == 10
-            && operation->season_pass_time() != 0;
+            && persisted.GetItem(coinId)->def_index() == 4759;
 
         CMsgSOCacheSubscribed clientSubscription;
         CMsgSOCacheSubscribed serverSubscription;
@@ -4287,6 +4400,7 @@ static bool SeasonPassActivationCreatesAndPersistsOperationState()
         CSOAccountSeasonalOperation serverOperation;
         valid &= FindSeasonalOperation(clientSubscription, 10, clientOperation)
             && FindSeasonalOperation(serverSubscription, 10, serverOperation)
+            && clientOperation.season_pass_time() != 0
             && clientOperation.SerializeAsString() == serverOperation.SerializeAsString();
     }
 
@@ -4412,9 +4526,6 @@ static bool SeasonalMissionCardSelectionValidatesAndPersists()
 
     {
         Inventory persisted{ SteamId };
-        const CSOAccountSeasonalOperation *operation = persisted.GetSeasonalOperation(10);
-        valid &= operation && operation->mission_id() == 9052;
-
         CMsgSOCacheSubscribed clientSubscription;
         CMsgSOCacheSubscribed serverSubscription;
         persisted.BuildCacheSubscription(clientSubscription, false);
@@ -5190,8 +5301,27 @@ static bool GCMMClientLifecycle(bool expectedEnabled)
 
 #include "inventory_sync_tests.h"
 
+bool OverwatchAssignmentIsSentOnHelloAndPoll();
+bool NonPrimeStatusFreezesReportedElevatedState();
+
 int main(int argc, char **argv)
 {
+    if (argc == 2)
+    {
+        const std::string_view mode{ argv[1] };
+        if (mode == "--overwatch")
+        {
+            const bool valid = OverwatchAssignmentIsSentOnHelloAndPoll();
+            std::printf("OverwatchAssignmentIsSentOnHelloAndPoll: %s\n", valid ? "PASS" : "FAIL");
+            return valid ? 0 : 1;
+        }
+        if (mode == "--non-prime")
+        {
+            const bool valid = NonPrimeStatusFreezesReportedElevatedState();
+            std::printf("NonPrimeStatusFreezesReportedElevatedState: %s\n", valid ? "PASS" : "FAIL");
+            return valid ? 0 : 1;
+        }
+    }
     if (argc > 2 && std::string_view{ argv[1] } == "--gcmm")
     {
         const std::string_view mode{ argv[2] };
@@ -5236,6 +5366,8 @@ int main(int argc, char **argv)
         { "SyncCacheResetRequiresFullBaseline", SyncTests::CacheResetRequiresNewFullBaseline },
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
         { "MalformedMessageLengthsAreRejected", MalformedMessageLengthsAreRejected },
+        { "ProtobufHeaderAcceptsOptionalRoutingFields", ProtobufHeaderAcceptsOptionalRoutingFields },
+        { "ItemAcknowledgementPreservesAttributeBits", ItemAcknowledgementPreservesAttributeBits },
         { "InventoryInsertionsSurviveRehash", InventoryInsertionsSurviveRehash },
         { "JoinServerAddressHasNoTrailingWhitespace", JoinServerAddressHasNoTrailingWhitespace },
         { "SouvenirOpeningPublishesOnlyValidObjects", SouvenirOpeningPublishesOnlyValidObjects },

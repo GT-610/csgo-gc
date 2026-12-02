@@ -6,6 +6,7 @@
 #include <system_error>
 
 #ifdef _WIN32
+#define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -26,6 +27,9 @@ constexpr int32_t SourceRconAuth = 3;
 constexpr int32_t SourceRconAuthResponse = 2;
 constexpr int32_t SourceRconMinPacketSize = 10; // request id + type + two null bytes
 constexpr int32_t SourceRconMaxPacketSize = 4096;
+constexpr size_t MaxConcurrentConnections = 32;
+constexpr auto AuthTimeout = std::chrono::seconds{ 5 };
+constexpr auto SocketIoTimeout = std::chrono::milliseconds{ 1000 };
 
 #ifdef _WIN32
 using SocketType = SOCKET;
@@ -82,6 +86,35 @@ int LastSocketError()
 #endif
 }
 
+bool SetSocketTimeout(SocketType socket, int option, std::chrono::milliseconds duration)
+{
+    auto milliseconds = duration.count();
+#ifdef _WIN32
+    const DWORD timeout = static_cast<DWORD>(milliseconds);
+    return setsockopt(socket, SOL_SOCKET, option, reinterpret_cast<const char *>(&timeout), sizeof(timeout)) == 0;
+#else
+    timeval timeout{};
+    timeout.tv_sec = milliseconds / 1000;
+    timeout.tv_usec = (milliseconds % 1000) * 1000;
+    return setsockopt(socket, SOL_SOCKET, option, &timeout, sizeof(timeout)) == 0;
+#endif
+}
+
+bool IsLoopbackAddress(const addrinfo &address)
+{
+    if (address.ai_family == AF_INET && address.ai_addrlen >= sizeof(sockaddr_in))
+    {
+        const auto *ipv4 = reinterpret_cast<const sockaddr_in *>(address.ai_addr);
+        return (ntohl(ipv4->sin_addr.s_addr) >> 24) == 127;
+    }
+    if (address.ai_family == AF_INET6 && address.ai_addrlen >= sizeof(sockaddr_in6))
+    {
+        const auto *ipv6 = reinterpret_cast<const sockaddr_in6 *>(address.ai_addr);
+        return IN6_IS_ADDR_LOOPBACK(&ipv6->sin6_addr);
+    }
+    return false;
+}
+
 int32_t ReadInt32LE(const char *data)
 {
     const auto *bytes = reinterpret_cast<const unsigned char *>(data);
@@ -132,7 +165,8 @@ bool SendSourcePacket(SocketType socket, int32_t requestId, int32_t type, std::s
 {
     if (body.size() > static_cast<size_t>(SourceRconMaxPacketSize - SourceRconMinPacketSize))
     {
-        body = body.substr(0, static_cast<size_t>(SourceRconMaxPacketSize - SourceRconMinPacketSize));
+        // Existing clients expect one response packet per command.
+        body = "ERR response_too_long";
     }
 
     std::string packet;
@@ -203,11 +237,6 @@ void RconServer::Start()
     {
         Platform::Print("RCON: disabled\n");
         return;
-    }
-
-    if (config.m_rconPassword.empty())
-    {
-        Platform::Print("WARNING: RCON is enabled with an empty password; any Source RCON password will authenticate. Keep bind_address local or set rcon.password.\n");
     }
 
     switch (m_listenerState.load())
@@ -322,11 +351,19 @@ void RconServer::ThreadMain()
         return;
     }
 
+    const bool hasPassword = !GetConfig().m_rconPassword.empty();
+    bool allowedAddress = false;
     SocketType listenSocket = InvalidSocket;
     const char *failedOperation = "socket";
     int socketError = 0;
     for (addrinfo *it = result; it; it = it->ai_next)
     {
+        if (!hasPassword && !IsLoopbackAddress(*it))
+        {
+            continue;
+        }
+        allowedAddress = true;
+
         listenSocket = socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (listenSocket == InvalidSocket)
         {
@@ -360,6 +397,14 @@ void RconServer::ThreadMain()
 
     freeaddrinfo(result);
 
+    if (!allowedAddress)
+    {
+        MarkListenerFailed();
+        Platform::Print("RCON: a password is required for a non-loopback bind address (%s); disabled for this process\n",
+            GetConfig().m_rconBindAddress.c_str());
+        return;
+    }
+
     if (listenSocket == InvalidSocket)
     {
         MarkListenerFailed();
@@ -388,6 +433,10 @@ void RconServer::ThreadMain()
         m_listenSocket = ToHandle(listenSocket);
     }
 
+    if (!hasPassword)
+    {
+        Platform::Print("WARNING: RCON is listening on loopback without password authentication.\n");
+    }
     Platform::Print("RCON: listening on %s:%s\n", GetConfig().m_rconBindAddress.c_str(), port.c_str());
 
     while (m_running.load())
@@ -403,14 +452,29 @@ void RconServer::ThreadMain()
             break;
         }
 
-        {
-            std::lock_guard lock{ m_mutex };
-            auto finished = std::make_shared<std::atomic<bool>>(false);
-            m_connectionThreads.push_back(ConnectionWorker{
-                std::thread{&RconServer::HandleConnection, this, ToHandle(clientSocket), finished},
-                finished });
-        }
+        const auto authDeadline = Clock::now() + AuthTimeout;
         ReapFinishedConnectionThreads();
+
+        std::lock_guard lock{ m_mutex };
+        if (m_connectionThreads.size() >= MaxConcurrentConnections)
+        {
+            CloseSocket(clientSocket);
+            continue;
+        }
+
+        auto finished = std::make_shared<std::atomic<bool>>(false);
+        auto &worker = m_connectionThreads.emplace_back();
+        worker.finished = finished;
+        try
+        {
+            worker.thread = std::thread{ &RconServer::HandleConnection, this, ToHandle(clientSocket), finished, authDeadline };
+        }
+        catch (const std::system_error &error)
+        {
+            m_connectionThreads.pop_back();
+            CloseSocket(clientSocket);
+            Platform::Print("RCON: failed to start connection thread (error %d)\n", error.code().value());
+        }
     }
 
     {
@@ -439,7 +503,7 @@ void RconServer::MarkListenerFailed()
     }
 }
 
-void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::atomic<bool>> finished)
+void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::atomic<bool>> finished, Clock::time_point authDeadline)
 {
     SocketType socket = FromHandle(socketHandle);
 
@@ -448,21 +512,34 @@ void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::a
     setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
 #endif
 
-#ifdef _WIN32
-    DWORD timeoutMs = 1000;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
-#else
-    timeval timeout{};
-    timeout.tv_sec = 1;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-#endif
-
+    const bool sendTimeoutSet = SetSocketTimeout(socket, SO_SNDTIMEO, SocketIoTimeout);
+    std::chrono::milliseconds receiveTimeout{};
     std::string buffer;
     char chunk[1024];
     bool authenticated = false;
 
-    while (m_running.load())
+    while (sendTimeoutSet && m_running.load())
     {
+        auto timeout = SocketIoTimeout;
+        if (!authenticated)
+        {
+            const auto remaining = authDeadline - Clock::now();
+            if (remaining <= Clock::duration::zero())
+            {
+                break;
+            }
+            // A zero socket timeout means wait forever, so round up to milliseconds.
+            timeout = std::min(timeout, std::chrono::ceil<std::chrono::milliseconds>(remaining));
+        }
+        if (timeout != receiveTimeout)
+        {
+            if (!SetSocketTimeout(socket, SO_RCVTIMEO, timeout))
+            {
+                break;
+            }
+            receiveTimeout = timeout;
+        }
+
         int received = recv(socket, chunk, sizeof(chunk), 0);
         if (received == 0)
         {
@@ -487,7 +564,7 @@ void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::a
 
         buffer.append(chunk, chunk + received);
 
-        if (!HandlePacketBuffer(socketHandle, buffer, authenticated))
+        if (!HandlePacketBuffer(socketHandle, buffer, authenticated, authDeadline))
         {
             break;
         }
@@ -497,10 +574,15 @@ void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::a
     if (finished) finished->store(true, std::memory_order_release);
 }
 
-bool RconServer::HandlePacketBuffer(uintptr_t socketHandle, std::string &buffer, bool &authenticated)
+bool RconServer::HandlePacketBuffer(uintptr_t socketHandle, std::string &buffer, bool &authenticated, Clock::time_point authDeadline)
 {
     while (buffer.size() >= sizeof(int32_t))
     {
+        if (!authenticated && Clock::now() >= authDeadline)
+        {
+            return false;
+        }
+
         int32_t packetSize = ReadInt32LE(buffer.data());
         if (!IsValidSourcePacketSize(packetSize))
         {
