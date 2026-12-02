@@ -1754,6 +1754,7 @@ void ClientGC::SendMessageToGame(bool sendToGameServer, uint32_t type,
     }
 
     PostToHost(HostEvent::Message, messageWrite.TypeMasked(), messageWrite.Data(), messageWrite.Size());
+    m_inventory.TrackClientCacheMessage(type, message);
 }
 
 constexpr uint32_t MakeAddress(uint32_t v1, uint32_t v2, uint32_t v3, uint32_t v4)
@@ -2000,7 +2001,7 @@ void ClientGC::BuildClientWelcome(CMsgClientWelcome &message, const CMsgClientHe
         }
     }
 
-    if (cacheIsCurrent)
+    if (cacheIsCurrent && m_inventory.HasClientCacheSubscription())
     {
         CMsgSOCacheSubscriptionCheck *cache = message.add_uptodate_subscribed_caches();
         cache->set_version(m_inventory.Version());
@@ -3132,7 +3133,12 @@ void ClientGC::DispatchStorageResult(const Inventory::StorageTransaction &tx)
             
             if (tx.Succeeded())
             {
-                SendMessageToGame(true, k_ESOMsg_Update, tx.itemData);
+                if (tx.itemChange != Inventory::UseItemChange::None)
+                {
+                    const uint32_t itemMessage = tx.itemChange == Inventory::UseItemChange::Create
+                        ? k_ESOMsg_Create : k_ESOMsg_Update;
+                    SendMessageToGame(true, itemMessage, tx.itemData);
+                }
                 SendMessageToGame(true, k_ESOMsg_Update, tx.containerData);
             }
             SendMessageToGame(false, k_EMsgGCItemCustomizationNotification, notice);
@@ -3152,6 +3158,12 @@ void ClientGC::ProcessStorageInspect(GCMessageRead &messageRead)
     CMsgCasketItem msg;
     if (!messageRead.ReadProtobuf(msg))
         return;
+
+    for (const CMsgSOSingleObject &create
+        : m_inventory.LoadCasketContents(msg.casket_item_id()))
+    {
+        SendMessageToGame(false, k_ESOMsg_Create, create);
+    }
 
     CMsgGCItemCustomizationNotification notice;
     notice.set_request(k_EGCItemCustomizationNotification_CasketContents);

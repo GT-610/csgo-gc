@@ -14,6 +14,9 @@
 constexpr const char *InventoryFilePath = "csgo_gc/inventory.txt";
 constexpr uint64_t StatsSubscriptionCycleSeconds = 30ull * 24 * 60 * 60;
 
+static std::optional<uint64_t> StorageReference(const CSOEconItem &item,
+    const ItemSchema &schema);
+
 static uint32_t CurrentUnixTime()
 {
     const time_t now = time(nullptr);
@@ -859,18 +862,33 @@ void Inventory::BuildCacheSubscription(CMsgSOCacheSubscribed &message, bool serv
     message.mutable_owner_soid()->set_type(SoIdTypeSteamId);
     message.mutable_owner_soid()->set_id(m_steamId);
 
+    if (!server)
+    {
+        m_clientCacheItemIds.clear();
+        m_clientCacheSubscribed = true;
+    }
+
     {
         CMsgSOCacheSubscribed_SubscribedType *object = message.add_objects();
         object->set_type_id(SOTypeItem);
 
         for (const auto &pair : m_items)
         {
-            if (server && !pair.second.equipped_state_size())
+            const CSOEconItem &item = pair.second;
+            if (server && !item.equipped_state_size())
+            {
+                continue;
+            }
+            if (!server && StorageReference(item, m_itemSchema).has_value())
             {
                 continue;
             }
 
-            object->add_object_data(pair.second.SerializeAsString());
+            object->add_object_data(item.SerializeAsString());
+            if (!server)
+            {
+                m_clientCacheItemIds.insert(item.id());
+            }
         }
     }
 
@@ -927,6 +945,66 @@ void Inventory::BuildCacheSubscription(CMsgSOCacheSubscribed &message, bool serv
         {
             object->add_object_data(defaultEquip.SerializeAsString());
         }
+    }
+}
+
+std::vector<CMsgSOSingleObject> Inventory::LoadCasketContents(uint64_t casketId)
+{
+    std::vector<CMsgSOSingleObject> creates;
+    if (!m_clientCacheSubscribed)
+    {
+        return creates;
+    }
+
+    auto casket = m_items.find(casketId);
+    if (casket == m_items.end() || casket->second.def_index() != ItemSchema::ItemCasket)
+    {
+        return creates;
+    }
+
+    for (const auto &pair : m_items)
+    {
+        const CSOEconItem &item = pair.second;
+        std::optional<uint64_t> storageId = StorageReference(item, m_itemSchema);
+        if (!storageId || *storageId != casketId
+            || m_clientCacheItemIds.contains(item.id()))
+        {
+            continue;
+        }
+
+        CMsgSOSingleObject &create = creates.emplace_back();
+        ToSingleObject(create, item);
+    }
+    return creates;
+}
+
+void Inventory::TrackClientCacheMessage(uint32_t type,
+    const google::protobuf::MessageLite &message)
+{
+    if (type != k_ESOMsg_Create && type != k_ESOMsg_Destroy)
+    {
+        return;
+    }
+
+    const auto &single = static_cast<const CMsgSOSingleObject &>(message);
+    if (single.type_id() != SOTypeItem)
+    {
+        return;
+    }
+
+    CSOEconItem item;
+    if (!item.ParseFromString(single.object_data()) || !item.has_id())
+    {
+        return;
+    }
+
+    if (type == k_ESOMsg_Create)
+    {
+        m_clientCacheItemIds.insert(item.id());
+    }
+    else
+    {
+        m_clientCacheItemIds.erase(item.id());
     }
 }
 
@@ -2791,6 +2869,9 @@ Inventory::StorageTransaction Inventory::DepositItemToStorage(uint64_t storageId
         tx.outcome = StorageResult::InternalError;
         return tx;
     }
+
+    tx.itemChange = m_clientCacheItemIds.contains(itemId)
+        ? UseItemChange::Update : UseItemChange::None;
     
     if (!ModifyStorageCounter(*storage, +1))
     {
@@ -2840,6 +2921,9 @@ Inventory::StorageTransaction Inventory::WithdrawItemFromStorage(uint64_t storag
         tx.outcome = StorageResult::ItemNotFound;
         return tx;
     }
+
+    tx.itemChange = m_clientCacheItemIds.contains(itemId)
+        ? UseItemChange::Update : UseItemChange::Create;
     
     if (!ModifyStorageCounter(*storage, -1))
     {
