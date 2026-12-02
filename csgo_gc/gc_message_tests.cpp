@@ -17,6 +17,7 @@ struct RconServerTestAccess
     }
 };
 
+#include <bit>
 #include <cstring>
 #include <cstdio>
 
@@ -2146,38 +2147,75 @@ static bool ItemAcknowledgementPreservesAttributeBits()
     attributes.AddSubkey("8").AddNumber("stored_as_integer", 0);
     attributes.AddSubkey("80").AddNumber("stored_as_integer", 1);
 
+    const struct WearCase
+    {
+        const char *text;
+        float value;
+    } wearCases[]{
+        { "0.375000", 0.375f },
+        { "0.0000004", 0.0000004f },
+        { "0.6543219", 0.6543219f },
+    };
+
+    constexpr uint64_t SteamId = 76561197960265729ull;
+    constexpr uint32_t KillEaterValue = 12345;
     KeyValue fixture{ "inventory" };
     fixture.AddNumber("format_version", 1);
-    KeyValue &item = fixture.AddSubkey("items").AddSubkey("1");
-    item.AddNumber("def_index", 7);
-    KeyValue &itemAttributes = item.AddSubkey("attributes");
-    itemAttributes.AddNumber("8", 0.375f);
-    itemAttributes.AddNumber("80", 12345);
+    KeyValue &items = fixture.AddSubkey("items");
+    CMsgSetItemPositions request;
+    for (size_t i = 0; i < std::size(wearCases); ++i)
+    {
+        const uint64_t highItemId = i + 1;
+        KeyValue &item = items.AddSubkey(std::to_string(highItemId));
+        item.AddNumber("def_index", 7);
+        KeyValue &itemAttributes = item.AddSubkey("attributes");
+        itemAttributes.AddString("8", wearCases[i].text);
+        itemAttributes.AddNumber("80", KillEaterValue);
+
+        auto *position = request.add_item_positions();
+        position->set_item_id((highItemId << 32) | (SteamId & UINT32_MAX));
+        position->set_position(static_cast<uint32_t>(highItemId));
+    }
     if (!schema.WriteToFile("csgo/scripts/items/items_game.txt")
         || !fixture.WriteToFile("csgo_gc/inventory.txt"))
     {
         return false;
     }
 
-    constexpr uint64_t SteamId = 76561197960265729ull;
-    constexpr uint64_t ItemId = (uint64_t{ 1 } << 32) | (SteamId & UINT32_MAX);
-    Inventory inventory{ SteamId };
-    CMsgSetItemPositions request;
-    auto *position = request.add_item_positions();
-    position->set_item_id(ItemId);
-    position->set_position(1);
-    std::vector<CMsgItemAcknowledged> acknowledgements;
-    CMsgSOMultipleObjects update;
-    if (!inventory.SetItemPositions(request, acknowledgements, update)
-        || acknowledgements.size() != 1)
+    const auto checkPreviews = [&](Inventory &inventory)
     {
-        return false;
+        std::vector<CMsgItemAcknowledged> acknowledgements;
+        CMsgSOMultipleObjects update;
+        if (!inventory.SetItemPositions(request, acknowledgements, update)
+            || acknowledgements.size() != std::size(wearCases))
+        {
+            return false;
+        }
+
+        for (size_t i = 0; i < std::size(wearCases); ++i)
+        {
+            const auto &preview = acknowledgements[i].iteminfo();
+            if (preview.itemid() != request.item_positions(static_cast<int>(i)).item_id()
+                || !preview.has_paintwear() || preview.paintwear() != std::bit_cast<uint32_t>(wearCases[i].value)
+                || !preview.has_killeatervalue() || preview.killeatervalue() != KillEaterValue)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    };
+
+    {
+        Inventory inventory{ SteamId };
+        if (!checkPreviews(inventory) || !inventory.Save())
+        {
+            return false;
+        }
     }
 
-    const auto &preview = acknowledgements.front().iteminfo();
-    return preview.itemid() == ItemId
-        && preview.has_paintwear() && preview.paintwear() == 0x3ec00000u // 0.375f
-        && preview.has_killeatervalue() && preview.killeatervalue() == 12345;
+    Inventory reloaded{ SteamId };
+    return checkPreviews(reloaded);
 }
 
 static bool MegaBundlesCreateAllEventPacks()

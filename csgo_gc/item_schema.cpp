@@ -4,6 +4,9 @@
 #include "keyvalue.h"
 #include "random.h"
 
+#include <limits>
+#include <locale>
+
 // ideally this would get parsed from the item schema...
 static uint32_t ItemRarityFromString(std::string_view name)
 {
@@ -335,7 +338,14 @@ std::string ItemSchema::AttributeString(const CSOEconItemAttribute *attribute) c
     switch (it->second.m_type)
     {
     case AttributeType::Float:
-        return std::to_string(*reinterpret_cast<const float *>(attribute->value_bytes().data()));
+    {
+        // Keep enough significant digits to recover the original float when loading the inventory.
+        std::ostringstream text;
+        text.imbue(std::locale::classic());
+        text.precision(std::numeric_limits<float>::max_digits10);
+        text << *reinterpret_cast<const float *>(attribute->value_bytes().data());
+        return text.str();
+    }
 
     case AttributeType::Uint32:
         return std::to_string(*reinterpret_cast<const uint32_t *>(attribute->value_bytes().data()));
