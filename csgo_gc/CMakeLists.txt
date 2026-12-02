@@ -340,6 +340,11 @@ if (BUILD_TESTING)
     add_test(NAME rcon_non_loopback_requires_password COMMAND rcon_server_tests --no-password)
     set_tests_properties(rcon_non_loopback_requires_password PROPERTIES
         WORKING_DIRECTORY "${rcon_no_password_workdir}" TIMEOUT 15)
+    set(rcon_auth_deadline_workdir "${CMAKE_CURRENT_BINARY_DIR}/rcon_auth_deadline_test_workdir")
+    file(MAKE_DIRECTORY "${rcon_auth_deadline_workdir}")
+    add_test(NAME rcon_auth_deadline COMMAND rcon_server_tests --auth-deadline)
+    set_tests_properties(rcon_auth_deadline PROPERTIES
+        WORKING_DIRECTORY "${rcon_auth_deadline_workdir}" TIMEOUT 20)
 
     add_executable(saved_item_shuffles_tests
         saved_item_shuffles.cpp

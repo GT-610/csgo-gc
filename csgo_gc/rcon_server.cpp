@@ -6,6 +6,7 @@
 #include <system_error>
 
 #ifdef _WIN32
+#define NOMINMAX
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
@@ -27,6 +28,8 @@ constexpr int32_t SourceRconAuthResponse = 2;
 constexpr int32_t SourceRconMinPacketSize = 10; // request id + type + two null bytes
 constexpr int32_t SourceRconMaxPacketSize = 4096;
 constexpr size_t MaxConcurrentConnections = 32;
+constexpr auto AuthTimeout = std::chrono::seconds{ 5 };
+constexpr auto SocketIoTimeout = std::chrono::milliseconds{ 1000 };
 
 #ifdef _WIN32
 using SocketType = SOCKET;
@@ -80,6 +83,20 @@ int LastSocketError()
     return WSAGetLastError();
 #else
     return errno;
+#endif
+}
+
+bool SetSocketTimeout(SocketType socket, int option, std::chrono::milliseconds duration)
+{
+    auto milliseconds = duration.count();
+#ifdef _WIN32
+    const DWORD timeout = static_cast<DWORD>(milliseconds);
+    return setsockopt(socket, SOL_SOCKET, option, reinterpret_cast<const char *>(&timeout), sizeof(timeout)) == 0;
+#else
+    timeval timeout{};
+    timeout.tv_sec = milliseconds / 1000;
+    timeout.tv_usec = (milliseconds % 1000) * 1000;
+    return setsockopt(socket, SOL_SOCKET, option, &timeout, sizeof(timeout)) == 0;
 #endif
 }
 
@@ -435,6 +452,7 @@ void RconServer::ThreadMain()
             break;
         }
 
+        const auto authDeadline = Clock::now() + AuthTimeout;
         ReapFinishedConnectionThreads();
 
         std::lock_guard lock{ m_mutex };
@@ -449,7 +467,7 @@ void RconServer::ThreadMain()
         worker.finished = finished;
         try
         {
-            worker.thread = std::thread{ &RconServer::HandleConnection, this, ToHandle(clientSocket), finished };
+            worker.thread = std::thread{ &RconServer::HandleConnection, this, ToHandle(clientSocket), finished, authDeadline };
         }
         catch (const std::system_error &error)
         {
@@ -485,7 +503,7 @@ void RconServer::MarkListenerFailed()
     }
 }
 
-void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::atomic<bool>> finished)
+void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::atomic<bool>> finished, Clock::time_point authDeadline)
 {
     SocketType socket = FromHandle(socketHandle);
 
@@ -494,23 +512,34 @@ void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::a
     setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, sizeof(noSigPipe));
 #endif
 
-#ifdef _WIN32
-    DWORD timeoutMs = 1000;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
-    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeoutMs), sizeof(timeoutMs));
-#else
-    timeval timeout{};
-    timeout.tv_sec = 1;
-    setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-    setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-#endif
-
+    const bool sendTimeoutSet = SetSocketTimeout(socket, SO_SNDTIMEO, SocketIoTimeout);
+    std::chrono::milliseconds receiveTimeout{};
     std::string buffer;
     char chunk[1024];
     bool authenticated = false;
 
-    while (m_running.load())
+    while (sendTimeoutSet && m_running.load())
     {
+        auto timeout = SocketIoTimeout;
+        if (!authenticated)
+        {
+            const auto remaining = authDeadline - Clock::now();
+            if (remaining <= Clock::duration::zero())
+            {
+                break;
+            }
+            // A zero socket timeout means wait forever, so round up to milliseconds.
+            timeout = std::min(timeout, std::chrono::ceil<std::chrono::milliseconds>(remaining));
+        }
+        if (timeout != receiveTimeout)
+        {
+            if (!SetSocketTimeout(socket, SO_RCVTIMEO, timeout))
+            {
+                break;
+            }
+            receiveTimeout = timeout;
+        }
+
         int received = recv(socket, chunk, sizeof(chunk), 0);
         if (received == 0)
         {
@@ -535,7 +564,7 @@ void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::a
 
         buffer.append(chunk, chunk + received);
 
-        if (!HandlePacketBuffer(socketHandle, buffer, authenticated))
+        if (!HandlePacketBuffer(socketHandle, buffer, authenticated, authDeadline))
         {
             break;
         }
@@ -545,10 +574,15 @@ void RconServer::HandleConnection(uintptr_t socketHandle, std::shared_ptr<std::a
     if (finished) finished->store(true, std::memory_order_release);
 }
 
-bool RconServer::HandlePacketBuffer(uintptr_t socketHandle, std::string &buffer, bool &authenticated)
+bool RconServer::HandlePacketBuffer(uintptr_t socketHandle, std::string &buffer, bool &authenticated, Clock::time_point authDeadline)
 {
     while (buffer.size() >= sizeof(int32_t))
     {
+        if (!authenticated && Clock::now() >= authDeadline)
+        {
+            return false;
+        }
+
         int32_t packetSize = ReadInt32LE(buffer.data());
         if (!IsValidSourcePacketSize(packetSize))
         {
