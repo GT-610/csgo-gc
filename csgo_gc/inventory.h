@@ -11,6 +11,7 @@ using ItemMap = std::unordered_map<uint64_t, CSOEconItem>;
 class Inventory
 {
     friend struct InventoryTestAccess;
+    friend class ClientGC;
 
 public:
     Inventory(uint64_t steamId);
@@ -48,6 +49,8 @@ public:
     };
 
     void BuildCacheSubscription(CMsgSOCacheSubscribed &message, bool server);
+    bool HasClientCacheSubscription() const { return m_clientCacheSubscribed; }
+    std::vector<CMsgSOSingleObject> LoadCasketContents(uint64_t casketId);
     uint64_t Version() const { return m_version; }
     int PlayerLevel() const { return m_playerLevel; }
     int PlayerXp() const { return m_playerXp; }
@@ -192,6 +195,7 @@ public:
         EGCItemCustomizationNotification notificationType;
         uint64_t affectedContainerId;
         StorageResult outcome;
+        UseItemChange itemChange{ UseItemChange::None };
         
         bool Succeeded() const { return outcome == StorageResult::Success; }
     };
@@ -323,6 +327,8 @@ private:
     bool ModifyStorageCounter(CSOEconItem &storage, int delta);
 
     void ConsumeToolItem(uint64_t toolId, CMsgSOSingleObject &removalMsg);
+    void TrackClientCacheMessage(uint32_t type,
+        const google::protobuf::MessageLite &message);
 
     const uint64_t m_steamId;
     const int m_configuredPlayerLevel;
@@ -338,5 +344,7 @@ private:
     std::unordered_map<uint32_t, CSOAccountSeasonalOperation> m_seasonalOperations;
     std::vector<CSOEconDefaultEquippedDefinitionInstanceClient> m_defaultEquips;
     std::set<uint64_t> m_eventFavorites;
+    std::unordered_set<uint64_t> m_clientCacheItemIds;
+    bool m_clientCacheSubscribed{};
     bool m_saveEnabled{ true };
 };

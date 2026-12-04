@@ -1627,6 +1627,400 @@ static void RemoveCustomizationFixtures()
     TestFilesystem::RemoveDirectory("csgo_gc");
 }
 
+static bool ParseItemObject(const CMsgSOSingleObject &object, CSOEconItem &item);
+
+static bool WriteCasketFixture(uint64_t steamId)
+{
+    if (!TestFilesystem::MakeDirectory("csgo")
+        || !TestFilesystem::MakeDirectory("csgo/scripts")
+        || !TestFilesystem::MakeDirectory("csgo/scripts/items")
+        || !TestFilesystem::MakeDirectory("csgo_gc"))
+    {
+        return false;
+    }
+
+    KeyValue schema{ "root" };
+    KeyValue &itemsGame = schema.AddSubkey("items_game");
+    KeyValue &attributes = itemsGame.AddSubkey("attributes");
+    for (uint32_t id : { ItemSchema::AttributeCasketItemsCount,
+        ItemSchema::AttributeCasketModificationDate,
+        ItemSchema::AttributeCasketIdLow, ItemSchema::AttributeCasketIdHigh })
+    {
+        attributes.AddSubkey(std::to_string(id)).AddNumber("stored_as_integer", 1);
+    }
+
+    KeyValue &schemaItems = itemsGame.AddSubkey("items");
+    schemaItems.AddSubkey("7").AddString("name", "weapon_ak47");
+    schemaItems.AddSubkey(std::to_string(ItemSchema::ItemCasket))
+        .AddString("name", "storage_unit");
+
+    const uint64_t casketId = (uint64_t{ 1 } << 32) | (steamId & UINT32_MAX);
+    KeyValue inventory{ "inventory" };
+    inventory.AddNumber("format_version", 1);
+    KeyValue &ownedItems = inventory.AddSubkey("items");
+    auto addItem = [&](uint32_t highId, uint32_t defIndex) -> KeyValue &
+    {
+        KeyValue &item = ownedItems.AddSubkey(std::to_string(highId));
+        item.AddNumber("def_index", defIndex);
+        item.AddNumber("quality", ItemSchema::QualityUnique);
+        item.AddNumber("origin", ItemOriginTraded);
+        item.AddNumber("rarity", ItemSchema::RarityCommon);
+        return item;
+    };
+
+    addItem(1, ItemSchema::ItemCasket).AddSubkey("attributes")
+        .AddNumber(std::to_string(ItemSchema::AttributeCasketItemsCount), 1);
+
+    KeyValue &storedItem = addItem(2, 7);
+    KeyValue &storedAttributes = storedItem.AddSubkey("attributes");
+    storedAttributes.AddNumber(std::to_string(ItemSchema::AttributeCasketIdLow),
+        static_cast<uint32_t>(casketId));
+    storedAttributes.AddNumber(std::to_string(ItemSchema::AttributeCasketIdHigh),
+        static_cast<uint32_t>(casketId >> 32));
+
+    KeyValue &equippedItem = addItem(3, 7);
+    equippedItem.AddSubkey("equipped_state").AddNumber("2", 1);
+
+    return schema.WriteToFile("csgo/scripts/items/items_game.txt")
+        && inventory.WriteToFile("csgo_gc/inventory.txt");
+}
+
+static bool SendCasketRequest(ClientGC &gc, uint32_t type, uint64_t casketId,
+    uint64_t itemId, std::vector<EventData> &events)
+{
+    CMsgCasketItem request;
+    request.set_casket_item_id(casketId);
+    if (itemId)
+    {
+        request.set_item_item_id(itemId);
+    }
+    GCMessageWrite write{ type, request };
+    gc.PostToGC(GCEvent::Message, write.TypeMasked(), write.Data(), write.Size());
+    return WaitForHostMessagesUntil(gc, k_EMsgGCItemCustomizationNotification, events);
+}
+
+static bool CasketContentsAreLoadedOnDemand()
+{
+    constexpr uint64_t SteamId = 76561197960265729ull;
+    auto itemId = [](uint32_t highId)
+    {
+        return (uint64_t{ highId } << 32) | (SteamId & UINT32_MAX);
+    };
+    const uint64_t CasketId = itemId(1);
+    const uint64_t StoredItemId = itemId(2);
+    const uint64_t EquippedItemId = itemId(3);
+
+    RemoveCustomizationFixtures();
+    if (!WriteCasketFixture(SteamId))
+    {
+        RemoveCustomizationFixtures();
+        return false;
+    }
+
+    bool valid = true;
+    {
+        ClientGC gc{ SteamId };
+        CMsgClientHello hello;
+        hello.set_version(1);
+        GCMessageWrite helloWrite{ k_EMsgGCClientHello, hello };
+        gc.PostToGC(GCEvent::Message, helloWrite.TypeMasked(), helloWrite.Data(), helloWrite.Size());
+
+        EventData event;
+        CMsgClientWelcome welcome;
+        valid &= WaitForHostMessage(gc, k_EMsgGCClientWelcome, event)
+            && ParseHostProtobuf(event, welcome)
+            && welcome.outofdate_subscribed_caches_size() == 1;
+        if (welcome.outofdate_subscribed_caches_size() == 1)
+        {
+            std::unordered_set<uint64_t> clientItems;
+            for (const auto &type : welcome.outofdate_subscribed_caches(0).objects())
+            {
+                if (type.type_id() != SOTypeItem)
+                    continue;
+                for (const std::string &data : type.object_data())
+                {
+                    CSOEconItem item;
+                    valid &= item.ParseFromString(data);
+                    if (item.has_id()) clientItems.insert(item.id());
+                }
+            }
+            valid &= clientItems == std::unordered_set<uint64_t>{ CasketId, EquippedItemId }
+                && !clientItems.contains(StoredItemId);
+        }
+
+        valid &= gc.RunRconCommand("list_items").rfind("OK", 0) == 0;
+        std::vector<EventData> events;
+        gc.GetHostEvents(events);
+
+        valid &= SendCasketRequest(gc, k_EMsgGCCasketItemLoadContents,
+            CasketId, 0, events)
+            && events.size() == 2
+            && (static_cast<uint32_t>(events[0].id) & ~ProtobufMask) == k_ESOMsg_Create
+            && (static_cast<uint32_t>(events[1].id) & ~ProtobufMask)
+                == k_EMsgGCItemCustomizationNotification;
+        if (events.size() == 2)
+        {
+            CMsgSOSingleObject create;
+            CSOEconItem item;
+            CMsgGCItemCustomizationNotification notification;
+            valid &= ParseHostProtobuf(events[0], create)
+                && ParseItemObject(create, item) && item.id() == StoredItemId
+                && ParseHostProtobuf(events[1], notification)
+                && notification.request() == k_EGCItemCustomizationNotification_CasketContents
+                && notification.item_id_size() == 1
+                && notification.item_id(0) == CasketId;
+        }
+
+        events.clear();
+        valid &= SendCasketRequest(gc, k_EMsgGCCasketItemLoadContents,
+            CasketId, 0, events)
+            && events.size() == 1
+            && (static_cast<uint32_t>(events[0].id) & ~ProtobufMask)
+                == k_EMsgGCItemCustomizationNotification;
+
+        gc.PostToGC(GCEvent::SOCacheRequest, 0, nullptr, 0);
+        valid &= gc.RunRconCommand("list_items").rfind("OK", 0) == 0;
+        events.clear();
+        gc.GetHostEvents(events);
+        int serverSubscriptions = 0;
+        for (const EventData &serverEvent : events)
+        {
+            if (serverEvent.type != static_cast<int>(HostEvent::NetMessage))
+            {
+                continue;
+            }
+            GCMessageRead serverRead{ 0, serverEvent.buffer.data(),
+                static_cast<uint32_t>(serverEvent.buffer.size()) };
+            if (!serverRead.IsValid()
+                || serverRead.TypeUnmasked() != k_ESOMsg_CacheSubscribed)
+            {
+                continue;
+            }
+            ++serverSubscriptions;
+            CMsgSOCacheSubscribed subscription;
+            valid &= ParseHostProtobuf(serverEvent, subscription);
+            std::unordered_set<uint64_t> serverItems;
+            for (const auto &type : subscription.objects())
+            {
+                if (type.type_id() != SOTypeItem)
+                    continue;
+                for (const std::string &data : type.object_data())
+                {
+                    CSOEconItem item;
+                    valid &= item.ParseFromString(data);
+                    if (item.has_id()) serverItems.insert(item.id());
+                }
+            }
+            const bool serverItemsMatch
+                = serverItems == std::unordered_set<uint64_t>{ EquippedItemId };
+            if (!serverItemsMatch)
+            {
+                std::cerr << "Unexpected server inventory ids:";
+                for (uint64_t id : serverItems) std::cerr << ' ' << id;
+                std::cerr << '\n';
+            }
+            valid &= serverItemsMatch;
+        }
+        if (serverSubscriptions != 1)
+        {
+            std::cerr << "Expected one server subscription, got " << serverSubscriptions
+                << " from " << events.size() << " events\n";
+            for (const EventData &serverEvent : events)
+            {
+                std::cerr << "  event=" << serverEvent.type << " id=" << serverEvent.id << '\n';
+            }
+        }
+        valid &= serverSubscriptions == 1;
+
+        events.clear();
+        const bool depositMessages
+            = SendCasketRequest(gc, k_EMsgGCCasketItemAdd,
+                CasketId, EquippedItemId, events)
+            && events.size() == 3
+            && (static_cast<uint32_t>(events[0].id) & ~ProtobufMask) == k_ESOMsg_Update
+            && (static_cast<uint32_t>(events[1].id) & ~ProtobufMask) == k_ESOMsg_Update
+            && (static_cast<uint32_t>(events[2].id) & ~ProtobufMask)
+                == k_EMsgGCItemCustomizationNotification;
+        if (!depositMessages)
+        {
+            std::cerr << "Deposit events:";
+            for (const EventData &depositEvent : events)
+                std::cerr << ' ' << (static_cast<uint32_t>(depositEvent.id) & ~ProtobufMask);
+            std::cerr << '\n';
+        }
+        valid &= depositMessages;
+        if (events.size() == 3)
+        {
+            CMsgSOSingleObject itemUpdate, casketUpdate;
+            CSOEconItem depositedItem, updatedCasket;
+            CMsgGCItemCustomizationNotification notification;
+            valid &= ParseHostProtobuf(events[0], itemUpdate)
+                && ParseItemObject(itemUpdate, depositedItem)
+                && depositedItem.id() == EquippedItemId
+                && depositedItem.equipped_state_size() == 0
+                && ParseHostProtobuf(events[1], casketUpdate)
+                && ParseItemObject(casketUpdate, updatedCasket)
+                && updatedCasket.id() == CasketId
+                && ParseHostProtobuf(events[2], notification)
+                && notification.request() == k_EGCItemCustomizationNotification_CasketAdded;
+
+            uint32_t casketIdLow = 0;
+            uint32_t casketIdHigh = 0;
+            bool hasCasketIdLow = false;
+            bool hasCasketIdHigh = false;
+            for (const CSOEconItemAttribute &attribute : depositedItem.attribute())
+            {
+                if (attribute.def_index() == ItemSchema::AttributeCasketIdLow
+                    && attribute.value_bytes().size() == sizeof(casketIdLow))
+                {
+                    std::memcpy(&casketIdLow, attribute.value_bytes().data(), sizeof(casketIdLow));
+                    hasCasketIdLow = true;
+                }
+                else if (attribute.def_index() == ItemSchema::AttributeCasketIdHigh
+                    && attribute.value_bytes().size() == sizeof(casketIdHigh))
+                {
+                    std::memcpy(&casketIdHigh, attribute.value_bytes().data(), sizeof(casketIdHigh));
+                    hasCasketIdHigh = true;
+                }
+            }
+            valid &= hasCasketIdLow && hasCasketIdHigh
+                && casketIdLow == static_cast<uint32_t>(CasketId)
+                && casketIdHigh == static_cast<uint32_t>(CasketId >> 32);
+        }
+
+        events.clear();
+        valid &= SendCasketRequest(gc, k_EMsgGCCasketItemLoadContents,
+            CasketId, 0, events)
+            && events.size() == 1
+            && (static_cast<uint32_t>(events[0].id) & ~ProtobufMask)
+                == k_EMsgGCItemCustomizationNotification;
+
+        events.clear();
+        const bool depositedWithdrawMessages
+            = SendCasketRequest(gc, k_EMsgGCCasketItemExtract,
+                CasketId, EquippedItemId, events)
+            && events.size() == 3
+            && (static_cast<uint32_t>(events[0].id) & ~ProtobufMask) == k_ESOMsg_Update
+            && (static_cast<uint32_t>(events[1].id) & ~ProtobufMask) == k_ESOMsg_Update
+            && (static_cast<uint32_t>(events[2].id) & ~ProtobufMask)
+                == k_EMsgGCItemCustomizationNotification;
+        if (!depositedWithdrawMessages)
+        {
+            std::cerr << "Deposited withdraw events:";
+            for (const EventData &withdrawEvent : events)
+                std::cerr << ' ' << (static_cast<uint32_t>(withdrawEvent.id) & ~ProtobufMask);
+            std::cerr << '\n';
+        }
+        valid &= depositedWithdrawMessages;
+        if (events.size() == 3)
+        {
+            CMsgSOSingleObject itemUpdate, casketUpdate;
+            CSOEconItem withdrawnItem, updatedCasket;
+            CMsgGCItemCustomizationNotification notification;
+            valid &= ParseHostProtobuf(events[0], itemUpdate)
+                && ParseItemObject(itemUpdate, withdrawnItem)
+                && withdrawnItem.id() == EquippedItemId
+                && ParseHostProtobuf(events[1], casketUpdate)
+                && ParseItemObject(casketUpdate, updatedCasket)
+                && updatedCasket.id() == CasketId
+                && ParseHostProtobuf(events[2], notification)
+                && notification.request() == k_EGCItemCustomizationNotification_CasketRemoved;
+            for (const CSOEconItemAttribute &attribute : withdrawnItem.attribute())
+            {
+                valid &= attribute.def_index() != ItemSchema::AttributeCasketIdLow
+                    && attribute.def_index() != ItemSchema::AttributeCasketIdHigh;
+            }
+        }
+
+        events.clear();
+        const bool knownWithdrawMessages
+            = SendCasketRequest(gc, k_EMsgGCCasketItemExtract,
+                CasketId, StoredItemId, events)
+            && events.size() == 3
+            && (static_cast<uint32_t>(events[0].id) & ~ProtobufMask) == k_ESOMsg_Update
+            && (static_cast<uint32_t>(events[1].id) & ~ProtobufMask) == k_ESOMsg_Update
+            && (static_cast<uint32_t>(events[2].id) & ~ProtobufMask)
+                == k_EMsgGCItemCustomizationNotification;
+        if (!knownWithdrawMessages)
+        {
+            std::cerr << "Known withdraw events:";
+            for (const EventData &withdrawEvent : events)
+                std::cerr << ' ' << (static_cast<uint32_t>(withdrawEvent.id) & ~ProtobufMask);
+            std::cerr << '\n';
+        }
+        valid &= knownWithdrawMessages;
+        if (events.size() == 3)
+        {
+            std::unordered_set<uint64_t> updatedItems;
+            for (size_t i = 0; i < 2; ++i)
+            {
+                CMsgSOSingleObject update;
+                CSOEconItem item;
+                valid &= ParseHostProtobuf(events[i], update)
+                    && ParseItemObject(update, item);
+                if (item.has_id()) updatedItems.insert(item.id());
+            }
+            CMsgGCItemCustomizationNotification notification;
+            valid &= updatedItems == std::unordered_set<uint64_t>{ CasketId, StoredItemId }
+                && ParseHostProtobuf(events[2], notification)
+                && notification.request() == k_EGCItemCustomizationNotification_CasketRemoved;
+        }
+    }
+
+    RemoveCustomizationFixtures();
+    if (!WriteCasketFixture(SteamId))
+    {
+        RemoveCustomizationFixtures();
+        return false;
+    }
+    {
+        ClientGC gc{ SteamId };
+        CMsgClientHello hello;
+        hello.set_version(1);
+        GCMessageWrite helloWrite{ k_EMsgGCClientHello, hello };
+        gc.PostToGC(GCEvent::Message, helloWrite.TypeMasked(), helloWrite.Data(), helloWrite.Size());
+        EventData event;
+        CMsgClientWelcome welcome;
+        valid &= WaitForHostMessage(gc, k_EMsgGCClientWelcome, event)
+            && ParseHostProtobuf(event, welcome)
+            && welcome.outofdate_subscribed_caches_size() == 1;
+
+        valid &= gc.RunRconCommand("list_items").rfind("OK", 0) == 0;
+        std::vector<EventData> events;
+        gc.GetHostEvents(events);
+        const bool unseenWithdrawMessages
+            = SendCasketRequest(gc, k_EMsgGCCasketItemExtract,
+                CasketId, StoredItemId, events)
+            && events.size() == 3
+            && (static_cast<uint32_t>(events[0].id) & ~ProtobufMask) == k_ESOMsg_Create
+            && (static_cast<uint32_t>(events[1].id) & ~ProtobufMask) == k_ESOMsg_Update
+            && (static_cast<uint32_t>(events[2].id) & ~ProtobufMask)
+                == k_EMsgGCItemCustomizationNotification;
+        if (!unseenWithdrawMessages)
+        {
+            std::cerr << "Unseen withdraw events:";
+            for (const EventData &withdrawEvent : events)
+                std::cerr << ' ' << (static_cast<uint32_t>(withdrawEvent.id) & ~ProtobufMask);
+            std::cerr << '\n';
+        }
+        valid &= unseenWithdrawMessages;
+        if (events.size() == 3)
+        {
+            CMsgSOSingleObject create, update;
+            CSOEconItem createdItem, updatedCasket;
+            valid &= ParseHostProtobuf(events[0], create)
+                && ParseItemObject(create, createdItem)
+                && createdItem.id() == StoredItemId
+                && ParseHostProtobuf(events[1], update)
+                && ParseItemObject(update, updatedCasket)
+                && updatedCasket.id() == CasketId;
+        }
+    }
+
+    RemoveCustomizationFixtures();
+    return valid;
+}
+
 static bool WriteCustomizationFixtures()
 {
     if (!TestFilesystem::MakeDirectory("csgo")
@@ -5405,6 +5799,7 @@ int main(int argc, char **argv)
         { "GameServerInventoryUpdatesOnlyIncludeEquipment",
             GameServerInventoryUpdatesOnlyIncludeEquipment },
         { "SOCacheVersionNegotiationAndRefresh", SOCacheVersionNegotiationAndRefresh },
+        { "CasketContentsAreLoadedOnDemand", CasketContentsAreLoadedOnDemand },
         { "BaseItemCustomizationsPreserveRemainingState",
             BaseItemCustomizationsPreserveRemainingState },
         { "MegaBundlesCreateAllEventPacks", MegaBundlesCreateAllEventPacks },
