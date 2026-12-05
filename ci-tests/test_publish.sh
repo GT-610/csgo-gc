@@ -83,7 +83,12 @@ case "$*" in
     api_args="$*"
     tag="${api_args##*/commits/}"
     tag="${tag%% *}"
-    if [ -d "${STUB_STATE}/releases/${tag}" ] || [ -f "${STUB_STATE}/tags/${tag}" ]; then
+    if [ -f "${STUB_STATE}/tags/${tag}" ]; then
+      # A hand-made tag records its own target, which may be an older commit
+      # than main's head. Returning STUB_HEAD here would make the publisher
+      # reject a matching manual tag for a backfill.
+      cat "${STUB_STATE}/tags/${tag}"
+    elif [ -d "${STUB_STATE}/releases/${tag}" ]; then
       # STUB_TAG_SHA overrides the recorded target, which is how scenario 16
       # models a tag that already exists but belongs to another commit.
       if [ -n "${STUB_TAG_SHA:-}" ]; then
@@ -93,8 +98,19 @@ case "$*" in
       else
         printf '%s\n' "$STUB_HEAD"
       fi
+    elif [ -n "${STUB_TAG_ERROR:-}" ]; then
+      # A lookup that fails for a reason other than "no such name": the step
+      # must stop rather than treat this as an absent tag.
+      echo "$STUB_TAG_ERROR" >&2
+      exit 1
+    elif [ -n "${STUB_TAG_EMPTY:-}" ]; then
+      # A zero exit with no usable answer. Treating that as an absent tag would
+      # skip the target comparison, so the step must stop.
+      exit 0
     else
-      echo "gh: Not Found (HTTP 404)" >&2
+      # Confirmed absent. The real API answers a missing ref with HTTP 422 and
+      # this message, which is what the step's case pattern matches on.
+      echo "gh: No commit found for SHA: $tag (HTTP 422)" >&2
       exit 1
     fi
     ;;
@@ -103,8 +119,15 @@ case "$*" in
     ;;
   api*compare/*...main*)
     # Length of the changed-workflow list the publish step checks before it
-    # tries to create a tag.
-    printf '%s\n' "${STUB_WF_CHANGED:-0}"
+    # tries to create a tag. `gh api --paginate --jq` prints one count per
+    # page, so a multi-page response yields several lines; STUB_WF_PAGES
+    # models that, and the step must sum them rather than compare the whole
+    # blob against "0".
+    if [ -n "${STUB_WF_PAGES:-}" ]; then
+      printf '%s\n' "$STUB_WF_PAGES"
+    else
+      printf '%s\n' "${STUB_WF_CHANGED:-0}"
+    fi
     ;;
   api*actions/runs/*/artifacts*)
     printf '%s\n' "${STUB_ARTIFACTS}"
@@ -218,9 +241,16 @@ case "$*" in
       *--latest=false*) ;;
       *) printf '%s\n' "$tag" > "${STUB_STATE}/latest" ;;
     esac
-    # A release created at a commit carries that commit in its tag target, so
-    # the later resolve-the-tag lookup answers with it.
-    printf '%s\n' "$STUB_HEAD" > "${STUB_STATE}/releases/${tag}/tag-sha"
+    # A release records the commit its tag points at, which is `--target`, not
+    # main's head: a backfill of an older commit must resolve to that commit on
+    # the next attempt, or the tag-target check would reject it wrongly.
+    target="$STUB_HEAD"
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--target" ]; then target="$a"; fi
+      prev="$a"
+    done
+    printf '%s\n' "$target" > "${STUB_STATE}/releases/${tag}/tag-sha"
     ;;
   "release upload"*)
     tag="$3"; shift 3
@@ -693,6 +723,100 @@ unset STUB_DL_FAIL_ZIP
 eq "the run still completes" "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "zero"
 eq "the entry stays UNKNOWN rather than being invented" \
   "$(grep -c '^UNKNOWN  csgo_gc-windows-latest.zip$' "$(ASSETS $TAG_B)/sha256sums.txt")" "1"
+
+echo
+echo "scenario 20: a failed tag lookup stops instead of assuming absence"
+# A transient failure must not be read as "the tag does not exist". If it were,
+# the target comparison would be skipped and a mismatching tag that already
+# exists would receive this build's assets, since `--target` is ignored when
+# the tag exists.
+make_payload "$WORK/p20" windows-latest
+export STUB_TAG_ERROR="gh: Bad credentials (HTTP 401)"
+out20="$(run_publish "$SHA_B" "$SHA_B" "$WORK/p20" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 0)"
+rc=$?
+unset STUB_TAG_ERROR
+eq "an unresolvable tag stops the publish" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out20" in
+  *"Could not determine whether $TAG_B exists"*) pass "the refusal names the failed lookup" ;;
+  *) fail "the refusal names the failed lookup (got: $out20)" ;;
+esac
+eq "nothing was published" \
+  "$(ls -1 "$WORK/state/releases" 2>/dev/null | wc -l | tr -d ' ')" "0"
+
+echo
+echo "scenario 20b: a lookup that succeeds with no sha stops the publish"
+# gh writes warnings to stderr, which the step captures in order to read the
+# failure message. A zero exit whose output is not a commit sha therefore has to
+# be rejected rather than taken as an answer or as absence.
+make_payload "$WORK/p20b" windows-latest
+export STUB_TAG_EMPTY=1
+out20b="$(run_publish "$SHA_B" "$SHA_B" "$WORK/p20b" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 0)"
+rc=$?
+unset STUB_TAG_EMPTY
+eq "an empty lookup result stops the publish" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out20b" in
+  *"did not yield a commit sha"*) pass "the refusal names the unusable answer" ;;
+  *) fail "the refusal names the unusable answer (got: $out20b)" ;;
+esac
+eq "nothing was published" \
+  "$(ls -1 "$WORK/state/releases" 2>/dev/null | wc -l | tr -d ' ')" "0"
+
+echo
+echo "scenario 21: a multi-page compare with no workflow changes is accepted"
+# `gh api --paginate --jq` prints one count per page, so an eligible backfill
+# whose compare spans two pages yields "0\n0". Comparing that whole value
+# against "0" would reject it and report "0\n0 path(s)".
+make_payload "$WORK/p21" windows-latest
+export STUB_WF_PAGES=$'0\n0'
+out21="$(run_publish "$SHA_A" "$SHA_A" "$WORK/p21" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 0)"
+rc=$?
+unset STUB_WF_PAGES
+eq "a two-page compare with no workflow changes publishes" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "zero"
+eq "the release was created" "$(ls -1 "$WORK/state/releases" 2>/dev/null)" "$TAG_A"
+case "$out21" in
+  *"path(s)"*) fail "no path count was reported (got: $out21)" ;;
+  *) pass "no path count was reported" ;;
+esac
+
+echo
+echo "scenario 22: a workflow change on a later page is still caught"
+# The summation must not lose a nonzero count that appears on the second page.
+make_payload "$WORK/p22" windows-latest
+export STUB_WF_PAGES=$'0\n1'
+out22="$(run_publish "$SHA_A" "$SHA_A" "$WORK/p22" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 0)"
+rc=$?
+unset STUB_WF_PAGES
+eq "a workflow change on page two is refused" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out22" in
+  *"1 path(s)"*) pass "the count is summed across pages" ;;
+  *) fail "the count is summed across pages (got: $out22)" ;;
+esac
+eq "nothing was published" \
+  "$(ls -1 "$WORK/state/releases" 2>/dev/null | wc -l | tr -d ' ')" "0"
+
+echo
+echo "scenario 23: an older commit's release resolves to its own target"
+# The stub records `--target`, so a backfill of an older commit must resolve
+# back to that commit. Recording main's head instead would make the tag-target
+# check reject a legitimate re-run of an older commit.
+make_payload "$WORK/p23" windows-latest
+run_publish "$SHA_A" "$SHA_B" "$WORK/p23" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 0
+eq "the older commit publishes" "$?" "0"
+eq "the release records its own commit, not main's head" \
+  "$(cat "$WORK/state/releases/$TAG_A/tag-sha")" "$SHA_A"
+make_payload "$WORK/p23b" windows-latest
+run_publish "$SHA_A" "$SHA_B" "$WORK/p23b" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 0
+eq "re-running that older commit still succeeds" "$?" "0"
 
 echo
 if [ "$failures" -gt 0 ]; then

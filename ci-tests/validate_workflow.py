@@ -224,6 +224,19 @@ check("retained/$name" in publish_code,
       "an unrecorded hash is taken from the published asset, not from a rebuild")
 check('UNKNOWN*|"") prior_line=""' in publish_code,
       "a recorded UNKNOWN does not count as a known hash")
+# A failed lookup must not be read as an absent tag: that would skip the target
+# comparison, and target_commitish is ignored when the tag already exists, so a
+# mismatching tag would receive this build's assets.
+check("Could not determine whether" in publish_code,
+      "only a confirmed not-found answer counts as an absent tag")
+check("No commit found for SHA" in publish_code,
+      "the absent case matches the API's real 422 message")
+# `gh api --paginate --jq` prints one count per page, so the pages must be
+# summed. `--slurp` is not an alternative: gh rejects it together with `--jq`.
+check("awk" in publish_code and "wf_pages" in publish_code,
+      "the per-page workflow counts are summed before being compared")
+check("--slurp" not in publish_code,
+      "no --slurp, which gh rejects in combination with --jq")
 # Both asset listings must be checked commands. `mapfile -t x < <(gh ...)` runs
 # gh in a subshell, so `set -e` never sees the failure and an empty array is
 # indistinguishable from an empty release.

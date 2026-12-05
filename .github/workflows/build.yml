@@ -698,13 +698,54 @@ jobs:
           # build's assets.
           tag_exists=no
           tag_sha=""
-          # A non-zero exit here means the name is unknown, not that the lookup
-          # is broken: the tag does not exist yet, which is the normal first
-          # publication. An existing tag answers with the commit it points at,
-          # so only that case is compared.
-          if tag_sha="$(gh api "repos/$REPO/commits/$tag" --jq .sha 2>/dev/null)" \
-            && [ -n "$tag_sha" ]; then
-            tag_exists=yes
+          # Only a confirmed "this name does not resolve" answer counts as
+          # absence. Treating any failure as absence would let a transient
+          # error skip the target comparison below, and a mismatching tag that
+          # already exists would then receive this build's assets:
+          # `target_commitish` is ignored when the tag exists, so `--target`
+          # would not save it.
+          #
+          # The commits endpoint answers a missing ref with HTTP 422 "No commit
+          # found for SHA", and a missing repository with 404. Every other
+          # failure (401, 403, 5xx, a network error) is a lookup that did not
+          # answer, so the step stops instead of guessing.
+          #
+          # stderr is captured so the message can be matched and printed, which
+          # means a successful call's output has to be validated rather than
+          # trusted: only a 40-character hex sha is an answer, and anything else
+          # on a zero exit is treated as a lookup that did not answer.
+          tag_err=""
+          tag_sha=""
+          if tag_out="$(gh api "repos/$REPO/commits/$tag" --jq .sha 2>&1)"; then
+            case "$tag_out" in
+              *[!0-9a-f]*|"") ;;
+              *)
+                if [ ${#tag_out} -eq 40 ]; then
+                  tag_sha="$tag_out"
+                  tag_exists=yes
+                fi
+                ;;
+            esac
+            if [ "$tag_exists" != yes ]; then
+              echo "::error::Resolving $tag did not yield a commit sha:"
+              echo "$tag_out"
+              echo "Refusing to publish without knowing what the tag points at."
+              exit 1
+            fi
+          else
+            case "$tag_out" in
+              *"No commit found for SHA"*|*"HTTP 404"*)
+                # Confirmed absent: the normal first publication.
+                tag_exists=no
+                ;;
+              *)
+                echo "::error::Could not determine whether $tag exists:"
+                echo "$tag_out"
+                echo "Refusing to publish: treating this as an absent tag could"
+                echo "attach the assets to a tag owned by another commit."
+                exit 1
+                ;;
+            esac
           fi
           if [ "$tag_exists" = yes ] && [ "$tag_sha" != "$SHA" ]; then
             echo "::error::$tag already exists but points at $tag_sha, not $SHA."
@@ -714,10 +755,23 @@ jobs:
           fi
 
           if [ "$tag_exists" = no ]; then
-            wf_changed="$(
-              gh api "repos/$REPO/compare/$SHA...main" --paginate \
-                --jq '[.files[]?.filename | select(startswith(".github/workflows/"))] | length'
-            )"
+            # `gh api --paginate --jq` applies the filter to each page and
+            # prints one count per page, so a compare spanning two pages with no
+            # workflow changes yields "0\n0", not "0" — and the check below
+            # would then reject an eligible backfill and report "0\n0 path(s)".
+            # Sum the per-page counts. `--slurp` cannot be used to collect the
+            # pages instead: gh rejects it together with `--jq`.
+            #
+            # Checked, not assigned blindly: with `set -e` a failing `gh` would
+            # abort the step with no message at all.
+            wf_pages=""
+            if ! wf_pages="$(gh api "repos/$REPO/compare/$SHA...main" --paginate \
+              --jq '[.files[]?.filename | select(startswith(".github/workflows/"))] | length')"; then
+              echo "::error::Could not compare $SHA with main; refusing to decide"
+              echo "whether this commit's workflows still match."
+              exit 1
+            fi
+            wf_changed="$(printf '%s\n' "$wf_pages" | awk '{ n += $1 } END { print n + 0 }')"
             if [ "${wf_changed:-0}" != "0" ]; then
               echo "::error::Cannot create the tag $tag: this commit's workflow"
               echo "files differ from main ($wf_changed path(s)), and creating a"
