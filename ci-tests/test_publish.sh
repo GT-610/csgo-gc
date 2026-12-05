@@ -76,6 +76,28 @@ case "$*" in
   api*git/ref/heads/main*)
     printf '%s\n' "${STUB_HEAD}"
     ;;
+  api*commits/build-*)
+    # Resolve the tag name to the commit it points at. This is what the publish
+    # step compares against, so the stub must answer for annotated tags too:
+    # a ref lookup alone would hand back a tag object instead of a commit.
+    api_args="$*"
+    tag="${api_args##*/commits/}"
+    tag="${tag%% *}"
+    if [ -d "${STUB_STATE}/releases/${tag}" ]; then
+      # STUB_TAG_SHA overrides the recorded target, which is how scenario 16
+      # models a tag that already exists but belongs to another commit.
+      if [ -n "${STUB_TAG_SHA:-}" ]; then
+        printf '%s\n' "$STUB_TAG_SHA"
+      elif [ -f "${STUB_STATE}/releases/${tag}/tag-sha" ]; then
+        cat "${STUB_STATE}/releases/${tag}/tag-sha"
+      else
+        printf '%s\n' "$STUB_HEAD"
+      fi
+    else
+      echo "gh: Not Found (HTTP 404)" >&2
+      exit 1
+    fi
+    ;;
   api*compare/main...*)
     printf '%s\n' "${STUB_COMPARE:-behind}"
     ;;
@@ -112,13 +134,30 @@ case "$*" in
     tag="$3"
     if [ -d "${STUB_STATE}/releases/${tag}" ]; then
       if [[ "$*" == *"--json assets"* ]]; then
+        # Fault injection: the listing itself fails, which is a different
+        # situation from an empty asset list. The publish step must treat the
+        # two differently, so both are modelled here. It is scoped to the
+        # checksum-stage call (the one filtering on .zip) so the test reaches
+        # the guard it is about instead of failing at an earlier listing.
+        if [ -n "${STUB_VIEW_FAIL:-}" ] && [[ "$*" == *'endswith(".zip")'* ]]; then
+          exit 1
+        fi
+        # Same fault, but for the earlier listing that answers "does this release
+        # already have a checksum file?".
+        if [ -n "${STUB_VIEW_FAIL_SUM:-}" ] && [[ "$*" == *'select(. == "sha256sums.txt")'* ]]; then
+          exit 1
+        fi
         # Honour the jq filter the caller passed: the real gh returns only what
         # the expression selects, so a stub that always lists everything would
         # hide a filter mistake (and does hide one here: sha256sums.txt is an
         # asset too, but not a build artifact).
         case "$*" in
           *'endswith(".zip")'*)
-            ls -1 "${STUB_STATE}/releases/${tag}/assets" 2>/dev/null | grep '\.zip$'
+            if [ -n "${STUB_VIEW_EMPTY:-}" ]; then
+              :
+            else
+              ls -1 "${STUB_STATE}/releases/${tag}/assets" 2>/dev/null | grep '\.zip$'
+            fi
             ;;
           *'select(. == "sha256sums.txt")'*)
             # `| length` of the filtered list.
@@ -172,6 +211,9 @@ case "$*" in
       *--latest=false*) ;;
       *) printf '%s\n' "$tag" > "${STUB_STATE}/latest" ;;
     esac
+    # A release created at a commit carries that commit in its tag target, so
+    # the later resolve-the-tag lookup answers with it.
+    printf '%s\n' "$STUB_HEAD" > "${STUB_STATE}/releases/${tag}/tag-sha"
     ;;
   "release upload"*)
     tag="$3"; shift 3
@@ -353,9 +395,12 @@ sums="$(ASSETS $TAG_B)/sha256sums.txt"
 eq "checksum covers the macOS asset added by the backfill" \
   "$(grep -c 'csgo_gc-macos-15\.zip$' "$sums")" "1"
 eq "no UNKNOWN hash remains" "$(grep -c '^UNKNOWN' "$sums" || true)" "0"
-eq "every published zip has exactly one entry" \
-  "$(ls -1 "$(ASSETS $TAG_B)"/*.zip | wc -l | tr -d ' ')" \
-  "$(grep -c '\.zip$' "$sums")"
+# Compare the actual filename sets, keeping duplicates on both sides. Comparing
+# counts alone would accept "ubuntu twice, windows missing" for three zips.
+# `sort` without -u keeps duplicates, so a doubled entry still fails.
+eq "the checksum file names exactly the published zips" \
+  "$(ls -1 "$(ASSETS $TAG_B)"/*.zip | xargs -n1 basename | sort | tr '\n' ' ')" \
+  "$(awk '{print $2}' "$sums" | grep '\.zip$' | sort | tr '\n' ' ')"
 file_yes "existing ubuntu asset untouched" "$(ASSETS $TAG_B)/csgo_gc-ubuntu-22.04.zip"
 # A re-run adds only the asset. The release text stays as it was written when
 # the tag was created, so the notes are not regenerated on top of it.
@@ -474,6 +519,100 @@ eq "publish refuses when the existing checksum file cannot be fetched" \
   "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
 eq "the existing checksum file was left alone" \
   "$(wc -l < "$(ASSETS $TAG_B)/sha256sums.txt" | tr -d ' ')" "1"
+
+echo
+echo "scenario 12: an existing tag needs no workflows permission"
+# Re-running the publish of a tag that a previous run already created must not
+# hit the workflow-diff guard: adding assets to an existing ref creates no new
+# ref, so the missing `workflows` permission is irrelevant. This is the route
+# CI.md documents for publishing a platform that failed on an older commit.
+make_payload "$WORK/p12" windows-latest
+run_publish "$SHA_B" "$SHA_B" "$WORK/p12" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 2
+eq "a re-run of an existing tag exits 0 even when workflows differ" "$?" "0"
+eq "no second release was created" "$(ls -1 "$WORK/state/releases" | wc -l | tr -d ' ')" "1"
+
+echo
+echo "scenario 13: a failed asset listing must not overwrite the checksums"
+# `gh release view --json assets` failing is not the same as an empty asset
+# list. Treating it as empty would write a sha256sums.txt that describes none
+# of the published zips and clobber the good one.
+make_payload "$WORK/p13" windows-latest
+export STUB_VIEW_FAIL=1
+out13="$(run_publish "$SHA_B" "$SHA_B" "$WORK/p13" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep identical)"
+rc=$?
+unset STUB_VIEW_FAIL
+eq "publish refuses when the asset list cannot be fetched" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+# Assert on the message, not just the exit code: without this the scenario
+# would also pass if the step died at some earlier, unrelated command.
+case "$out13" in
+  *"Could not list the assets of $TAG_B"*) pass "the refusal names the failed listing" ;;
+  *) fail "the refusal names the failed listing (got: $out13)" ;;
+esac
+eq "the previous checksum file survived" \
+  "$(wc -l < "$(ASSETS $TAG_B)/sha256sums.txt" | tr -d ' ')" "1"
+
+echo
+echo "scenario 14: an empty asset list must not produce an empty checksum file"
+# A release that reports no zip assets cannot be right after an upload, so the
+# step must stop rather than publish a sha256sums.txt with no entries at all.
+make_payload "$WORK/p14" windows-latest
+export STUB_VIEW_EMPTY=1
+out14="$(run_publish "$SHA_B" "$SHA_B" "$WORK/p14" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep identical)"
+rc=$?
+unset STUB_VIEW_EMPTY
+eq "publish refuses when the release reports no zip assets" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out14" in
+  *"reports no zip assets"*) pass "the refusal names the empty asset list" ;;
+  *) fail "the refusal names the empty asset list (got: $out14)" ;;
+esac
+eq "the previous checksum file survived" \
+  "$(wc -l < "$(ASSETS $TAG_B)/sha256sums.txt" | tr -d ' ')" "1"
+
+echo
+echo "scenario 15: a failed checksum-presence listing stops with a reason"
+# The first listing answers "does this release already publish a checksum
+# file?". If it fails, `set -e` would abort the step silently, so the step has
+# to say what it could not find out.
+make_payload "$WORK/p15" windows-latest
+export STUB_VIEW_FAIL_SUM=1
+out15="$(run_publish "$SHA_B" "$SHA_B" "$WORK/p15" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep identical)"
+rc=$?
+unset STUB_VIEW_FAIL_SUM
+eq "publish refuses when the checksum presence cannot be determined" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out15" in
+  *"without knowing whether one is already published"*) pass "the refusal names the failed listing" ;;
+  *) fail "the refusal names the failed listing (got: $out15)" ;;
+esac
+eq "the previous checksum file survived" \
+  "$(wc -l < "$(ASSETS $TAG_B)/sha256sums.txt" | tr -d ' ')" "1"
+
+echo
+echo "scenario 16: a tag that points at another commit is refused"
+# build-<sha7> is short enough that a hand-made tag (CI.md asks for one by name)
+# or a second commit sharing the prefix could already own the name. Attaching
+# this build's assets to that release would publish them under the wrong commit,
+# so the step must compare the tag's target, not merely its existence.
+make_payload "$WORK/p16" windows-latest
+export STUB_TAG_SHA=cccccccccccccccccccccccccccccccccccccccc
+out16="$(run_publish "$SHA_B" "$SHA_B" "$WORK/p16" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 2)"
+rc=$?
+unset STUB_TAG_SHA
+eq "a tag owned by another commit stops the publish" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out16" in
+  *"already exists but points at ccccccccccc"*) pass "the refusal names the tag's real target" ;;
+  *) fail "the refusal names the tag's real target (got: $out16)" ;;
+esac
+eq "no asset was added to the other commit's release" \
+  "$(ls -1 "$(ASSETS $TAG_B)"/*.zip | wc -l | tr -d ' ')" "1"
 
 echo
 if [ "$failures" -gt 0 ]; then

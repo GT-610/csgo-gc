@@ -628,8 +628,16 @@ jobs:
           # before anything is replaced).
           mkdir -p prior
           if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
-            has_sums="$(gh release view "$tag" --repo "$REPO" \
-              --json assets --jq '[.assets[].name | select(. == "sha256sums.txt")] | length')"
+            # Checked for the same reason as the listings further down: an
+            # unchecked `has_sums="$(gh ...)"` aborts under `set -e` with no
+            # message at all, which reads as a mystery rather than a cause.
+            has_sums=""
+            if ! has_sums="$(gh release view "$tag" --repo "$REPO" \
+              --json assets --jq '[.assets[].name | select(. == "sha256sums.txt")] | length')"; then
+              echo "::error::Could not list the assets of $tag; refusing to replace"
+              echo "sha256sums.txt without knowing whether one is already published."
+              exit 1
+            fi
             if [ "${has_sums:-0}" != "0" ]; then
               # Group the two failure conditions explicitly. Writing
               # `if ! gh ... || [ ! -f ... ]` parses as `(! gh) || [...]`, so a
@@ -669,21 +677,55 @@ jobs:
           #
           # Creating a tag needs the `workflows` permission when the commit's
           # `.github/workflows` differs from the default branch's, and a
-          # GITHUB_TOKEN can never hold it. That only bites a historical
-          # backfill; a normal push tags the head itself. Detect it up front so
-          # the failure names the cause instead of surfacing as a bare 403.
-          if ! gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+          # GITHUB_TOKEN can never hold it. Only *creating* a ref is affected:
+          # adding assets to a release whose tag already exists needs no new
+          # ref, which is why re-running a publish that already created its tag
+          # still works. Check this before attempting the create, so a failure
+          # names the cause instead of surfacing as a bare 403.
+          #
+          # Resolving the name through the commits endpoint also says what it
+          # points at, and does so for an annotated tag too, where
+          # `git/ref/tags` would return the tag object rather than the commit.
+          # The target has to be compared, not merely found: `build-<sha7>` is
+          # short enough that a hand-made tag (CI.md asks for one by name) or a
+          # second commit sharing the prefix would otherwise receive this
+          # build's assets.
+          tag_exists=no
+          tag_sha=""
+          # A non-zero exit here means the name is unknown, not that the lookup
+          # is broken: the tag does not exist yet, which is the normal first
+          # publication. An existing tag answers with the commit it points at,
+          # so only that case is compared.
+          if tag_sha="$(gh api "repos/$REPO/commits/$tag" --jq .sha 2>/dev/null)" \
+            && [ -n "$tag_sha" ]; then
+            tag_exists=yes
+          fi
+          if [ "$tag_exists" = yes ] && [ "$tag_sha" != "$SHA" ]; then
+            echo "::error::$tag already exists but points at $tag_sha, not $SHA."
+            echo "Publishing would attach this build's assets to another commit's"
+            echo "release. Delete or rename that tag, then re-run this job."
+            exit 1
+          fi
+
+          if [ "$tag_exists" = no ]; then
             wf_changed="$(
               gh api "repos/$REPO/compare/$SHA...main" --paginate \
                 --jq '[.files[]?.filename | select(startswith(".github/workflows/"))] | length'
             )"
             if [ "${wf_changed:-0}" != "0" ]; then
-              echo "::error::Cannot create $tag here: this commit's workflow files"
-              echo "differ from main ($wf_changed path(s)), and creating a ref that"
-              echo "changes .github/workflows requires the workflows permission, which"
-              echo "GITHUB_TOKEN cannot hold. Publish this build from the run created"
-              echo "at that commit (Re-run failed jobs), or merge the workflow change"
-              echo "into main first."
+              echo "::error::Cannot create the tag $tag: this commit's workflow"
+              echo "files differ from main ($wf_changed path(s)), and creating a"
+              echo "ref that changes .github/workflows needs the workflows"
+              echo "permission, which GITHUB_TOKEN cannot hold."
+              echo
+              echo "There is no way to create this tag with the built-in token."
+              echo "Options:"
+              echo "  1. If a previous run already created $tag, re-run that run;"
+              echo "     adding assets to an existing tag needs no new ref."
+              echo "  2. Publish with a token that has workflows: write, by hand:"
+              echo "       gh release create $tag --target $SHA \\"
+              echo "         --title 'Build $SHORT' --latest=false --generate-notes"
+              echo "  3. Publish from a commit whose workflows match main."
               exit 1
             fi
           fi
@@ -703,8 +745,21 @@ jobs:
           # someone may have downloaded and hashed, so replacing it silently
           # would defeat sha256sums.txt. Re-running a leg adds only the assets
           # it made.
-          mapfile -t existing < <(gh release view "$tag" --repo "$REPO" \
-            --json assets --jq '.assets[].name')
+          #
+          # The listing is a checked command, not `mapfile < <(gh ...)`: a
+          # process substitution runs in a subshell, so `set -e` never sees its
+          # failure and a failed `gh` simply yields an empty array. Here an
+          # empty list would mean re-uploading assets that are already
+          # published, which then fails on the duplicate name instead of
+          # explaining itself.
+          existing_names=""
+          if ! existing_names="$(gh release view "$tag" --repo "$REPO" \
+            --json assets --jq '.assets[].name')"; then
+            echo "::error::Could not list the assets of $tag; refusing to guess"
+            echo "which of them are already published."
+            exit 1
+          fi
+          mapfile -t existing < <(printf '%s' "$existing_names")
           upload=()
           for f in "${files[@]}"; do
             base="$(basename "$f")"
@@ -738,8 +793,30 @@ jobs:
             printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")" >> new.sums
           done
 
-          mapfile -t published < <(gh release view "$tag" --repo "$REPO" \
-            --json assets --jq '.assets[].name | select(endswith(".zip"))')
+          # The asset list must be obtained as a checked command. Using
+          # `mapfile -t published < <(gh ...)` would not work: the process
+          # substitution runs in a subshell, so `set -e` never sees its failure,
+          # and a failed `gh` yields an empty array. The loop below would then
+          # produce an empty file and --clobber it over a good one. Let `gh`
+          # apply the filter itself so no separate `jq` is needed, and keep the
+          # result in a variable so a failure is distinguishable from an empty
+          # list.
+          published_names=""
+          if ! published_names="$(gh release view "$tag" --repo "$REPO" \
+            --json assets --jq '.assets[].name | select(endswith(".zip"))')"; then
+            echo "::error::Could not list the assets of $tag; refusing to replace"
+            echo "sha256sums.txt with anything derived from an unknown asset set."
+            exit 1
+          fi
+          # `printf '%s'` rather than `printf '%s\n'`: with an empty variable the
+          # latter would produce one empty line, and `mapfile` would turn that
+          # into a single empty element instead of an empty array.
+          mapfile -t published < <(printf '%s' "$published_names")
+          if [ ${#published[@]} -eq 0 ]; then
+            echo "::error::$tag reports no zip assets, which cannot be right after"
+            echo "an upload; refusing to write an empty sha256sums.txt."
+            exit 1
+          fi
 
           : > sha256sums.txt
           for name in "${published[@]}"; do
@@ -775,23 +852,14 @@ jobs:
               # actually download.
               printf '%s\n' "$prior_line" >> sha256sums.txt
             else
-              # Retained, but no hash was ever recorded (the checksum file was
-              # lost or never written). Hash this attempt's copy if it happens
-              # to be identical in name; otherwise mark it, so the gap is
-              # visible rather than silent.
-              line=""
-              for f in "${files[@]}"; do
-                if [ "$(basename "$f")" = "$name" ]; then
-                  line="$(grep -F " $name" new.sums | head -n 1 || true)"
-                fi
-              done
-              if [ -n "$line" ]; then
-                printf '%s\n' "$line" >> sha256sums.txt
-                echo "::warning::$name had no recorded checksum; using this build's hash"
-              else
-                printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
-                echo "::warning::no checksum available for published asset $name"
-              fi
+              # Retained, but no hash was ever recorded. Hashing this run's
+              # file of the same name would be wrong: the retained asset is not
+              # that file, so recording its hash would make verification of the
+              # published download fail. Mark the gap instead of inventing a
+              # value that looks authoritative.
+              printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
+              echo "::warning::no recorded checksum for published asset $name;" \
+                "re-run that platform to record one"
             fi
           done
           sort -k2 sha256sums.txt -o sha256sums.txt

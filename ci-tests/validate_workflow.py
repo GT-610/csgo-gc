@@ -205,6 +205,29 @@ check("needs.gcmm-coordinator-tests.result == 'success'" in gate,
       "a failing coordinator test still blocks publishing")
 check("compare/$SHA...main" in publish_code,
       "a commit whose workflows differ from main is rejected before the 403")
+# The guard must only apply when the ref still has to be created: adding assets
+# to a tag that already exists creates no ref and so needs no `workflows`
+# permission, which is the documented route for republishing an older commit.
+check("commits/$tag" in publish_code,
+      "the tag is resolved to a commit before the workflow-diff guard")
+check(publish_code.index("commits/$tag") < publish_code.index("compare/$SHA...main"),
+      "the workflow-diff guard is only reached when the tag has to be created")
+# Existence is not enough: build-<sha7> is short enough that another commit
+# could already own the name, and the assets would then be published under the
+# wrong commit.
+check('tag_sha" != "$SHA"' in publish_code,
+      "an existing tag pointing at another commit is refused")
+# Both asset listings must be checked commands. `mapfile -t x < <(gh ...)` runs
+# gh in a subshell, so `set -e` never sees the failure and an empty array is
+# indistinguishable from an empty release.
+check(publish_code.count("gh release view") >= 5,
+      "every asset listing is present")
+check("if ! existing_names=" in publish_code and "if ! published_names=" in publish_code,
+      "each asset listing is a checked command, not a process substitution")
+check("jq -r" not in publish_code,
+      "gh applies the jq filter itself, so no separate jq is required")
+check("reports no zip assets" in publish_code,
+      "an empty asset list stops the step instead of writing an empty file")
 
 print("run scripts")
 out = ROOT / "ci-tests" / "scripts"

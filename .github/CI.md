@@ -59,16 +59,46 @@ a dispatch from a feature branch cannot publish an unreviewed build. Leaving
 `sha` empty builds whatever ref was selected, which is only useful for a branch
 you intend to publish, and the same `main` check still applies.
 
-One case cannot work through this route. Creating a tag whose commit changes
-`.github/workflows` relative to the default branch requires the `workflows`
-permission, and `GITHUB_TOKEN` can never hold it. For a commit that carries a
-workflow change, use the re-run route instead — the run created at that commit
-already exists and does not need a new ref. The publish job checks this up front
-and fails with an explanation rather than an opaque 403.
+One case needs care: creating a tag whose commit changes `.github/workflows`
+relative to the default branch requires the `workflows` permission, and
+`GITHUB_TOKEN` can never hold it. Note that this applies to *creating* the ref,
+not to adding assets to a tag that already exists.
 
-The two routes differ in cost, not in result: the re-run reuses the artifacts
-the earlier attempt already produced, while the dispatch rebuilds everything
-for that commit.
+This matters more than it first appears. Any commit that merged a change to
+`.github/workflows` can no longer have its tag created by CI, and since the
+workflow changes again whenever this job changes, that covers every commit
+before the most recent workflow change. The publish job checks for this before
+attempting the create and fails with the reason rather than an opaque 403.
+
+What to do for such a commit:
+
+1. **If a previous run already created the tag**, re-run that run. Adding
+   assets to an existing tag creates no new ref, so the restriction does not
+   apply.
+2. **Otherwise, publish by hand** with a credential that has `workflows: write`:
+
+   ```sh
+   gh release create build-<sha7> --repo GT-610/csgo-gc \
+     --target <full sha> --title "Build <sha7>" \
+     --latest=false --generate-notes
+   ```
+
+   Then attach the artifacts from the run's artifact list with
+   `gh release upload`.
+
+3. **Or publish from a commit whose workflow files match `main`.** This is the
+   normal case: a push to `main` tags its own head, and the head's workflows
+   always match by definition.
+
+A tag is only reused when it points at the commit being published. `build-<sha7>`
+is short enough that a hand-made tag or a second commit sharing the prefix could
+already own the name; in that case the publish job stops rather than attaching
+this build's assets to the other commit's release. Delete or rename the
+conflicting tag and re-run the job.
+
+The two automated routes differ in cost, not in result: the re-run reuses the
+artifacts the earlier attempt already produced, while the dispatch rebuilds
+everything for that commit.
 
 ## Concurrency
 
