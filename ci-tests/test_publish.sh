@@ -546,12 +546,20 @@ make_payload "$WORK/p6" ubuntu-22.04 windows-latest
 run_publish "$SHA_B" "$SHA_B" "$WORK/p6" "artifact-ubuntu-22.04 artifact-windows-latest" \
   $'build (ubuntu-24.04, Release)\tsuccess\nbuild (macos-15, Release)\tcancelled\nbuild (windows-latest, Release)\tsuccess'
 r1=$?
+# The first pass creates the release as a draft and publishes it once.
+patches_after_first="$(grep -c 'release edit.*--draft=false' "$WORK/state/calls" || true)"
 make_payload "$WORK/p6b" windows-latest
 run_publish "$SHA_B" "$SHA_B" "$WORK/p6b" "artifact-windows-latest" \
   $'build (windows-latest, Release)\tsuccess' keep
 eq "second pass exits 0" "$((r1 + $?))" "0"
 eq "still one release" "$(ls -1 "$WORK/state/releases" | wc -l | tr -d ' ')" "1"
 eq "still two assets plus checksums" "$(ls -1 "$(ASSETS $TAG_B)" | wc -l | tr -d ' ')" "3"
+# The re-run must not send another publish PATCH: that endpoint applies the
+# workflows permission to the release's target, so a no-op PATCH would turn a
+# healthy re-run into a failure on a workflow-changing commit.
+eq "the re-run sent no publish PATCH" \
+  "$(grep -c 'release edit.*--draft=false' "$WORK/state/calls" || true)" \
+  "$patches_after_first"
 # The release holds ubuntu + windows at this point; re-running windows must not
 # add or drop an entry, so the file still lists both zips.
 eq "checksum file still lists two" "$(grep -c '\.zip$' "$(ASSETS $TAG_B)/sha256sums.txt")" "2"

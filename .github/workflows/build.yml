@@ -885,6 +885,9 @@ jobs:
               --notes "$(cat "${GITHUB_WORKSPACE:-.}/.github/sponsor.txt")" \
               --latest=false \
               --draft
+            # This run just created it as a draft, so it is one to publish at
+            # the end even though the lookup above found nothing.
+            release_is_draft=yes
           fi
 
           # Never --clobber for a build artifact that is already complete: one
@@ -1105,17 +1108,21 @@ jobs:
           # any earlier attempt published it.
           gh release upload "$tag" --repo "$REPO" sha256sums.txt --clobber
 
-          # Every asset is attached, so the draft can go public. `gh release
-          # edit` with no flags other than --draft=false is the publish action;
-          # it is idempotent for a release that is already published, which is
-          # what a re-run of a completed publish sees.
+          # Every asset is attached, so a draft can go public. Only do this when
+          # the release really is a draft: `gh release edit` sends a PATCH even
+          # when nothing changes, and that endpoint applies the workflows
+          # permission to the release's resolved target. A re-run of an already
+          # published release must not be turned into a failure by a PATCH that
+          # had nothing to do.
           #
           # `--latest=false` is not optional here. Publishing a draft is what
           # makes it a release, and the API then applies its default for
           # `make_latest`, which is true. A backfill of an older commit would
           # take the badge merely by being published, and the head-only
           # promotion below only ever adds the badge, so it could not undo that.
-          gh release edit "$tag" --repo "$REPO" --draft=false --latest=false
+          if [ "$release_is_draft" = yes ]; then
+            gh release edit "$tag" --repo "$REPO" --draft=false --latest=false
+          fi
 
           # Only the current head of main may claim the "Latest" badge. A
           # backfill of an older commit must not drag the badge backwards, and

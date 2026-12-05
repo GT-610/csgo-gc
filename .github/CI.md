@@ -38,19 +38,31 @@ rewrites it. Both recover by re-running, which uploads only what is missing.
 
 Two cases need a person rather than a re-run:
 
-- If the commit's workflow files differ from `main`, neither creating the tag
-  nor publishing a draft can be done by `GITHUB_TOKEN`: the update-release
-  endpoint carries the same `workflows` permission requirement as creating a
-  release, and it applies to the draft's resolved target. See
+- If the commit's workflow files differ from `main` and the `build-<sha7>` tag
+  does not exist yet, `GITHUB_TOKEN` cannot create it. Publishing a draft is
+  also an update to the release, and that endpoint carries the same `workflows`
+  requirement applied to the draft's resolved target — so a stranded draft on
+  such a commit needs a privileged credential too, even after the tag exists.
+  With the tag present, an ordinary asset upload needs nothing special. See
   [Publishing a platform that failed](#publishing-a-platform-that-failed).
 - An asset is kept only when GitHub reports it as `uploaded` and non-empty. A
   file that never finished uploading is deleted and uploaded again, so the
-  checksum can never describe a broken archive. If the incomplete asset belongs
-  to a platform this run did not rebuild, there is nothing to replace it with,
-  so the step stops and asks for that leg to be re-run. A rebuild is *not*
-  treated as evidence that the published file is wrong: a dispatch legitimately
-  produces different bytes, and replacing a published asset would invalidate
-  the hash someone already downloaded.
+  checksum never describes a half-written upload. This says nothing about the
+  archive's contents: a build that produces a corrupt zip still uploads
+  completely, and the checksum then matches that corrupt file. If the
+  incomplete asset belongs to a platform this run did not rebuild, there is
+  nothing to replace it with, so the step stops and asks for that leg to be
+  re-run. A rebuild is *not* treated as evidence that the published file is
+  wrong: a dispatch legitimately produces different bytes, and replacing a
+  published asset would invalidate the hash someone already downloaded.
+
+Deleting a broken asset before re-uploading it has a visible consequence on a
+release that is already public: if the replacement upload then fails, the
+release is public without that asset until a re-run. The same window applies to
+`sha256sums.txt`, which `--clobber` replaces by deleting the old file first, so
+a failed checksum upload leaves no checksum file rather than a stale one. Both
+recover by re-running, which uploads whatever is missing and rewrites the
+checksum file from the release's actual contents.
 
 Verify downloads against `sha256sums.txt`, which covers every asset in the
 release. It is generated after the uploads, from the assets the release
