@@ -217,6 +217,13 @@ check(publish_code.index("commits/$tag") < publish_code.index("compare/$SHA...ma
 # wrong commit.
 check('tag_sha" != "$SHA"' in publish_code,
       "an existing tag pointing at another commit is refused")
+# A previously recorded UNKNOWN must be resolved again rather than preserved:
+# otherwise the gap can never be filled in. The published file is the only thing
+# a downloader can verify against, so it is what gets hashed.
+check("retained/$name" in publish_code,
+      "an unrecorded hash is taken from the published asset, not from a rebuild")
+check('UNKNOWN*|"") prior_line=""' in publish_code,
+      "a recorded UNKNOWN does not count as a known hash")
 # Both asset listings must be checked commands. `mapfile -t x < <(gh ...)` runs
 # gh in a subshell, so `set -e` never sees the failure and an empty array is
 # indistinguishable from an empty release.

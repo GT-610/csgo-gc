@@ -62,7 +62,7 @@ you intend to publish, and the same `main` check still applies.
 One case needs care: creating a tag whose commit changes `.github/workflows`
 relative to the default branch requires the `workflows` permission, and
 `GITHUB_TOKEN` can never hold it. Note that this applies to *creating* the ref,
-not to adding assets to a tag that already exists.
+not to attaching assets to a tag that already exists.
 
 This matters more than it first appears. Any commit that merged a change to
 `.github/workflows` can no longer have its tag created by CI, and since the
@@ -70,23 +70,29 @@ workflow changes again whenever this job changes, that covers every commit
 before the most recent workflow change. The publish job checks for this before
 attempting the create and fails with the reason rather than an opaque 403.
 
-What to do for such a commit:
+It can also hit an ordinary push: if `main` advances with a workflow change while
+an earlier commit's run is still building, that run's publish finds its own
+workflows differing from `main` by the time it runs. The runs are deliberately
+not cancelled (see [Concurrency](#concurrency)), so this is the price of keeping
+every push's release. The tag route below recovers it.
 
-1. **If a previous run already created the tag**, re-run that run. Adding
-   assets to an existing tag creates no new ref, so the restriction does not
-   apply.
-2. **Otherwise, publish by hand** with a credential that has `workflows: write`:
+A re-run does **not** get around it: GitHub re-runs a job with the commit and the
+workflow file the run was created with, so the same guard fails again. What to do
+for such a commit:
+
+1. **Create the tag once, by hand**, with a credential that can write to
+   `.github/workflows`:
 
    ```sh
-   gh release create build-<sha7> --repo GT-610/csgo-gc \
-     --target <full sha> --title "Build <sha7>" \
-     --latest=false --generate-notes
+   git tag build-<sha7> <full sha> && git push origin build-<sha7>
    ```
 
-   Then attach the artifacts from the run's artifact list with
-   `gh release upload`.
+   Then re-run the publish job. Only *creating* a ref is restricted; with the tag
+   already present the job creates no ref, so it creates the release and uploads
+   the assets as usual. This is the only route that needs a privileged
+   credential, and it is needed once per such commit.
 
-3. **Or publish from a commit whose workflow files match `main`.** This is the
+2. **Or publish from a commit whose workflow files match `main`.** This is the
    normal case: a push to `main` tags its own head, and the head's workflows
    always match by definition.
 
@@ -110,9 +116,14 @@ Two separate groups, for two different reasons:
 | `publish` | `publish-<commit>` | two runs publishing the same release serialise |
 
 The workflow-level group keys `main` by run id rather than by ref on purpose.
-GitHub keeps only one *pending* run per group, so a shared group would let a
-third push replace the pending second one and that commit would lose its
-release, even with `cancel-in-progress: false`.
+With a shared group and `cancel-in-progress: false`, only one *pending* run is
+retained, so when A is running and B is pending, a third push C replaces B and
+that commit never publishes.
+
+A shared group with `queue: max` would retain up to 100 pending runs and would
+fix that, but it cannot be combined with `cancel-in-progress: true`, which the
+pull-request runs need: a superseded PR build should be cancelled, not queued.
+Keying by run id needs neither, and it has no queue limit to overflow.
 
 The publish group is keyed by commit because that is what selects the release:
 a re-run and a dispatch of the same commit must not read and rewrite

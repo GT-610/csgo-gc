@@ -83,7 +83,7 @@ case "$*" in
     api_args="$*"
     tag="${api_args##*/commits/}"
     tag="${tag%% *}"
-    if [ -d "${STUB_STATE}/releases/${tag}" ]; then
+    if [ -d "${STUB_STATE}/releases/${tag}" ] || [ -f "${STUB_STATE}/tags/${tag}" ]; then
       # STUB_TAG_SHA overrides the recorded target, which is how scenario 16
       # models a tag that already exists but belongs to another commit.
       if [ -n "${STUB_TAG_SHA:-}" ]; then
@@ -182,18 +182,25 @@ case "$*" in
   "release download"*)
     # $1$2 are "release" "download", so the tag is $3, as with release view.
     tag="$3"
-    dest="" prev=""
+    dest="" pattern="" prev=""
     for a in "$@"; do
-      if [ "$prev" = "--dir" ]; then dest="$a"; fi
+      case "$prev" in
+        --dir) dest="$a" ;;
+        --pattern) pattern="$a" ;;
+      esac
       prev="$a"
     done
     : "${dest:?stub gh: release download needs --dir}"
     # Fault injection: the asset is listed but the download fails, which is a
     # different situation from the file not existing at all.
     if [ -n "${STUB_DL_FAIL:-}" ]; then exit 1; fi
-    if [ -f "${STUB_STATE}/releases/${tag}/assets/sha256sums.txt" ]; then
+    if [ -n "${STUB_DL_FAIL_ZIP:-}" ] && [ "$pattern" != "sha256sums.txt" ]; then
+      exit 1
+    fi
+    src="${STUB_STATE}/releases/${tag}/assets"
+    if [ -f "${src}/${pattern}" ]; then
       mkdir -p "$dest"
-      cp "${STUB_STATE}/releases/${tag}/assets/sha256sums.txt" "$dest/"
+      cp "${src}/${pattern}" "$dest/"
       exit 0
     fi
     exit 1
@@ -613,6 +620,79 @@ case "$out16" in
 esac
 eq "no asset was added to the other commit's release" \
   "$(ls -1 "$(ASSETS $TAG_B)"/*.zip | wc -l | tr -d ' ')" "1"
+
+echo
+echo "scenario 17: a hand-made tag unblocks a workflow-changing commit"
+# The documented recovery route: creating a ref that changes .github/workflows
+# needs a privileged credential, but attaching assets to a tag that already
+# exists creates no ref. So a tag with no release yet must let the job finish,
+# creating the release itself.
+make_payload "$WORK/p17" windows-latest
+run_publish "$SHA_A" "$SHA_A" "$WORK/p17" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 2
+eq "without the tag the guard still refuses" \
+  "$([ "$?" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+
+mkdir -p "$WORK/state/tags"
+printf '%s\n' "$SHA_A" > "$WORK/state/tags/$TAG_A"
+make_payload "$WORK/p17b" windows-latest
+run_publish "$SHA_A" "$SHA_A" "$WORK/p17b" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 2
+eq "with the tag present the publish completes" "$?" "0"
+eq "the release was created for that tag" "$(ls -1 "$WORK/state/releases")" "$TAG_A"
+file_yes "the asset was published" "$(ASSETS $TAG_A)/csgo_gc-windows-latest.zip"
+file_yes "the checksum file was published" "$(ASSETS $TAG_A)/sha256sums.txt"
+
+echo
+echo "scenario 18: an UNKNOWN entry is filled in from the published file"
+# A retained asset with no usable hash must not stay UNKNOWN forever, and must
+# not be given this run's rebuild hash either: the published file is the only
+# thing a downloader can verify against, so that is what gets hashed.
+make_payload "$WORK/p18" ubuntu-22.04 windows-latest
+run_publish "$SHA_B" "$SHA_B" "$WORK/p18" "artifact-ubuntu-22.04 artifact-windows-latest" \
+  $'build (ubuntu-22.04, Release)\tsuccess\nbuild (windows-latest, Release)\tsuccess' \
+  fresh identical
+eq "two-platform build publishes" "$?" "0"
+# Model the gap: the retained zip is published, but its hash was never recorded.
+published_ubuntu="$(sha256sum "$(ASSETS $TAG_B)/csgo_gc-ubuntu-22.04.zip" | cut -d' ' -f1)"
+sed -i 's|^[0-9a-f]\{64\}  csgo_gc-ubuntu-22.04.zip$|UNKNOWN  csgo_gc-ubuntu-22.04.zip|' \
+  "$(ASSETS $TAG_B)/sha256sums.txt"
+eq "the setup produced an UNKNOWN entry" \
+  "$(grep -c '^UNKNOWN' "$(ASSETS $TAG_B)/sha256sums.txt")" "1"
+
+# A rebuild of the same name with different content: its hash must NOT be used.
+make_payload "$WORK/p18b" ubuntu-22.04
+printf 'different-bytes\n' >> "$WORK/p18b/artifact-ubuntu-22.04/csgo_gc-ubuntu-22.04.zip"
+rebuilt_ubuntu="$(sha256sum "$WORK/p18b/artifact-ubuntu-22.04/csgo_gc-ubuntu-22.04.zip" | cut -d' ' -f1)"
+if [ "$rebuilt_ubuntu" = "$published_ubuntu" ]; then
+  fail "the rebuilt zip differs from the published one (test setup)"
+fi
+run_publish "$SHA_B" "$SHA_B" "$WORK/p18b" "artifact-ubuntu-22.04" \
+  $'build (ubuntu-22.04, Release)\tsuccess' keep identical
+eq "the fill-in run exits 0" "$?" "0"
+eq "no UNKNOWN entry remains" \
+  "$(grep -c '^UNKNOWN' "$(ASSETS $TAG_B)/sha256sums.txt" || true)" "0"
+eq "the filled-in hash is the published file's" \
+  "$(awk '$2 == "csgo_gc-ubuntu-22.04.zip" {print $1}' "$(ASSETS $TAG_B)/sha256sums.txt")" \
+  "$published_ubuntu"
+eq "the retained zip was not replaced by the rebuild" \
+  "$(sha256sum "$(ASSETS $TAG_B)/csgo_gc-ubuntu-22.04.zip" | cut -d' ' -f1)" "$published_ubuntu"
+
+echo
+echo "scenario 19: an undownloadable retained asset stays UNKNOWN"
+# If the published file cannot be fetched, there is still no answer to record,
+# and marking the gap is the honest outcome.
+make_payload "$WORK/p19" windows-latest
+sed -i 's|^[0-9a-f]\{64\}  csgo_gc-windows-latest.zip$|UNKNOWN  csgo_gc-windows-latest.zip|' \
+  "$(ASSETS $TAG_B)/sha256sums.txt"
+export STUB_DL_FAIL_ZIP=1
+run_publish "$SHA_B" "$SHA_B" "$WORK/p19" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep identical
+rc=$?
+unset STUB_DL_FAIL_ZIP
+eq "the run still completes" "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "zero"
+eq "the entry stays UNKNOWN rather than being invented" \
+  "$(grep -c '^UNKNOWN  csgo_gc-windows-latest.zip$' "$(ASSETS $TAG_B)/sha256sums.txt")" "1"
 
 echo
 if [ "$failures" -gt 0 ]; then

@@ -25,12 +25,14 @@ on:
 # commit matters there. A push to main must never be lost: every merged commit
 # is supposed to keep its own release, and a cancelled run has no release.
 #
-# `cancel-in-progress: false` alone would not achieve that. GitHub keeps only
-# one *pending* run per group, so with a shared group, when A is running and B
-# is pending, a third push C replaces B and B never publishes. Giving each push
-# its own group means nothing is cancelled or replaced. The serialisation the
-# publish step actually needs is per release tag, not per ref, so it lives on
-# that job instead (see the `concurrency` key under `publish`).
+# `cancel-in-progress: false` alone would not achieve that. With the default
+# `queue: single`, a group retains only one *pending* run, so with a shared
+# group, when A is running and B is pending, a third push C replaces B and B
+# never publishes. Giving each push its own group means nothing is cancelled or
+# replaced. (`queue: max` would retain up to 100 pending runs, but it cannot be
+# combined with `cancel-in-progress: true`, which the pull-request runs need.)
+# The serialisation the publish step actually needs is per release tag, not per
+# ref, so it lives on that job instead (see `concurrency` under `publish`).
 concurrency:
   group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -639,10 +641,14 @@ jobs:
               exit 1
             fi
             if [ "${has_sums:-0}" != "0" ]; then
-              # Group the two failure conditions explicitly. Writing
-              # `if ! gh ... || [ ! -f ... ]` parses as `(! gh) || [...]`, so a
-              # successful download with the file present still entered the
-              # error branch.
+              # A failed download must stop the step before anything is
+              # replaced, because the replacement would then be missing the
+              # entries for platforms this attempt did not build. The two
+              # conditions are combined with `&&` inside the success branch
+              # rather than written as `if ! gh ... || [ ! -f ... ]`: that
+              # reads as "either the download failed or the file is missing",
+              # which is the same thing here, but it hides which one happened
+              # and makes the intent harder to see.
               dl_ok=no
               if gh release download "$tag" --repo "$REPO" \
                 --pattern 'sha256sums.txt' --dir prior >/dev/null 2>&1 \
@@ -718,14 +724,17 @@ jobs:
               echo "ref that changes .github/workflows needs the workflows"
               echo "permission, which GITHUB_TOKEN cannot hold."
               echo
-              echo "There is no way to create this tag with the built-in token."
+              echo "A re-run cannot recover this: GitHub re-runs a job with the"
+              echo "commit and the workflow file that the run was created with, so"
+              echo "the same guard would fail again."
               echo "Options:"
-              echo "  1. If a previous run already created $tag, re-run that run;"
-              echo "     adding assets to an existing tag needs no new ref."
-              echo "  2. Publish with a token that has workflows: write, by hand:"
-              echo "       gh release create $tag --target $SHA \\"
-              echo "         --title 'Build $SHORT' --latest=false --generate-notes"
-              echo "  3. Publish from a commit whose workflows match main."
+              echo "  1. Create the tag once, by hand, with a credential that can"
+              echo "     write to .github/workflows, then re-run this job. Only"
+              echo "     creating a ref is restricted; attaching assets to a tag"
+              echo "     that already exists needs no new ref, so the rest of this"
+              echo "     job, including the release, proceeds normally:"
+              echo "       git tag $tag $SHA && git push origin $tag"
+              echo "  2. Publish from a commit whose workflows match main."
               exit 1
             fi
           fi
@@ -831,12 +840,17 @@ jobs:
               done
             fi
 
+            # A previously recorded `UNKNOWN` is not an answer, so it does not
+            # count as a known hash: the entry is resolved again below.
             prior_line=""
             if [ -f prior/sha256sums.txt ]; then
               # `|| true`: grep exits 1 when nothing matches, and under
               # `set -e` that would abort the whole step on the very common
               # case of a name that is not in the file.
               prior_line="$(grep -F " $name" prior/sha256sums.txt | head -n 1 || true)"
+              case "$prior_line" in
+                UNKNOWN*|"") prior_line="" ;;
+              esac
             fi
 
             if [ "$uploaded_now" = yes ]; then
@@ -852,14 +866,32 @@ jobs:
               # actually download.
               printf '%s\n' "$prior_line" >> sha256sums.txt
             else
-              # Retained, but no hash was ever recorded. Hashing this run's
-              # file of the same name would be wrong: the retained asset is not
-              # that file, so recording its hash would make verification of the
-              # published download fail. Mark the gap instead of inventing a
-              # value that looks authoritative.
-              printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
-              echo "::warning::no recorded checksum for published asset $name;" \
-                "re-run that platform to record one"
+              # Retained, with no usable hash on record: either none was ever
+              # written, or an earlier attempt wrote UNKNOWN because it could
+              # not determine one. Hashing this run's file of the same name
+              # would be wrong, because the retained asset is not that file.
+              #
+              # The reliable source is the published file itself, so download
+              # it and hash that. This fills in an UNKNOWN entry on a later
+              # run instead of preserving the gap forever, and it cannot
+              # produce a hash that disagrees with the download.
+              hash=""
+              rm -rf retained
+              if gh release download "$tag" --repo "$REPO" \
+                --pattern "$name" --dir retained >/dev/null 2>&1 \
+                && [ -f "retained/$name" ]; then
+                hash="$(sha256sum "retained/$name" | cut -d' ' -f1)"
+              fi
+              if [ -n "$hash" ]; then
+                printf '%s  %s\n' "$hash" "$name" >> sha256sums.txt
+                echo "hashed the published $name; the entry is now recorded"
+              else
+                # Still unknown. Keep marking the gap rather than inventing a
+                # value that looks authoritative.
+                printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
+                echo "::warning::could not determine the checksum of the published" \
+                  "$name; it stays UNKNOWN until it can be downloaded"
+              fi
             fi
           done
           sort -k2 sha256sums.txt -o sha256sums.txt
