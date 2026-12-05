@@ -620,11 +620,35 @@ jobs:
           done
 
           # Read the existing checksum file before touching anything: entries
-          # for assets this attempt did not build are reused below.
+          # for assets this attempt did not build are reused below. A download
+          # failure must not be swallowed, because the fallback below would then
+          # rewrite the file with only this attempt's platforms and silently
+          # drop the other platforms' entries. Distinguish "there is no such
+          # file" (fine: first publication) from "the download failed" (stop,
+          # before anything is replaced).
           mkdir -p prior
           if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
-            gh release download "$tag" --repo "$REPO" \
-              --pattern 'sha256sums.txt' --dir prior >/dev/null 2>&1 || true
+            has_sums="$(gh release view "$tag" --repo "$REPO" \
+              --json assets --jq '[.assets[].name | select(. == "sha256sums.txt")] | length')"
+            if [ "${has_sums:-0}" != "0" ]; then
+              # Group the two failure conditions explicitly. Writing
+              # `if ! gh ... || [ ! -f ... ]` parses as `(! gh) || [...]`, so a
+              # successful download with the file present still entered the
+              # error branch.
+              dl_ok=no
+              if gh release download "$tag" --repo "$REPO" \
+                --pattern 'sha256sums.txt' --dir prior >/dev/null 2>&1 \
+                && [ -f prior/sha256sums.txt ]; then
+                dl_ok=yes
+              fi
+              if [ "$dl_ok" = no ]; then
+                echo "::error::The release has a sha256sums.txt but it could not be"
+                echo "downloaded. Refusing to replace it, because the replacement"
+                echo "would be missing this attempt's platforms' siblings. Re-run"
+                echo "the job, or restore the file by hand first."
+                exit 1
+              fi
+            fi
           fi
 
           # Create once, then only add. The tag is derived from the commit, so
@@ -671,7 +695,7 @@ jobs:
               --target "$SHA" \
               --title "Build $SHORT — $platforms" \
               --generate-notes \
-              --notes "$(cat "$GITHUB_WORKSPACE/.github/sponsor.txt")" \
+              --notes "$(cat "${GITHUB_WORKSPACE:-.}/.github/sponsor.txt")" \
               --latest=false
           fi
 
@@ -695,13 +719,20 @@ jobs:
             gh release upload "$tag" --repo "$REPO" "${upload[@]}"
           fi
 
-          # Checksums, computed from what the release now actually holds rather
-          # than from this attempt's files. Computing them before the uploads
-          # meant a zip this attempt did not build but an earlier attempt did
-          # could end up published with no matching entry, or an entry for a zip
-          # that was never uploaded. For each published asset, hash it locally
-          # if this attempt built it, and otherwise keep the entry already
-          # recorded for it.
+          # Checksums, derived from what the release now actually holds. Two
+          # distinct hazards, both of which produced a file that did not verify
+          # the downloads:
+          #
+          #   1. Hashing this attempt's files alone left a zip published by an
+          #      earlier attempt unlisted, or listed with a hash it no longer has.
+          #   2. Hashing a rebuilt zip and publishing that hash is wrong when the
+          #      already-published zip is the one retained. A dispatch rebuilds
+          #      every platform, and its zip need not be byte-identical to the
+          #      published one, so the entry has to follow whichever file is
+          #      actually in the release.
+          #
+          # Therefore: a newly uploaded zip is hashed now, and a zip that was
+          # already published keeps the hash already recorded for it.
           : > new.sums
           for f in "${files[@]}"; do
             printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")" >> new.sums
@@ -712,18 +743,55 @@ jobs:
 
           : > sha256sums.txt
           for name in "${published[@]}"; do
-            if line="$(grep -F " $name" new.sums | head -n 1)" && [ -n "$line" ]; then
-              printf '%s\n' "$line" >> sha256sums.txt
-            elif [ -f prior/sha256sums.txt ] \
-              && line="$(grep -F " $name" prior/sha256sums.txt | head -n 1)" \
-              && [ -n "$line" ]; then
-              # Built by an earlier attempt, so its hash is already recorded.
-              printf '%s\n' "$line" >> sha256sums.txt
+            # Was this zip uploaded by this attempt, or retained from before?
+            # Note `"${upload[@]}"` rather than `"${upload[@]:-}"`: the latter
+            # yields a single empty element when the array is empty, which
+            # made `basename` return "." and could match nothing useful.
+            uploaded_now=no
+            if [ ${#upload[@]} -gt 0 ]; then
+              for f in "${upload[@]}"; do
+                if [ "$(basename "$f")" = "$name" ]; then uploaded_now=yes; fi
+              done
+            fi
+
+            prior_line=""
+            if [ -f prior/sha256sums.txt ]; then
+              # `|| true`: grep exits 1 when nothing matches, and under
+              # `set -e` that would abort the whole step on the very common
+              # case of a name that is not in the file.
+              prior_line="$(grep -F " $name" prior/sha256sums.txt | head -n 1 || true)"
+            fi
+
+            if [ "$uploaded_now" = yes ]; then
+              line="$(grep -F " $name" new.sums | head -n 1 || true)"
+              if [ -n "$line" ]; then
+                printf '%s\n' "$line" >> sha256sums.txt
+              else
+                printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
+                echo "::warning::no checksum available for $name"
+              fi
+            elif [ -n "$prior_line" ]; then
+              # Retained asset: keep the hash that matches the file people
+              # actually download.
+              printf '%s\n' "$prior_line" >> sha256sums.txt
             else
-              # Published but never hashed here. Record it as unknown rather
-              # than omitting it, so the gap is visible instead of invisible.
-              printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
-              echo "::warning::no checksum available for published asset $name"
+              # Retained, but no hash was ever recorded (the checksum file was
+              # lost or never written). Hash this attempt's copy if it happens
+              # to be identical in name; otherwise mark it, so the gap is
+              # visible rather than silent.
+              line=""
+              for f in "${files[@]}"; do
+                if [ "$(basename "$f")" = "$name" ]; then
+                  line="$(grep -F " $name" new.sums | head -n 1 || true)"
+                fi
+              done
+              if [ -n "$line" ]; then
+                printf '%s\n' "$line" >> sha256sums.txt
+                echo "::warning::$name had no recorded checksum; using this build's hash"
+              else
+                printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
+                echo "::warning::no checksum available for published asset $name"
+              fi
             fi
           done
           sort -k2 sha256sums.txt -o sha256sums.txt

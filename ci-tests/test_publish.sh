@@ -120,6 +120,14 @@ case "$*" in
           *'endswith(".zip")'*)
             ls -1 "${STUB_STATE}/releases/${tag}/assets" 2>/dev/null | grep '\.zip$'
             ;;
+          *'select(. == "sha256sums.txt")'*)
+            # `| length` of the filtered list.
+            if [ -f "${STUB_STATE}/releases/${tag}/assets/sha256sums.txt" ]; then
+              echo 1
+            else
+              echo 0
+            fi
+            ;;
           *)
             ls -1 "${STUB_STATE}/releases/${tag}/assets" 2>/dev/null
             ;;
@@ -133,12 +141,17 @@ case "$*" in
     exit 1
     ;;
   "release download"*)
+    # $1$2 are "release" "download", so the tag is $3, as with release view.
     tag="$3"
     dest="" prev=""
     for a in "$@"; do
       if [ "$prev" = "--dir" ]; then dest="$a"; fi
       prev="$a"
     done
+    : "${dest:?stub gh: release download needs --dir}"
+    # Fault injection: the asset is listed but the download fails, which is a
+    # different situation from the file not existing at all.
+    if [ -n "${STUB_DL_FAIL:-}" ]; then exit 1; fi
     if [ -f "${STUB_STATE}/releases/${tag}/assets/sha256sums.txt" ]; then
       mkdir -p "$dest"
       cp "${STUB_STATE}/releases/${tag}/assets/sha256sums.txt" "$dest/"
@@ -231,6 +244,12 @@ render() {
 # compare_status is what the compare API reports for the built commit, and
 # wf_changed is how many workflow files differ between it and main.
 run_publish() {
+  run_publish_env "$@"
+}
+
+# Same, but with an extra environment assignment applied for the run, for fault
+# injection (e.g. STUB_DL_FAIL=1 to make the checksum download fail).
+run_publish_env() {
   local built="$1" head="$2" payload="$3" names="$4" jobs_build="$5"
   local keep="${6:-fresh}" compare="${7:-behind}" wf="${8:-0}"
 
@@ -253,6 +272,11 @@ run_publish() {
   export PATH="$WORK/bin:$PATH"
   export GITHUB_STEP_SUMMARY="$WORK/state/summary"
   export GITHUB_SERVER_URL="https://github.com"
+  # The publish job checks out `.github` (sparse), so give the simulated
+  # workspace the same file the workflow reads for the sponsor block.
+  mkdir -p "$WORK/ws/.github"
+  cp "$(dirname "$SCRIPTS")/../.github/sponsor.txt" "$WORK/ws/.github/sponsor.txt"
+  export GITHUB_WORKSPACE="$WORK/ws"
   export GH_TOKEN=dummy REPO=owner/repo RUN_ID=42
   export GITHUB_OUTPUT="$WORK/state/output"
   export REQUESTED=""
@@ -409,6 +433,47 @@ eq "workflow-changing commit exits non-zero" \
   "$([ "$?" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
 eq "no release created for a workflow-changing commit" \
   "$(ls -1 "$WORK/state/releases" 2>/dev/null | wc -l | tr -d ' ')" "0"
+
+echo
+echo "scenario 10: a rebuilt platform must not overwrite the published hash"
+# A dispatch rebuilds every platform, and its zip need not be byte-identical to
+# the one already published. The published zip is retained, so the checksum
+# entry has to keep describing that retained file, not the rebuild.
+make_payload "$WORK/p10a" windows-latest
+run_publish "$SHA_B" "$SHA_B" "$WORK/p10a" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh identical
+eq "first build publishes" "$?" "0"
+original_hash="$(awk '{print $1}' "$(ASSETS $TAG_B)/sha256sums.txt" | head -n 1)"
+
+make_payload "$WORK/p10b" windows-latest
+# Same file name, different content, so a rebuild produces a different hash.
+printf 'rebuilt-differently\n' >> "$WORK/p10b/artifact-windows-latest/csgo_gc-windows-latest.zip"
+rebuilt_hash="$(sha256sum "$WORK/p10b/artifact-windows-latest/csgo_gc-windows-latest.zip" | cut -d' ' -f1)"
+if [ "$original_hash" = "$rebuilt_hash" ]; then
+  fail "the rebuilt zip differs from the published one (test setup)"
+fi
+run_publish "$SHA_B" "$SHA_B" "$WORK/p10b" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep identical
+eq "rebuild exits 0" "$?" "0"
+eq "published asset was retained" \
+  "$(sha256sum "$(ASSETS $TAG_B)/csgo_gc-windows-latest.zip" | cut -d' ' -f1)" "$original_hash"
+eq "checksum still matches the retained asset" \
+  "$(awk '{print $1}' "$(ASSETS $TAG_B)/sha256sums.txt" | head -n 1)" "$original_hash"
+
+echo
+echo "scenario 11: a failed checksum download must not discard prior entries"
+# Publishing would otherwise rewrite sha256sums.txt with only this attempt's
+# platform, dropping the other entries while their zips stay published.
+make_payload "$WORK/p11" windows-latest
+export STUB_DL_FAIL=1
+run_publish "$SHA_B" "$SHA_B" "$WORK/p11" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep identical
+rc=$?
+unset STUB_DL_FAIL
+eq "publish refuses when the existing checksum file cannot be fetched" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+eq "the existing checksum file was left alone" \
+  "$(wc -l < "$(ASSETS $TAG_B)/sha256sums.txt" | tr -d ' ')" "1"
 
 echo
 if [ "$failures" -gt 0 ]; then
