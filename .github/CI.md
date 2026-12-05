@@ -38,15 +38,19 @@ rewrites it. Both recover by re-running, which uploads only what is missing.
 
 Two cases need a person rather than a re-run:
 
-- If the commit's workflow files differ from `main`, publishing the draft needs
-  a credential that can write `.github/workflows`, so a re-run cannot finish it
-  — see [Publishing a platform that failed](#publishing-a-platform-that-failed).
+- If the commit's workflow files differ from `main`, neither creating the tag
+  nor publishing a draft can be done by `GITHUB_TOKEN`: the update-release
+  endpoint carries the same `workflows` permission requirement as creating a
+  release, and it applies to the draft's resolved target. See
+  [Publishing a platform that failed](#publishing-a-platform-that-failed).
 - An asset is kept only when GitHub reports it as `uploaded` and non-empty. A
   file that never finished uploading is deleted and uploaded again, so the
-  checksum can never describe a broken archive. A rebuild is *not* treated as
-  evidence that the published file is wrong: a dispatch legitimately produces
-  different bytes, and replacing a published asset would invalidate the hash
-  someone already downloaded.
+  checksum can never describe a broken archive. If the incomplete asset belongs
+  to a platform this run did not rebuild, there is nothing to replace it with,
+  so the step stops and asks for that leg to be re-run. A rebuild is *not*
+  treated as evidence that the published file is wrong: a dispatch legitimately
+  produces different bytes, and replacing a published asset would invalidate
+  the hash someone already downloaded.
 
 Verify downloads against `sha256sums.txt`, which covers every asset in the
 release. It is generated after the uploads, from the assets the release
@@ -114,10 +118,18 @@ for such a commit:
    the assets as usual. This is the only route that needs a privileged
    credential, and it is needed once per such commit.
 
-   The same applies to a draft that was left behind: a draft has no tag until it
-   is published, so finishing one on such a commit also needs the tag created by
-   hand first. With the tag present the job finds the draft, adds only the
-   missing assets and publishes it.
+   A stranded draft is different, and a hand-made tag does **not** rescue it.
+   Publishing a draft is an update to the release, and the update endpoint
+   carries the same `workflows` requirement as creating one, applied to the
+   draft's resolved target. So a draft left behind on such a commit has to be
+   published with a credential that holds that permission:
+
+   ```sh
+   gh release edit build-<sha7> --repo GT-610/csgo-gc --draft=false
+   ```
+
+   Once the draft is published the tag exists, and later re-runs of that commit
+   are ordinary asset additions.
 
 2. **Or publish from a commit whose workflow files match `main`.** This is the
    normal case: a push to `main` tags its own head, and the head's workflows

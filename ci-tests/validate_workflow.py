@@ -164,8 +164,13 @@ check("gh release delete " not in publish_code,
 # and publishing a checksum for it would confirm a broken download.
 delete_asset = [line for line in publish_code.splitlines()
                 if "delete-asset" in line and not line.lstrip().startswith("#")]
-check(all("replace" in line for line in delete_asset) and delete_asset,
-      "only assets already known to be incomplete are deleted")
+check(all('"$asset"' in line for line in delete_asset) and delete_asset,
+      "each incomplete asset is deleted in its own call")
+# `gh release delete-asset` takes exactly one asset name, so a single call with
+# the whole array would fail before deleting anything when several are broken.
+check('"${replace[@]}"' not in publish_code.split("delete-asset")[1].split("\n")[0]
+      if "delete-asset" in publish_code else True,
+      "the delete call is not handed the whole array")
 check('got_state" = "uploaded"' in publish_code,
       "a retained asset is kept only when GitHub reports it as uploaded")
 # The completeness check must not compare sizes with the local file: a rebuild
@@ -221,14 +226,25 @@ check("--draft" in publish_code,
       "the release is created as a draft")
 check("--draft=false" in publish_code,
       "the draft is published once its assets are attached")
-check(publish_code.index("release upload")
-      < publish_code.index("--draft=false"),
-      "the release is published only after the assets are uploaded")
+# Compare positions in the executable text only. Comments mention both flags,
+# and `publish_code` keeps comments, so an index() on it can land on a comment
+# and compare the wrong things.
+code_only = "\n".join(line for line in publish_code.splitlines()
+                      if not line.lstrip().startswith("#"))
+# Take the real publish call, not the example inside an error message: the
+# failure text also contains `gh release edit ... --draft=false`.
+publish_edit = next(line for line in code_only.splitlines()
+                    if line.strip().startswith("gh release edit")
+                    and "--draft=false" in line)
+checksum_upload = next(line for line in code_only.splitlines()
+                       if "sha256sums.txt" in line and "--clobber" in line)
+check(code_only.index(checksum_upload) < code_only.index(publish_edit),
+      "the release is published only after every asset, including the checksum")
 # The checksum file must describe the release's real contents, which is only
 # knowable after the uploads; hashing only this attempt's files left a
 # previously published zip either unlisted or listed with a stale hash.
-check(publish_code.index("release upload")
-      < publish_code.index("sha256sums.txt\n"),
+check(code_only.index("gh release upload")
+      < code_only.index(checksum_upload),
       "checksums are computed after the build assets are uploaded")
 check("UNKNOWN" in publish_code,
       "an asset with no known hash is marked rather than silently omitted")

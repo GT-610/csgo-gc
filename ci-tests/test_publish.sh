@@ -161,11 +161,14 @@ case "$*" in
     if [ -d "${STUB_STATE}/releases/${tag}" ]; then
       if [[ "$*" == *"--json isDraft"* ]]; then
         # A draft has no git tag yet, so the publish step asks this before it
-        # asks about the tag.
-        if [ "$(cat "${STUB_STATE}/releases/${tag}/state" 2>/dev/null)" = "draft" ]; then
-          echo '{"isDraft":true}'
+        # asks about the tag. The target comes with it: a draft is published
+        # into the commit it was created at, so the step compares them.
+        st="$(cat "${STUB_STATE}/releases/${tag}/state" 2>/dev/null)"
+        tgt="$(cat "${STUB_STATE}/releases/${tag}/tag-sha" 2>/dev/null)"
+        if [ "$st" = "draft" ]; then
+          printf '{"isDraft":true,"targetCommitish":"%s"}\n' "${tgt:-$STUB_HEAD}"
         else
-          echo '{"isDraft":false}'
+          printf '{"isDraft":false,"targetCommitish":"%s"}\n' "${tgt:-$STUB_HEAD}"
         fi
         exit 0
       fi
@@ -784,18 +787,19 @@ eq "still exactly one release" \
 file_yes "the asset is attached" "$(ASSETS $TAG_B)/csgo_gc-windows-latest.zip"
 
 echo
-echo "scenario 17d: a stranded draft is finished even after main changes workflows"
-# A draft has no git tag until it is published. If the first upload failed and
-# main then changed a workflow file, a re-run would meet the tag-creation guard
-# and refuse, stranding the draft forever. Finishing a draft creates no ref, so
-# the guard must not apply to it.
+echo "scenario 17d: a stranded draft is finished when its workflows match main"
+# A draft has no git tag until it is published. If the first upload failed, the
+# draft is stranded with no ref; the next run must find it, add what is missing
+# and publish it. Finishing a draft creates no ref, so the *tag* question does
+# not block it. (The workflows permission still applies to the publish PATCH,
+# which is scenario 17h.)
 rm -rf "$WORK/state"; mkdir -p "$WORK/state/releases/$TAG_A/assets"
 printf 'draft\n' > "$WORK/state/releases/$TAG_A/state"
 printf '%s\n' "$SHA_A" > "$WORK/state/releases/$TAG_A/tag-sha"
 printf 'leftover\n' > "$WORK/state/releases/$TAG_A/assets/csgo_gc-macos-15.zip"
 make_payload "$WORK/p17e" ubuntu-22.04
 run_publish "$SHA_A" "$SHA_A" "$WORK/p17e" "artifact-ubuntu-22.04" \
-  $'build (ubuntu-22.04, Release)\tsuccess' keep behind 2
+  $'build (ubuntu-22.04, Release)\tsuccess' keep behind 0
 eq "finishing a stranded draft exits 0" "$?" "0"
 eq "the draft became public" \
   "$(cat "$WORK/state/releases/$TAG_A/state")" "published"
@@ -803,6 +807,48 @@ file_yes "the missing platform was added" \
   "$(ASSETS $TAG_A)/csgo_gc-ubuntu-22.04.zip"
 file_yes "the previously uploaded asset was kept" \
   "$(ASSETS $TAG_A)/csgo_gc-macos-15.zip"
+
+echo
+echo "scenario 17h: a draft with workflow drift cannot be published by CI"
+# Publishing a draft resolves its target commit, and the update-release endpoint
+# applies the same workflows permission as creating a tag. GITHUB_TOKEN can
+# never hold it, so this must fail with a readable reason rather than a bare 403.
+rm -rf "$WORK/state"; mkdir -p "$WORK/state/releases/$TAG_A/assets"
+printf 'draft\n' > "$WORK/state/releases/$TAG_A/state"
+printf '%s\n' "$SHA_A" > "$WORK/state/releases/$TAG_A/tag-sha"
+make_payload "$WORK/p17i" windows-latest
+out17h="$(run_publish "$SHA_A" "$SHA_A" "$WORK/p17i" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 2)"
+rc=$?
+eq "a draft with workflow drift is refused" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out17h" in
+  *"Cannot publish the draft"*) pass "the refusal names the draft" ;;
+  *) fail "the refusal names the draft (got: $out17h)" ;;
+esac
+eq "the draft was left unpublished" \
+  "$(cat "$WORK/state/releases/$TAG_A/state")" "draft"
+
+echo
+echo "scenario 17i: a draft targeting another commit is refused"
+# build-<sha7> is an abbreviation, so a draft can belong to a different commit
+# that shares the prefix. Publishing it creates the tag at *that* commit, so
+# attaching this build's assets would publish them under the wrong one.
+rm -rf "$WORK/state"; mkdir -p "$WORK/state/releases/$TAG_A/assets"
+printf 'draft\n' > "$WORK/state/releases/$TAG_A/state"
+printf '%s\n' "$SHA_B" > "$WORK/state/releases/$TAG_A/tag-sha"
+make_payload "$WORK/p17j" windows-latest
+out17i="$(run_publish "$SHA_A" "$SHA_A" "$WORK/p17j" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 0)"
+rc=$?
+eq "a draft for another commit is refused" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out17i" in
+  *"targets $SHA_B, not $SHA_A"*) pass "the refusal names both commits" ;;
+  *) fail "the refusal names both commits (got: $out17i)" ;;
+esac
+eq "nothing was attached to the other commit's draft" \
+  "$(ls -1 "$(ASSETS $TAG_A)"/*.zip 2>/dev/null | wc -l | tr -d ' ')" "0"
 
 echo
 echo "scenario 17e: publishing a backfill must not take the Latest badge"
@@ -834,6 +880,29 @@ eq "the run with a broken asset exits 0" "$?" "0"
 eq "the empty asset was replaced with the real one" \
   "$(sha256sum "$(ASSETS $TAG_A)/csgo_gc-windows-latest.zip" | cut -d' ' -f1)" \
   "$(sha256sum "$WORK/p17h/artifact-windows-latest/csgo_gc-windows-latest.zip" | cut -d' ' -f1)"
+
+echo
+echo "scenario 17j: an incomplete asset this run did not rebuild blocks publishing"
+# A failed upload can leave an empty Linux zip. A later dispatch that only
+# rebuilds Windows has no replacement for it, but the checksum loop would still
+# include it and publish a release with an unusable asset.
+rm -rf "$WORK/state"; mkdir -p "$WORK/state/releases/$TAG_A/assets"
+printf 'published\n' > "$WORK/state/releases/$TAG_A/state"
+printf '%s\n' "$SHA_A" > "$WORK/state/releases/$TAG_A/tag-sha"
+printf 'real\n' > "$WORK/state/releases/$TAG_A/assets/csgo_gc-windows-latest.zip"
+: > "$WORK/state/releases/$TAG_A/assets/csgo_gc-ubuntu-22.04.zip"
+printf '%s  %s\n' "$(sha256sum "$WORK/state/releases/$TAG_A/assets/csgo_gc-windows-latest.zip" | cut -d' ' -f1)" csgo_gc-windows-latest.zip \
+  > "$WORK/state/releases/$TAG_A/assets/sha256sums.txt"
+make_payload "$WORK/p17k" windows-latest
+out17j="$(run_publish "$SHA_A" "$SHA_A" "$WORK/p17k" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 0)"
+rc=$?
+eq "an unrebuildable incomplete asset stops the publish" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out17j" in
+  *"csgo_gc-ubuntu-22.04.zip is incomplete"*) pass "the refusal names the broken asset" ;;
+  *) fail "the refusal names the broken asset (got: $out17j)" ;;
+esac
 
 echo
 echo "scenario 18: an UNKNOWN entry is filled in from the published file"

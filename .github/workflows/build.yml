@@ -713,12 +713,20 @@ jobs:
           # and strand the draft. Check the release first and remember it.
           release_exists=no
           release_is_draft=no
+          release_target=""
+          draft_pending=no
           if rel_json="$(gh release view "$tag" --repo "$REPO" \
-            --json isDraft 2>/dev/null)"; then
+            --json isDraft,targetCommitish 2>/dev/null)"; then
             release_exists=yes
             case "$rel_json" in
               *'"isDraft":true'*) release_is_draft=yes ;;
             esac
+            # The draft keeps the target it was created with, and publishing it
+            # creates the tag at that commit. A draft is only this run's to
+            # finish when the targets agree; otherwise this build's assets
+            # would be published under another commit's tag.
+            release_target="$(printf '%s' "$rel_json" \
+              | sed -n 's/.*"targetCommitish":"\([^"]*\)".*/\1/p')"
           fi
 
           tag_exists=no
@@ -780,13 +788,29 @@ jobs:
           fi
 
           # A draft of this commit that no tag points at yet is an interrupted
-          # publication, not a first one: the tag is created when the draft is
-          # published. Finishing it creates no ref, so the workflow-diff guard
-          # below does not apply and must not block the recovery.
+          # publication, not a first one.
+          #
+          # The target is compared first. `build-<sha7>` is an abbreviation, so
+          # a second commit can share the prefix, and a draft is published into
+          # whatever commit it was created at — `--target` is not passed on the
+          # publish edit. Finishing a draft whose target is a different commit
+          # would attach this build's assets to that commit's release.
           if [ "$tag_exists" = no ] && [ "$release_is_draft" = yes ]; then
-            echo "Found draft release $tag with no tag yet; finishing it."
-            tag_exists=yes
-            tag_sha="$SHA"
+            if [ -n "$release_target" ] && [ "$release_target" != "$SHA" ]; then
+              echo "::error::Draft $tag targets $release_target, not $SHA."
+              echo "Publishing it would create the tag at that commit and attach"
+              echo "this build's assets to it. Delete the draft, then re-run."
+              exit 1
+            fi
+            # Finishing a draft is a PATCH, and the update-release endpoint
+            # carries the same restriction as creating one: if the resolved
+            # target changes .github/workflows relative to the default branch,
+            # the token must be authorized to modify workflows, which
+            # GITHUB_TOKEN never is. So the workflow-diff guard applies here
+            # too — this branch exists to skip the *tag* question, not the
+            # permission one.
+            echo "Found draft release $tag for $SHA with no tag yet."
+            draft_pending=yes
           fi
 
           if [ "$tag_exists" = no ]; then
@@ -808,6 +832,20 @@ jobs:
             fi
             wf_changed="$(printf '%s\n' "$wf_pages" | awk '{ n += $1 } END { print n + 0 }')"
             if [ "${wf_changed:-0}" != "0" ]; then
+              if [ "$draft_pending" = yes ]; then
+                echo "::error::Cannot publish the draft $tag: this commit's"
+                echo "workflow files differ from main ($wf_changed path(s))."
+                echo "Publishing a draft resolves its target commit, so the"
+                echo "update-release endpoint applies the same workflows"
+                echo "permission as creating the tag, which GITHUB_TOKEN cannot"
+                echo "hold. A re-run hits the same wall."
+                echo
+                echo "Publish it with a credential that can write"
+                echo ".github/workflows, or delete the draft and publish from a"
+                echo "commit whose workflows match main:"
+                echo "  gh release edit $tag --repo $REPO --draft=false"
+                exit 1
+              fi
               echo "::error::Cannot create the tag $tag: this commit's workflow"
               echo "files differ from main ($wf_changed path(s)), and creating a"
               echo "ref that changes .github/workflows needs the workflows"
@@ -883,6 +921,38 @@ jobs:
           mapfile -t existing < <(printf '%s' "$existing_names")
           upload=()
           replace=()
+          # Every retained zip is checked, not only the ones this attempt also
+          # built. A failed upload can leave an empty Linux zip, and a later
+          # dispatch that only rebuilds Windows would never look at it: the
+          # checksum loop would then include the broken file and the release
+          # would be published with an unusable asset.
+          for line in "${existing[@]}"; do
+            name="$(printf '%s' "$line" | cut -d' ' -f1)"
+            case "$name" in
+              *.zip) ;;
+              *) continue ;;
+            esac
+            got_size="$(printf '%s' "$line" | cut -d' ' -f2)"
+            got_state="$(printf '%s' "$line" | cut -d' ' -f3)"
+            if [ "$got_state" = "uploaded" ] && [ "${got_size:-0}" -gt 0 ]; then
+              continue
+            fi
+            # Incomplete, and this attempt may have no replacement for it.
+            local_f=""
+            for f in "${files[@]}"; do
+              if [ "$(basename "$f")" = "$name" ]; then local_f="$f"; fi
+            done
+            if [ -z "$local_f" ]; then
+              echo "::error::Published asset $name is incomplete (size" \
+                "${got_size:-0}, state ${got_state:-unknown}) and this attempt"
+              echo "did not rebuild it. Re-run the leg that produces it, or"
+              echo "delete the asset and re-run."
+              exit 1
+            fi
+            echo "Asset $name is incomplete (size ${got_size:-0}," \
+              "state ${got_state:-unknown}); replacing it."
+            replace+=("$name")
+          done
           for f in "${files[@]}"; do
             base="$(basename "$f")"
             row=""
@@ -898,9 +968,6 @@ jobs:
             if [ "$got_state" = "uploaded" ] && [ "${got_size:-0}" -gt 0 ]; then
               echo "Asset $base already present and complete; keeping it."
             else
-              echo "Asset $base is incomplete (size ${got_size:-0}," \
-                "state ${got_state:-unknown}); replacing it."
-              replace+=("$base")
               upload+=("$f")
             fi
           done
@@ -908,9 +975,14 @@ jobs:
           # Deleting first is what makes the re-upload possible: the name is
           # taken, and --clobber is deliberately never used for a build
           # artifact. Only assets known to be broken are removed.
-          if [ ${#replace[@]} -gt 0 ]; then
-            gh release delete-asset "$tag" --repo "$REPO" "${replace[@]}" --yes
-          fi
+          #
+          # One call per asset: `gh release delete-asset` takes a single asset
+          # name, so passing the whole array would fail before deleting anything
+          # when more than one asset is incomplete, and every re-run would then
+          # fail at the same point.
+          for asset in "${replace[@]}"; do
+            gh release delete-asset "$tag" "$asset" --repo "$REPO" --yes
+          done
           if [ ${#upload[@]} -gt 0 ]; then
             gh release upload "$tag" --repo "$REPO" "${upload[@]}"
           fi
