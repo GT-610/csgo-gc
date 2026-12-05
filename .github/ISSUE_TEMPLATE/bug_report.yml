@@ -30,8 +30,8 @@ body:
     id: csgo_gc_revision
     attributes:
       label: "csgo_gc revision"
-      description: "Enter the exact commit hash of the csgo_gc binary you tested."
-      placeholder: "e.g. continuous build at commit ca75964"
+      description: "Enter the exact commit hash of the csgo_gc binary you tested. Each release is named after its commit, for example build-ca75964."
+      placeholder: "e.g. build-ca75964 (full hash: ca75964...)"
     validations:
       required: true
 

@@ -159,6 +159,20 @@ Finalize must publish created inventory SOs before its success response, and a
 partial creation failure must remove unpublished items and clear the pending
 transaction.
 
+## Release Workflow
+
+Every commit merged to `main` is published as its own release tagged
+`build-<sha7>`, containing whichever platforms built successfully. Releases are
+append-only: a tag is created once and assets are added to it, never deleted or
+replaced. `.github/CI.md` documents the model and how to publish a platform that
+failed.
+
+Publishing must not be gated on every platform succeeding. The macOS leg is
+periodically cancelled by the hosted runner pool for capacity reasons, which
+says nothing about the commit; requiring it withheld the Windows and Linux
+builds too. The `publish` job therefore runs on `always() && !cancelled()` and
+ships whatever produced an artifact.
+
 ## Documentation Repository
 
 The documentation site is maintained in the separate `csgo-gc-docs` repository
