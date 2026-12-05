@@ -88,9 +88,12 @@ case "$*" in
       # than main's head. Returning STUB_HEAD here would make the publisher
       # reject a matching manual tag for a backfill.
       cat "${STUB_STATE}/tags/${tag}"
-    elif [ -d "${STUB_STATE}/releases/${tag}" ]; then
-      # STUB_TAG_SHA overrides the recorded target, which is how scenario 16
-      # models a tag that already exists but belongs to another commit.
+    elif [ -d "${STUB_STATE}/releases/${tag}" ] \
+         && [ "$(cat "${STUB_STATE}/releases/${tag}/state" 2>/dev/null)" != "draft" ]; then
+      # GitHub creates the tag when a release is *published*, not when a draft is
+      # created, so a draft must answer as an absent ref. Treating the draft's
+      # directory as an existing tag would skip the case where a stranded draft
+      # has to be finished without a tag.
       if [ -n "${STUB_TAG_SHA:-}" ]; then
         printf '%s\n' "$STUB_TAG_SHA"
       elif [ -f "${STUB_STATE}/releases/${tag}/tag-sha" ]; then
@@ -156,6 +159,16 @@ case "$*" in
   "release view"*)
     tag="$3"
     if [ -d "${STUB_STATE}/releases/${tag}" ]; then
+      if [[ "$*" == *"--json isDraft"* ]]; then
+        # A draft has no git tag yet, so the publish step asks this before it
+        # asks about the tag.
+        if [ "$(cat "${STUB_STATE}/releases/${tag}/state" 2>/dev/null)" = "draft" ]; then
+          echo '{"isDraft":true}'
+        else
+          echo '{"isDraft":false}'
+        fi
+        exit 0
+      fi
       if [[ "$*" == *"--json assets"* ]]; then
         # Fault injection: the listing itself fails, which is a different
         # situation from an empty asset list. The publish step must treat the
@@ -188,6 +201,18 @@ case "$*" in
               echo 1
             else
               echo 0
+            fi
+            ;;
+          *'.state'*|*'\(.size)'*)
+            # The completeness check needs name, size and state per asset.
+            # Sizes are the real on-disk sizes so a truncated asset shows up as
+            # a mismatch, which is what the step must catch.
+            d="${STUB_STATE}/releases/${tag}/assets"
+            if [ -d "$d" ]; then
+              for a in "$d"/*; do
+                [ -f "$a" ] || continue
+                printf '%s %s %s\n' "$(basename "$a")" "$(wc -c < "$a" | tr -d ' ')" uploaded
+              done
             fi
             ;;
           *)
@@ -275,6 +300,15 @@ case "$*" in
       prev="$a"
     done
     ;;
+  "release delete-asset"*)
+    tag="$3"; shift 3
+    for a in "$@"; do
+      case "$a" in
+        --repo|--yes) ;;
+        *) rm -f "${STUB_STATE}/releases/${tag}/assets/$a" ;;
+      esac
+    done
+    ;;
   "release edit"*)
     tag="$3"
     # Capture the notes body and title so tests can assert the metadata matches
@@ -287,12 +321,27 @@ case "$*" in
       esac
       prev="$a"
     done
-    if [[ "$*" == *"--latest"* ]]; then printf '%s\n' "$tag" > "${STUB_STATE}/latest"; fi
+    # `--latest` marks it; `--latest=false` must NOT, and the two share a prefix,
+    # so match the positive form explicitly.
+    case "$*" in
+      *"--latest=false"*) ;;
+      *"--latest"*) printf '%s\n' "$tag" > "${STUB_STATE}/latest" ;;
+    esac
     # `--draft=false` is the publish action for a draft created earlier.
+    #
+    # Publishing a draft is what makes it a release, and the API then applies its
+    # default for `make_latest`, which is true. Modelling that is the point of
+    # scenario 17e: without an explicit --latest=false an older backfill takes
+    # the badge merely by being published, and the later head-only promotion
+    # cannot undo it.
     case "$*" in
       *--draft=false*)
         mkdir -p "${STUB_STATE}/releases/${tag}"
         printf 'published\n' > "${STUB_STATE}/releases/${tag}/state"
+        case "$*" in
+          *"--latest=false"*) ;;
+          *) printf '%s\n' "$tag" > "${STUB_STATE}/latest" ;;
+        esac
         ;;
     esac
     ;;
@@ -721,6 +770,58 @@ eq "the draft became public" \
 eq "still exactly one release" \
   "$(ls -1 "$WORK/state/releases" | wc -l | tr -d ' ')" "1"
 file_yes "the asset is attached" "$(ASSETS $TAG_B)/csgo_gc-windows-latest.zip"
+
+echo
+echo "scenario 17d: a stranded draft is finished even after main changes workflows"
+# A draft has no git tag until it is published. If the first upload failed and
+# main then changed a workflow file, a re-run would meet the tag-creation guard
+# and refuse, stranding the draft forever. Finishing a draft creates no ref, so
+# the guard must not apply to it.
+rm -rf "$WORK/state"; mkdir -p "$WORK/state/releases/$TAG_A/assets"
+printf 'draft\n' > "$WORK/state/releases/$TAG_A/state"
+printf '%s\n' "$SHA_A" > "$WORK/state/releases/$TAG_A/tag-sha"
+printf 'leftover\n' > "$WORK/state/releases/$TAG_A/assets/csgo_gc-macos-15.zip"
+make_payload "$WORK/p17e" ubuntu-22.04
+run_publish "$SHA_A" "$SHA_A" "$WORK/p17e" "artifact-ubuntu-22.04" \
+  $'build (ubuntu-22.04, Release)\tsuccess' keep behind 2
+eq "finishing a stranded draft exits 0" "$?" "0"
+eq "the draft became public" \
+  "$(cat "$WORK/state/releases/$TAG_A/state")" "published"
+file_yes "the missing platform was added" \
+  "$(ASSETS $TAG_A)/csgo_gc-ubuntu-22.04.zip"
+file_yes "the previously uploaded asset was kept" \
+  "$(ASSETS $TAG_A)/csgo_gc-macos-15.zip"
+
+echo
+echo "scenario 17e: publishing a backfill must not take the Latest badge"
+# Publishing a draft applies the API default make_latest=true, so an older
+# commit would take the badge by being published, and the head-only promotion
+# could not undo it.
+rm -rf "$WORK/state"; mkdir -p "$WORK/state/releases/$TAG_A/assets"
+printf 'draft\n' > "$WORK/state/releases/$TAG_A/state"
+printf '%s\n' "$SHA_A" > "$WORK/state/releases/$TAG_A/tag-sha"
+make_payload "$WORK/p17f" windows-latest
+run_publish "$SHA_A" "$SHA_B" "$WORK/p17f" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 0
+eq "the older backfill publishes" "$?" "0"
+eq "it became public" "$(cat "$WORK/state/releases/$TAG_A/state")" "published"
+file_no "an older backfill did not take the Latest badge" "$WORK/state/latest"
+
+echo
+echo "scenario 17g: an empty retained asset is replaced, not trusted"
+# A failed upload can leave an empty asset under the right name. Skipping it
+# would publish a checksum for a broken file, so it must be replaced.
+rm -rf "$WORK/state"; mkdir -p "$WORK/state/releases/$TAG_A/assets"
+printf 'published\n' > "$WORK/state/releases/$TAG_A/state"
+printf '%s\n' "$SHA_A" > "$WORK/state/releases/$TAG_A/tag-sha"
+: > "$WORK/state/releases/$TAG_A/assets/csgo_gc-windows-latest.zip"
+make_payload "$WORK/p17h" windows-latest
+run_publish "$SHA_A" "$SHA_A" "$WORK/p17h" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 0
+eq "the run with a broken asset exits 0" "$?" "0"
+eq "the empty asset was replaced with the real one" \
+  "$(sha256sum "$(ASSETS $TAG_A)/csgo_gc-windows-latest.zip" | cut -d' ' -f1)" \
+  "$(sha256sum "$WORK/p17h/artifact-windows-latest/csgo_gc-windows-latest.zip" | cut -d' ' -f1)"
 
 echo
 echo "scenario 18: an UNKNOWN entry is filled in from the published file"

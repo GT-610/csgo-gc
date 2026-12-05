@@ -29,6 +29,25 @@ publish job therefore ships whatever succeeded:
 - a release whose title lists fewer platforms than expected is a signal, not a
   bug.
 
+The invisible-draft guarantee applies to the **first** publication of a
+release. A backfill into a release that is already public reuses it, so the
+release stays visible while the upload runs: a failed upload leaves it public
+and unchanged, and a successful zip upload followed by a failed checksum upload
+leaves the checksum file describing the previous asset set until a re-run
+rewrites it. Both recover by re-running, which uploads only what is missing.
+
+Two cases need a person rather than a re-run:
+
+- If the commit's workflow files differ from `main`, publishing the draft needs
+  a credential that can write `.github/workflows`, so a re-run cannot finish it
+  — see [Publishing a platform that failed](#publishing-a-platform-that-failed).
+- An asset is kept only when GitHub reports it as `uploaded` and non-empty. A
+  file that never finished uploading is deleted and uploaded again, so the
+  checksum can never describe a broken archive. A rebuild is *not* treated as
+  evidence that the published file is wrong: a dispatch legitimately produces
+  different bytes, and replacing a published asset would invalidate the hash
+  someone already downloaded.
+
 Verify downloads against `sha256sums.txt`, which covers every asset in the
 release. It is generated after the uploads, from the assets the release
 actually holds, so a zip added by a backfill is covered and a hash is never
@@ -94,6 +113,11 @@ for such a commit:
    already present the job creates no ref, so it creates the release and uploads
    the assets as usual. This is the only route that needs a privileged
    credential, and it is needed once per such commit.
+
+   The same applies to a draft that was left behind: a draft has no tag until it
+   is published, so finishing one on such a commit also needs the tag created by
+   hand first. With the tag present the job finds the draft, adds only the
+   missing assets and publishes it.
 
 2. **Or publish from a commit whose workflow files match `main`.** This is the
    normal case: a push to `main` tags its own head, and the head's workflows

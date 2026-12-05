@@ -704,6 +704,23 @@ jobs:
           # short enough that a hand-made tag (CI.md asks for one by name) or a
           # second commit sharing the prefix would otherwise receive this
           # build's assets.
+          # Whether a release already exists has to be known before the tag
+          # guard, because the two are not the same question. A release is
+          # created as a draft and the git tag only materialises when it is
+          # published, so an incomplete publication leaves a draft with no tag.
+          # Treating that as "first publication" would send the re-run through
+          # the tag guard, which can refuse it for a workflow-changing commit
+          # and strand the draft. Check the release first and remember it.
+          release_exists=no
+          release_is_draft=no
+          if rel_json="$(gh release view "$tag" --repo "$REPO" \
+            --json isDraft 2>/dev/null)"; then
+            release_exists=yes
+            case "$rel_json" in
+              *'"isDraft":true'*) release_is_draft=yes ;;
+            esac
+          fi
+
           tag_exists=no
           tag_sha=""
           # Only a confirmed "this name does not resolve" answer counts as
@@ -760,6 +777,16 @@ jobs:
             echo "Publishing would attach this build's assets to another commit's"
             echo "release. Delete or rename that tag, then re-run this job."
             exit 1
+          fi
+
+          # A draft of this commit that no tag points at yet is an interrupted
+          # publication, not a first one: the tag is created when the draft is
+          # published. Finishing it creates no ref, so the workflow-diff guard
+          # below does not apply and must not block the recovery.
+          if [ "$tag_exists" = no ] && [ "$release_is_draft" = yes ]; then
+            echo "Found draft release $tag with no tag yet; finishing it."
+            tag_exists=yes
+            tag_sha="$SHA"
           fi
 
           if [ "$tag_exists" = no ]; then
@@ -822,10 +849,23 @@ jobs:
               --draft
           fi
 
-          # Never --clobber for a build artifact: one already published is what
-          # someone may have downloaded and hashed, so replacing it silently
-          # would defeat sha256sums.txt. Re-running a leg adds only the assets
-          # it made.
+          # Never --clobber for a build artifact that is already complete: one
+          # published is what someone may have downloaded and hashed, so
+          # replacing it silently would defeat sha256sums.txt. Re-running a leg
+          # adds only the assets it made.
+          #
+          # A same-named asset is not automatically a finished one, though. An
+          # upload that failed can leave an empty asset under that name, and
+          # skipping it would then publish a checksum for the broken file: the
+          # zip is unusable and sha256sums.txt confirms it rather than catching
+          # it. So a retained asset is kept only when GitHub reports it as
+          # `uploaded` and non-empty; anything else is deleted and re-uploaded.
+          #
+          # The check is deliberately NOT "size equals the local file". A
+          # dispatch rebuilds every platform, and a rebuild legitimately differs
+          # byte-for-byte from what is already published; comparing sizes would
+          # then replace a published asset, which is exactly what must not
+          # happen. Only a file that never finished uploading is replaced.
           #
           # The listing is a checked command, not `mapfile < <(gh ...)`: a
           # process substitution runs in a subshell, so `set -e` never sees its
@@ -835,22 +875,42 @@ jobs:
           # explaining itself.
           existing_names=""
           if ! existing_names="$(gh release view "$tag" --repo "$REPO" \
-            --json assets --jq '.assets[].name')"; then
+            --json assets --jq '.assets[] | "\(.name) \(.size) \(.state)"')"; then
             echo "::error::Could not list the assets of $tag; refusing to guess"
             echo "which of them are already published."
             exit 1
           fi
           mapfile -t existing < <(printf '%s' "$existing_names")
           upload=()
+          replace=()
           for f in "${files[@]}"; do
             base="$(basename "$f")"
-            if printf '%s\n' "${existing[@]}" | grep -qxF "$base"; then
-              echo "Asset $base already present; keeping it."
+            row=""
+            for line in "${existing[@]}"; do
+              if [ "${line%% *}" = "$base" ]; then row="$line"; fi
+            done
+            if [ -z "$row" ]; then
+              upload+=("$f")
+              continue
+            fi
+            got_size="$(printf '%s\n' "$row" | cut -d' ' -f2)"
+            got_state="$(printf '%s\n' "$row" | cut -d' ' -f3)"
+            if [ "$got_state" = "uploaded" ] && [ "${got_size:-0}" -gt 0 ]; then
+              echo "Asset $base already present and complete; keeping it."
             else
+              echo "Asset $base is incomplete (size ${got_size:-0}," \
+                "state ${got_state:-unknown}); replacing it."
+              replace+=("$base")
               upload+=("$f")
             fi
           done
 
+          # Deleting first is what makes the re-upload possible: the name is
+          # taken, and --clobber is deliberately never used for a build
+          # artifact. Only assets known to be broken are removed.
+          if [ ${#replace[@]} -gt 0 ]; then
+            gh release delete-asset "$tag" --repo "$REPO" "${replace[@]}" --yes
+          fi
           if [ ${#upload[@]} -gt 0 ]; then
             gh release upload "$tag" --repo "$REPO" "${upload[@]}"
           fi
@@ -977,7 +1037,13 @@ jobs:
           # edit` with no flags other than --draft=false is the publish action;
           # it is idempotent for a release that is already published, which is
           # what a re-run of a completed publish sees.
-          gh release edit "$tag" --repo "$REPO" --draft=false
+          #
+          # `--latest=false` is not optional here. Publishing a draft is what
+          # makes it a release, and the API then applies its default for
+          # `make_latest`, which is true. A backfill of an older commit would
+          # take the badge merely by being published, and the head-only
+          # promotion below only ever adds the badge, so it could not undo that.
+          gh release edit "$tag" --repo "$REPO" --draft=false --latest=false
 
           # Only the current head of main may claim the "Latest" badge. A
           # backfill of an older commit must not drag the badge backwards, and

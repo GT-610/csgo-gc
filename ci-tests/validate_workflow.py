@@ -157,10 +157,24 @@ check(all("sha256sums.txt" in line for line in clobber_lines),
       "only the checksum file may be replaced, never a build artifact")
 check(any("sha256sums.txt" in line for line in clobber_lines),
       "the checksum file is refreshed so it covers backfilled assets")
-check("gh release delete" not in publish_code,
-      "no release or tag is ever deleted")
-check("grep -qxF \"$base\"" in publish_code,
-      "existing assets are detected and kept")
+check("gh release delete " not in publish_code,
+      "no release is ever deleted")
+# Deleting an individual asset is allowed for exactly one reason: an upload that
+# failed can leave an empty asset under a name the step would otherwise skip,
+# and publishing a checksum for it would confirm a broken download.
+delete_asset = [line for line in publish_code.splitlines()
+                if "delete-asset" in line and not line.lstrip().startswith("#")]
+check(all("replace" in line for line in delete_asset) and delete_asset,
+      "only assets already known to be incomplete are deleted")
+check('got_state" = "uploaded"' in publish_code,
+      "a retained asset is kept only when GitHub reports it as uploaded")
+# The completeness check must not compare sizes with the local file: a rebuild
+# legitimately differs from what is published, so a size check would replace a
+# published asset and break its recorded hash.
+check('got_size" = "$want"' not in publish_code,
+      "a published asset is never replaced just because a rebuild differs")
+check('row="' in publish_code,
+      "existing assets are matched by exact name")
 check("git/ref/heads/main" in publish_code,
       "latest is only claimed when the commit is the head of main")
 check("--latest" in publish_code,
