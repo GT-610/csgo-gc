@@ -45,10 +45,23 @@ check("sha" in triggers["workflow_dispatch"]["inputs"],
 
 print("concurrency")
 conc = doc["concurrency"]
-check(conc["group"] == "build-${{ github.ref }}",
-      "concurrency groups by ref")
+# A shared group would let a third push replace the pending second one, because
+# GitHub keeps only one pending run per group. Giving each push its own group
+# is what actually stops a merged commit from losing its release.
+check("github.run_id" in conc["group"],
+      "each main push gets its own group, so no pending run is replaced")
+check("github.ref" in conc["group"],
+      "pull request runs still group by ref")
 check("github.event_name == 'pull_request'" in str(conc["cancel-in-progress"]),
       "only pull requests cancel in progress, so a main push never drops a release")
+pub_conc = publish.get("concurrency") or {}
+check("publish-" in str(pub_conc.get("group", "")),
+      "publish is serialised separately")
+check("inputs.sha" in str(pub_conc.get("group", ""))
+      or "github.sha" in str(pub_conc.get("group", "")),
+      "publish groups by the published commit, so runs for one release serialise")
+check(pub_conc.get("cancel-in-progress") is False,
+      "a publish run is never cancelled by a later one")
 
 print("build matrix")
 check(build["strategy"]["fail-fast"] is False,
@@ -175,6 +188,23 @@ check("sponsor.txt" in publish_code,
       "the sponsor text is read from the repository, not inlined")
 check((ROOT / ".github" / "sponsor.txt").is_file(),
       "the sponsor text file exists")
+# A new release defaults to Latest, so an older backfill would take the badge
+# just by being created and the guarded promotion could not undo it.
+check("--latest=false" in publish_code,
+      "creation explicitly declines the Latest badge")
+# The checksum file must describe the release's real contents, which is only
+# knowable after the uploads; hashing only this attempt's files left a
+# previously published zip either unlisted or listed with a stale hash.
+check(publish_code.index("release upload")
+      < publish_code.index("sha256sums.txt\n"),
+      "checksums are computed after the build assets are uploaded")
+check("UNKNOWN" in publish_code,
+      "an asset with no known hash is marked rather than silently omitted")
+# The gate is a job-level `if:`, not part of a run script.
+check("needs.gcmm-coordinator-tests.result == 'success'" in gate,
+      "a failing coordinator test still blocks publishing")
+check("compare/$SHA...main" in publish_code,
+      "a commit whose workflows differ from main is rejected before the 403")
 
 print("run scripts")
 out = ROOT / "ci-tests" / "scripts"

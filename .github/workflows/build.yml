@@ -21,13 +21,18 @@ on:
         required: false
         type: string
 
-# Serialise per branch. Pull requests may cancel their own superseded runs,
-# because only the newest commit matters there. A push to main must never
-# cancel the previous one: every merged commit is supposed to keep its own
-# release, and a cancelled run has no release. Combined with cancel-in-progress
-# being false on main, two quick pushes queue instead of racing.
+# Pull requests cancel their own superseded runs, because only the newest
+# commit matters there. A push to main must never be lost: every merged commit
+# is supposed to keep its own release, and a cancelled run has no release.
+#
+# `cancel-in-progress: false` alone would not achieve that. GitHub keeps only
+# one *pending* run per group, so with a shared group, when A is running and B
+# is pending, a third push C replaces B and B never publishes. Giving each push
+# its own group means nothing is cancelled or replaced. The serialisation the
+# publish step actually needs is per release tag, not per ref, so it lives on
+# that job instead (see the `concurrency` key under `publish`).
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Least privilege for the whole workflow. The build jobs only read the
@@ -472,10 +477,27 @@ jobs:
     # run after a failed `needs` entry, and `!cancelled()` then excludes a
     # manual cancellation, because a half-published release is worse than none
     # and a cancelled run can simply be started again.
-    if: ${{ always() && !cancelled() && github.event_name != 'pull_request' }}
+    # `always()` is here only to look past the *platform* legs: a leg cancelled
+    # by the hosted pool's capacity pressure must not withhold the platforms
+    # that did build. It must not be read as "publish regardless of the tests".
+    # The coordinator tests are fast and deterministic (a few seconds, no
+    # network), so a failure there is a real defect in the merged tree and is
+    # kept as a gate. `!cancelled()` excludes a manual cancellation, because a
+    # half-published release is worse than none and a cancelled run can simply
+    # be started again.
+    if: ${{ always() && !cancelled()
+            && github.event_name != 'pull_request'
+            && needs.gcmm-coordinator-tests.result == 'success' }}
     needs: [build, gcmm-coordinator-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # Two publish runs for the same commit must not interleave, or they read
+    # the same sha256sums.txt and each rewrites it, dropping the other's entry.
+    # Grouping by the published commit serialises exactly the runs that touch
+    # one release, including a re-run and a dispatch of the same commit.
+    concurrency:
+      group: publish-${{ inputs.sha || github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: write
       # Listing this run's own artifacts and job conclusions. Artifacts are
@@ -589,32 +611,6 @@ jobs:
 
           tag="build-$SHORT"
 
-          # Checksums. This file is derived metadata, not a build artifact: it
-          # has to describe every asset in the release, including one a
-          # backfill added later. So it is merged rather than rewritten, and it
-          # is the only asset that gets --clobber, because a checksum file that
-          # silently omits an asset is worse than one that is rewritten.
-          : > new.sums
-          for f in "${files[@]}"; do
-            printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")" >> new.sums
-          done
-
-          mkdir -p prior
-          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
-            gh release download "$tag" --repo "$REPO" \
-              --pattern 'sha256sums.txt' --dir prior >/dev/null 2>&1 || true
-          fi
-          if [ -f prior/sha256sums.txt ]; then
-            # Keep entries for assets this attempt did not produce; replace the
-            # ones it did, so re-running one platform updates only that line.
-            awk 'NR==FNR{replaced[$2]=1; next} !($2 in replaced)' \
-              new.sums prior/sha256sums.txt > merged.sums
-            cat new.sums >> merged.sums
-          else
-            cp new.sums merged.sums
-          fi
-          sort -k2 merged.sums > sha256sums.txt
-
           # Platforms present in this attempt.
           platforms=""
           for f in "${files[@]}"; do
@@ -622,6 +618,14 @@ jobs:
             p="${p#csgo_gc-}"
             if [ -z "$platforms" ]; then platforms="$p"; else platforms="$platforms, $p"; fi
           done
+
+          # Read the existing checksum file before touching anything: entries
+          # for assets this attempt did not build are reused below.
+          mkdir -p prior
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            gh release download "$tag" --repo "$REPO" \
+              --pattern 'sha256sums.txt' --dir prior >/dev/null 2>&1 || true
+          fi
 
           # Create once, then only add. The tag is derived from the commit, so
           # it can never point at a different tree than the one it was built
@@ -632,6 +636,34 @@ jobs:
           # block ends up first and "What's Changed" follows it. A re-run of an
           # existing release keeps the notes it was created with and only gains
           # the missing assets.
+          #
+          # `--latest=false` is essential: the API marks a newly published
+          # release as Latest by default, so without it a backfill of an old
+          # commit would take the badge merely by being created, and the
+          # guarded promotion below could not undo it. Promotion happens
+          # explicitly, at the end, only for the head of main.
+          #
+          # Creating a tag needs the `workflows` permission when the commit's
+          # `.github/workflows` differs from the default branch's, and a
+          # GITHUB_TOKEN can never hold it. That only bites a historical
+          # backfill; a normal push tags the head itself. Detect it up front so
+          # the failure names the cause instead of surfacing as a bare 403.
+          if ! gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            wf_changed="$(
+              gh api "repos/$REPO/compare/$SHA...main" --paginate \
+                --jq '[.files[]?.filename | select(startswith(".github/workflows/"))] | length'
+            )"
+            if [ "${wf_changed:-0}" != "0" ]; then
+              echo "::error::Cannot create $tag here: this commit's workflow files"
+              echo "differ from main ($wf_changed path(s)), and creating a ref that"
+              echo "changes .github/workflows requires the workflows permission, which"
+              echo "GITHUB_TOKEN cannot hold. Publish this build from the run created"
+              echo "at that commit (Re-run failed jobs), or merge the workflow change"
+              echo "into main first."
+              exit 1
+            fi
+          fi
+
           if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
             echo "Release $tag exists; adding any missing assets only."
           else
@@ -639,14 +671,14 @@ jobs:
               --target "$SHA" \
               --title "Build $SHORT — $platforms" \
               --generate-notes \
-              --notes "$(cat "$GITHUB_WORKSPACE/.github/sponsor.txt")"
+              --notes "$(cat "$GITHUB_WORKSPACE/.github/sponsor.txt")" \
+              --latest=false
           fi
 
           # Never --clobber for a build artifact: one already published is what
           # someone may have downloaded and hashed, so replacing it silently
           # would defeat sha256sums.txt. Re-running a leg adds only the assets
-          # it made. sha256sums.txt is handled separately below because it is
-          # metadata about the whole release rather than a build output.
+          # it made.
           mapfile -t existing < <(gh release view "$tag" --repo "$REPO" \
             --json assets --jq '.assets[].name')
           upload=()
@@ -662,6 +694,39 @@ jobs:
           if [ ${#upload[@]} -gt 0 ]; then
             gh release upload "$tag" --repo "$REPO" "${upload[@]}"
           fi
+
+          # Checksums, computed from what the release now actually holds rather
+          # than from this attempt's files. Computing them before the uploads
+          # meant a zip this attempt did not build but an earlier attempt did
+          # could end up published with no matching entry, or an entry for a zip
+          # that was never uploaded. For each published asset, hash it locally
+          # if this attempt built it, and otherwise keep the entry already
+          # recorded for it.
+          : > new.sums
+          for f in "${files[@]}"; do
+            printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")" >> new.sums
+          done
+
+          mapfile -t published < <(gh release view "$tag" --repo "$REPO" \
+            --json assets --jq '.assets[].name | select(endswith(".zip"))')
+
+          : > sha256sums.txt
+          for name in "${published[@]}"; do
+            if line="$(grep -F " $name" new.sums | head -n 1)" && [ -n "$line" ]; then
+              printf '%s\n' "$line" >> sha256sums.txt
+            elif [ -f prior/sha256sums.txt ] \
+              && line="$(grep -F " $name" prior/sha256sums.txt | head -n 1)" \
+              && [ -n "$line" ]; then
+              # Built by an earlier attempt, so its hash is already recorded.
+              printf '%s\n' "$line" >> sha256sums.txt
+            else
+              # Published but never hashed here. Record it as unknown rather
+              # than omitting it, so the gap is visible instead of invisible.
+              printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
+              echo "::warning::no checksum available for published asset $name"
+            fi
+          done
+          sort -k2 sha256sums.txt -o sha256sums.txt
 
           # The checksum file must describe every asset, so it is always
           # replaced; --clobber is required because the name already exists once

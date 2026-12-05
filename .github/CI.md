@@ -19,13 +19,18 @@ three legs meant one busy pool withheld the Windows and Linux builds too. The
 publish job therefore ships whatever succeeded:
 
 - it runs even when a build leg failed (`always()`),
+- it still requires the coordinator tests to pass; they are fast and
+  deterministic, so a failure there is a real defect,
 - it skips only a manual cancellation (`!cancelled()`),
 - it never creates a release with no assets,
 - a release whose title lists fewer platforms than expected is a signal, not a
   bug.
 
 Verify downloads against `sha256sums.txt`, which covers every asset in the
-release.
+release. It is generated after the uploads, from the assets the release
+actually holds, so a zip added by a backfill is covered and a hash is never
+recorded for a zip that is not published. An asset whose hash could not be
+determined is listed as `UNKNOWN` instead of being left out.
 
 ## Publishing a platform that failed
 
@@ -54,16 +59,42 @@ a dispatch from a feature branch cannot publish an unreviewed build. Leaving
 `sha` empty builds whatever ref was selected, which is only useful for a branch
 you intend to publish, and the same `main` check still applies.
 
+One case cannot work through this route. Creating a tag whose commit changes
+`.github/workflows` relative to the default branch requires the `workflows`
+permission, and `GITHUB_TOKEN` can never hold it. For a commit that carries a
+workflow change, use the re-run route instead — the run created at that commit
+already exists and does not need a new ref. The publish job checks this up front
+and fails with an explanation rather than an opaque 403.
+
 The two routes differ in cost, not in result: the re-run reuses the artifacts
 the earlier attempt already produced, while the dispatch rebuilds everything
 for that commit.
 
+## Concurrency
+
+Two separate groups, for two different reasons:
+
+| Where | Group | Effect |
+| --- | --- | --- |
+| workflow | `build-<ref>` for pull requests, `build-<run_id>` for main | PR runs cancel their superseded selves; main pushes never replace each other |
+| `publish` | `publish-<commit>` | two runs publishing the same release serialise |
+
+The workflow-level group keys `main` by run id rather than by ref on purpose.
+GitHub keeps only one *pending* run per group, so a shared group would let a
+third push replace the pending second one and that commit would lose its
+release, even with `cancel-in-progress: false`.
+
+The publish group is keyed by commit because that is what selects the release:
+a re-run and a dispatch of the same commit must not read and rewrite
+`sha256sums.txt` at the same time.
+
 ## Which release is "Latest"
 
 Only the current head of `main` may claim the `Latest` badge, and it does so
-only after its own build publishes. A backfill of an older commit never takes
-the badge, so `/releases/latest` always points at the newest commit on `main`
-rather than at whichever build happened to finish last.
+only after its own build publishes. Creation passes `--latest=false`, because a
+newly created release would otherwise claim the badge on its own and the guarded
+promotion could not undo it; a backfill of an older commit therefore never takes
+it, so `/releases/latest` always points at the newest commit on `main`.
 
 If the newest release is missing your platform, look one or two entries further
 down the release list for the most recent build that includes it, or backfill

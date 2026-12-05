@@ -79,6 +79,11 @@ case "$*" in
   api*compare/main...*)
     printf '%s\n' "${STUB_COMPARE:-behind}"
     ;;
+  api*compare/*...main*)
+    # Length of the changed-workflow list the publish step checks before it
+    # tries to create a tag.
+    printf '%s\n' "${STUB_WF_CHANGED:-0}"
+    ;;
   api*actions/runs/*/artifacts*)
     printf '%s\n' "${STUB_ARTIFACTS}"
     ;;
@@ -107,7 +112,18 @@ case "$*" in
     tag="$3"
     if [ -d "${STUB_STATE}/releases/${tag}" ]; then
       if [[ "$*" == *"--json assets"* ]]; then
-        ls -1 "${STUB_STATE}/releases/${tag}/assets" 2>/dev/null
+        # Honour the jq filter the caller passed: the real gh returns only what
+        # the expression selects, so a stub that always lists everything would
+        # hide a filter mistake (and does hide one here: sha256sums.txt is an
+        # asset too, but not a build artifact).
+        case "$*" in
+          *'endswith(".zip")'*)
+            ls -1 "${STUB_STATE}/releases/${tag}/assets" 2>/dev/null | grep '\.zip$'
+            ;;
+          *)
+            ls -1 "${STUB_STATE}/releases/${tag}/assets" 2>/dev/null
+            ;;
+        esac
       else
         echo "found"
       fi
@@ -131,10 +147,18 @@ case "$*" in
     exit 1
     ;;
   "release create"*)
-    mkdir -p "${STUB_STATE}/releases/$3/assets"
+    tag="$3"
+    mkdir -p "${STUB_STATE}/releases/${tag}/assets"
     # Record the flags so tests can assert the notes are generated and the
     # sponsor text is prepended in the same call.
-    printf '%s\n' "$*" > "${STUB_STATE}/releases/$3/create-call"
+    printf '%s\n' "$*" > "${STUB_STATE}/releases/${tag}/create-call"
+    # Mirror the API: a new release becomes Latest unless --latest=false is
+    # given. Modelling this is the point of scenarios 5 and 9, because the
+    # guarded promotion at the end cannot undo a badge claimed here.
+    case "$*" in
+      *--latest=false*) ;;
+      *) printf '%s\n' "$tag" > "${STUB_STATE}/latest" ;;
+    esac
     ;;
   "release upload"*)
     tag="$3"; shift 3
@@ -201,13 +225,14 @@ render() {
 }
 
 # Run the three publish steps in order the way the job does.
-#   run_publish <built_sha> <head_sha> <payload_dir> <artifact_names> <jobs_build> [keep_state] [compare_status]
+#   run_publish <built_sha> <head_sha> <payload_dir> <artifact_names> <jobs_build> [keep_state] [compare_status] [wf_changed]
 # Pass keep_state=keep to reuse the release state from a previous call, which
 # is how a re-run or backfill sees what an earlier attempt already published.
-# compare_status is what the compare API reports for the built commit.
+# compare_status is what the compare API reports for the built commit, and
+# wf_changed is how many workflow files differ between it and main.
 run_publish() {
   local built="$1" head="$2" payload="$3" names="$4" jobs_build="$5"
-  local keep="${6:-fresh}" compare="${7:-behind}"
+  local keep="${6:-fresh}" compare="${7:-behind}" wf="${8:-0}"
 
   rm -rf "$WORK/ws"
   mkdir -p "$WORK/ws"
@@ -219,6 +244,7 @@ run_publish() {
   export STUB_STATE="$WORK/state"
   export STUB_HEAD="$head"
   export STUB_COMPARE="$compare"
+  export STUB_WF_CHANGED="$wf"
   export STUB_ARTIFACTS="$names"
   export STUB_DL_NAMES="$names"
   export STUB_PAYLOAD="$payload"
@@ -296,7 +322,16 @@ run_publish "$SHA_B" "$SHA_B" "$WORK/p3" "artifact-ubuntu-22.04 artifact-macos-1
 eq "backfill exits 0" "$?" "0"
 eq "still exactly one release" "$(ls -1 "$WORK/state/releases" | wc -l | tr -d ' ')" "1"
 file_yes "macOS added to the existing release" "$(ASSETS $TAG_B)/csgo_gc-macos-15.zip"
-eq "checksum now covers all three" "$(wc -l < "$(ASSETS $TAG_B)/sha256sums.txt" | tr -d ' ')" "3"
+# The checksum file must cover every published zip, and only those: an asset
+# added by the backfill has to appear, and a hash must never be recorded for a
+# zip that is not in the release.
+sums="$(ASSETS $TAG_B)/sha256sums.txt"
+eq "checksum covers the macOS asset added by the backfill" \
+  "$(grep -c 'csgo_gc-macos-15\.zip$' "$sums")" "1"
+eq "no UNKNOWN hash remains" "$(grep -c '^UNKNOWN' "$sums" || true)" "0"
+eq "every published zip has exactly one entry" \
+  "$(ls -1 "$(ASSETS $TAG_B)"/*.zip | wc -l | tr -d ' ')" \
+  "$(grep -c '\.zip$' "$sums")"
 file_yes "existing ubuntu asset untouched" "$(ASSETS $TAG_B)/csgo_gc-ubuntu-22.04.zip"
 # A re-run adds only the asset. The release text stays as it was written when
 # the tag was created, so the notes are not regenerated on top of it.
@@ -317,7 +352,13 @@ run_publish "$SHA_A" "$SHA_B" "$WORK/p5" "artifact-macos-15" \
   $'build (macos-15, Release)\tsuccess'
 eq "backfill of an older commit exits 0" "$?" "0"
 eq "release created for the older commit" "$(ls -1 "$WORK/state/releases")" "$TAG_A"
-file_no "latest not claimed by an old commit" "$WORK/state/latest"
+# Creating a release claims Latest by default, so the assertion is that the
+# badge is still unset, not merely that no promotion happened.
+file_no "older backfill did not take the Latest badge" "$WORK/state/latest"
+case "$(cat "$WORK/state/releases/$TAG_A/create-call" 2>/dev/null)" in
+  *--latest=false*) pass "creation declined Latest explicitly" ;;
+  *) fail "creation declined Latest explicitly" ;;
+esac
 
 echo
 echo "scenario 6: re-running a platform must not duplicate or overwrite"
@@ -333,7 +374,11 @@ run_publish "$SHA_B" "$SHA_B" "$WORK/p6b" "artifact-windows-latest" \
 eq "second pass exits 0" "$((r1 + $?))" "0"
 eq "still one release" "$(ls -1 "$WORK/state/releases" | wc -l | tr -d ' ')" "1"
 eq "still two assets plus checksums" "$(ls -1 "$(ASSETS $TAG_B)" | wc -l | tr -d ' ')" "3"
-eq "checksum file still lists two" "$(wc -l < "$(ASSETS $TAG_B)/sha256sums.txt" | tr -d ' ')" "2"
+# The release holds ubuntu + windows at this point; re-running windows must not
+# add or drop an entry, so the file still lists both zips.
+eq "checksum file still lists two" "$(grep -c '\.zip$' "$(ASSETS $TAG_B)/sha256sums.txt")" "2"
+eq "no UNKNOWN hash was introduced" \
+  "$(grep -c '^UNKNOWN' "$(ASSETS $TAG_B)/sha256sums.txt" || true)" "0"
 
 echo
 echo "scenario 7: a commit that is not on main is refused"
@@ -351,6 +396,19 @@ run_publish "$SHA_A" "$SHA_B" "$WORK/p8" "artifact-windows-latest" \
   $'build (windows-latest, Release)\tsuccess' fresh behind
 eq "ancestor of main exits 0" "$?" "0"
 eq "release created for the ancestor" "$(ls -1 "$WORK/state/releases")" "$TAG_A"
+
+echo
+echo "scenario 9: a commit whose workflows differ from main is refused"
+# Creating a ref that changes .github/workflows needs the `workflows`
+# permission, which GITHUB_TOKEN cannot hold, so this must fail early with a
+# readable reason rather than as an opaque 403 mid-upload.
+make_payload "$WORK/p9" windows-latest
+run_publish "$SHA_A" "$SHA_B" "$WORK/p9" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 2
+eq "workflow-changing commit exits non-zero" \
+  "$([ "$?" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+eq "no release created for a workflow-changing commit" \
+  "$(ls -1 "$WORK/state/releases" 2>/dev/null | wc -l | tr -d ' ')" "0"
 
 echo
 if [ "$failures" -gt 0 ]; then
