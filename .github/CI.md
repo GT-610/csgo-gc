@@ -137,8 +137,17 @@ for such a commit:
    published with a credential that holds that permission:
 
    ```sh
-   gh release edit build-<sha7> --repo GT-610/csgo-gc --draft=false
+   gh release view build-<sha7> --repo GT-610/csgo-gc --json isDraft,assets
+   gh release edit build-<sha7> --repo GT-610/csgo-gc --draft=false --latest=false
    ```
+
+   Check the assets first: publishing a draft does not attach anything, so a
+   draft that is still missing a platform would go public incomplete. Add what
+   is missing with `gh release upload` before the edit, and re-run the publish
+   job instead if you can — it uploads only what is missing and rewrites the
+   checksum file. `--latest=false` matters for the same reason the workflow
+   passes it: publishing applies `make_latest` by default, so an older draft
+   would otherwise take the Latest badge.
 
    Once the draft is published the tag exists, and later re-runs of that commit
    are ordinary asset additions.
