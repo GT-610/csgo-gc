@@ -241,6 +241,12 @@ case "$*" in
       *--latest=false*) ;;
       *) printf '%s\n' "$tag" > "${STUB_STATE}/latest" ;;
     esac
+    # A draft is not visible until it is published, so model that too: the
+    # tests assert a release only becomes public once its assets are attached.
+    case "$*" in
+      *--draft*) printf 'draft\n' > "${STUB_STATE}/releases/${tag}/state" ;;
+      *)         printf 'published\n' > "${STUB_STATE}/releases/${tag}/state" ;;
+    esac
     # A release records the commit its tag points at, which is `--target`, not
     # main's head: a backfill of an older commit must resolve to that commit on
     # the next attempt, or the tag-target check would reject it wrongly.
@@ -254,6 +260,8 @@ case "$*" in
     ;;
   "release upload"*)
     tag="$3"; shift 3
+    # Fault injection: the upload fails, which must leave the release a draft.
+    if [ -n "${STUB_UPLOAD_FAIL:-}" ]; then exit 1; fi
     mkdir -p "${STUB_STATE}/releases/${tag}/assets"
     prev=""
     for a in "$@"; do
@@ -280,6 +288,13 @@ case "$*" in
       prev="$a"
     done
     if [[ "$*" == *"--latest"* ]]; then printf '%s\n' "$tag" > "${STUB_STATE}/latest"; fi
+    # `--draft=false` is the publish action for a draft created earlier.
+    case "$*" in
+      *--draft=false*)
+        mkdir -p "${STUB_STATE}/releases/${tag}"
+        printf 'published\n' > "${STUB_STATE}/releases/${tag}/state"
+        ;;
+    esac
     ;;
   *)
     echo "stub gh: unhandled: $*" >&2
@@ -672,6 +687,40 @@ eq "with the tag present the publish completes" "$?" "0"
 eq "the release was created for that tag" "$(ls -1 "$WORK/state/releases")" "$TAG_A"
 file_yes "the asset was published" "$(ASSETS $TAG_A)/csgo_gc-windows-latest.zip"
 file_yes "the checksum file was published" "$(ASSETS $TAG_A)/sha256sums.txt"
+# A release must not be visible before its assets are attached.
+eq "the release is public only after its assets" \
+  "$(cat "$WORK/state/releases/$TAG_A/state")" "published"
+eq "it was created as a draft" \
+  "$(grep -c -- '--draft' "$WORK/state/releases/$TAG_A/create-call")" "1"
+
+echo
+echo "scenario 17b: a failed upload leaves the release invisible"
+# If the first upload fails, the release must still be a draft: an empty public
+# release contradicts what CI.md promises, and a re-run is what recovers it.
+make_payload "$WORK/p17c" windows-latest
+export STUB_UPLOAD_FAIL=1
+run_publish "$SHA_B" "$SHA_B" "$WORK/p17c" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 0
+rc=$?
+unset STUB_UPLOAD_FAIL
+eq "a failed upload fails the step" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+eq "the release is left as a draft" \
+  "$(cat "$WORK/state/releases/$TAG_B/state")" "draft"
+
+echo
+echo "scenario 17c: a re-run finds the draft and publishes it"
+# The recovery path has to see the draft, add only the missing asset and then
+# publish it, or the draft would stay invisible forever.
+make_payload "$WORK/p17d" windows-latest
+run_publish "$SHA_B" "$SHA_B" "$WORK/p17d" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' keep behind 0
+eq "the re-run exits 0" "$?" "0"
+eq "the draft became public" \
+  "$(cat "$WORK/state/releases/$TAG_B/state")" "published"
+eq "still exactly one release" \
+  "$(ls -1 "$WORK/state/releases" | wc -l | tr -d ' ')" "1"
+file_yes "the asset is attached" "$(ASSETS $TAG_B)/csgo_gc-windows-latest.zip"
 
 echo
 echo "scenario 18: an UNKNOWN entry is filled in from the published file"

@@ -20,9 +20,12 @@ publish job therefore ships whatever succeeded:
 
 - it runs even when a build leg failed (`always()`),
 - it still requires the coordinator tests to pass; they are fast and
-  deterministic, so a failure there is a real defect,
+  deterministic, so a failure there is a real defect, and they run against the
+  commit being published rather than the dispatched ref's tip,
 - it skips only a manual cancellation (`!cancelled()`),
-- it never creates a release with no assets,
+- it never creates a release with no assets: the release is created as a draft
+  and only made public once every asset is attached, so a failed upload leaves
+  an invisible draft that a re-run finishes,
 - a release whose title lists fewer platforms than expected is a signal, not a
   bug.
 

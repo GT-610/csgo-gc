@@ -50,6 +50,14 @@ jobs:
     timeout-minutes: 5
     steps:
     - uses: actions/checkout@v4
+      with:
+        # The tests gate publishing, so they must run against the commit that is
+        # published. On workflow_dispatch github.sha is the dispatched ref's tip
+        # (usually main), not the commit named by the `sha` input, so checking
+        # out the default ref would test a different tree than the build does:
+        # passing tests at main could release a backfilled commit whose own
+        # tests fail. Push and pull_request resolve to github.sha, as before.
+        ref: ${{ inputs.sha || github.sha }}
     - name: Test the GCMM coordinator
       run: python3 -m unittest discover -s examples/gcmm -p test_coordinator.py -v
 
@@ -793,6 +801,15 @@ jobs:
             fi
           fi
 
+          # The release is created as a draft and published only once every
+          # asset is attached. A published release with no assets is visible to
+          # everyone, contradicts the promise in CI.md that a release is never
+          # created empty, and would stay visible until a re-run fixed it.
+          #
+          # `gh release view` finds a draft: the REST lookup by tag only sees
+          # published releases, so the CLI falls back to GraphQL, which does
+          # include drafts. A re-run therefore finds the same release, adds only
+          # the missing assets, and publishes it.
           if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
             echo "Release $tag exists; adding any missing assets only."
           else
@@ -801,7 +818,8 @@ jobs:
               --title "Build $SHORT — $platforms" \
               --generate-notes \
               --notes "$(cat "${GITHUB_WORKSPACE:-.}/.github/sponsor.txt")" \
-              --latest=false
+              --latest=false \
+              --draft
           fi
 
           # Never --clobber for a build artifact: one already published is what
@@ -955,10 +973,19 @@ jobs:
           # any earlier attempt published it.
           gh release upload "$tag" --repo "$REPO" sha256sums.txt --clobber
 
+          # Every asset is attached, so the draft can go public. `gh release
+          # edit` with no flags other than --draft=false is the publish action;
+          # it is idempotent for a release that is already published, which is
+          # what a re-run of a completed publish sees.
+          gh release edit "$tag" --repo "$REPO" --draft=false
+
           # Only the current head of main may claim the "Latest" badge. A
           # backfill of an older commit must not drag the badge backwards, and
           # a build missing a platform should not be presented as the newest
           # recommended download while a newer commit exists.
+          #
+          # This runs after the draft is published: the badge belongs on a
+          # release people can see.
           head="$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')"
           if [ "$SHA" = "$head" ]; then
             gh release edit "$tag" --repo "$REPO" --latest

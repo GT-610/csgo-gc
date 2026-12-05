@@ -83,6 +83,14 @@ print("build steps")
 checkout = next(s for s in build["steps"] if s.get("uses") == "actions/checkout@v4")
 check("inputs.sha" in checkout["with"]["ref"],
       "checkout honours the backfill sha")
+# The coordinator tests gate publishing, so they have to run against the commit
+# that gets published. On workflow_dispatch github.sha is the dispatched ref's
+# tip, not the `sha` input, so an unpinned checkout would test a different tree.
+coord = jobs["gcmm-coordinator-tests"]
+coord_checkout = next(s for s in coord["steps"]
+                      if s.get("uses") == "actions/checkout@v4")
+check("inputs.sha" in coord_checkout["with"]["ref"],
+      "the coordinator tests run against the commit being published")
 upload = next(s for s in build["steps"] if s.get("uses") == "actions/upload-artifact@v4")
 check(upload["with"]["overwrite"] is True,
       "artifact upload overwrites, so a re-run replaces its own stale zip")
@@ -192,6 +200,16 @@ check((ROOT / ".github" / "sponsor.txt").is_file(),
 # just by being created and the guarded promotion could not undo it.
 check("--latest=false" in publish_code,
       "creation explicitly declines the Latest badge")
+# A release must not be visible before its assets are attached, so it is created
+# as a draft and published afterwards. The draft also has to be discoverable by
+# a re-run, which `gh release view` is (it falls back to GraphQL for drafts).
+check("--draft" in publish_code,
+      "the release is created as a draft")
+check("--draft=false" in publish_code,
+      "the draft is published once its assets are attached")
+check(publish_code.index("release upload")
+      < publish_code.index("--draft=false"),
+      "the release is published only after the assets are uploaded")
 # The checksum file must describe the release's real contents, which is only
 # knowable after the uploads; hashing only this attempt's files left a
 # previously published zip either unlisted or listed with a stale hash.
