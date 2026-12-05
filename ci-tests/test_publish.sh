@@ -337,6 +337,11 @@ case "$*" in
     case "$*" in
       *--draft=false*)
         mkdir -p "${STUB_STATE}/releases/${tag}"
+        # Snapshot what is attached at the moment of publication. Checking only
+        # the final state would accept an early `--draft=false`, because the
+        # later uploads would still land; the transition is what matters.
+        ls -1 "${STUB_STATE}/releases/${tag}/assets" 2>/dev/null \
+          | sort > "${STUB_STATE}/releases/${tag}/published-with"
         printf 'published\n' > "${STUB_STATE}/releases/${tag}/state"
         case "$*" in
           *"--latest=false"*) ;;
@@ -741,6 +746,13 @@ eq "the release is public only after its assets" \
   "$(cat "$WORK/state/releases/$TAG_A/state")" "published"
 eq "it was created as a draft" \
   "$(grep -c -- '--draft' "$WORK/state/releases/$TAG_A/create-call")" "1"
+# Assert what was attached at the transition, not just the final state: moving
+# `--draft=false` earlier would still leave every asset present at the end.
+# This scenario builds one platform, so that zip plus the checksum file is the
+# whole expected set.
+eq "every asset was attached before the release went public" \
+  "$(cat "$WORK/state/releases/$TAG_A/published-with")" \
+  "$(printf '%s\n' csgo_gc-windows-latest.zip sha256sums.txt | sort)"
 
 echo
 echo "scenario 17b: a failed upload leaves the release invisible"
