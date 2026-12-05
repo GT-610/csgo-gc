@@ -1,0 +1,190 @@
+"""Structural checks for .github/workflows/build.yml.
+
+Parses the workflow, asserts the properties the release design depends on, and
+extracts every `run:` script into ci-tests/scripts/ so the shell can be checked
+independently of GitHub. `test_publish.sh` runs those same extracted scripts
+against a stub `gh`, which is why this file also does the extraction.
+
+Usage:  python validate_workflow.py
+"""
+
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+WORKFLOW = ROOT / ".github" / "workflows" / "build.yml"
+
+failures = []
+
+
+def check(condition, message):
+    if condition:
+        print(f"  ok    {message}")
+    else:
+        print(f"  FAIL  {message}")
+        failures.append(message)
+
+
+doc = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+# The `on:` key is parsed as the boolean True by YAML 1.1 loaders, so accept
+# either spelling rather than depending on the loader's version.
+triggers = doc.get("on", doc.get(True))
+jobs = doc["jobs"]
+build = jobs["build"]
+publish = jobs["publish"]
+
+print("triggers")
+check(set(triggers) >= {"push", "pull_request", "workflow_dispatch"},
+      "push, pull_request and workflow_dispatch are all declared")
+check("sha" in triggers["workflow_dispatch"]["inputs"],
+      "workflow_dispatch accepts a sha input for backfilling")
+
+print("concurrency")
+conc = doc["concurrency"]
+check(conc["group"] == "build-${{ github.ref }}",
+      "concurrency groups by ref")
+check("github.event_name == 'pull_request'" in str(conc["cancel-in-progress"]),
+      "only pull requests cancel in progress, so a main push never drops a release")
+
+print("build matrix")
+check(build["strategy"]["fail-fast"] is False,
+      "fail-fast is false, so one platform cannot cancel the others")
+check("matrix.timeout" in str(build["timeout-minutes"]),
+      "build jobs have a bounded timeout instead of the 360 minute default")
+matrix = build["strategy"]["matrix"]
+rows = {row["os"]: row for row in matrix["include"]}
+check(set(rows) == set(matrix["os"]),
+      "every matrix os has an include row")
+check(all("timeout" in rows[os] for os in matrix["os"]),
+      "every include row sets a timeout")
+check(rows["ubuntu-24.04"]["platform"] == "ubuntu-22.04",
+      "linux platform keeps its glibc-stable artifact name")
+check(rows["ubuntu-24.04"]["container_digest"] in rows["ubuntu-24.04"]["container_image"],
+      "the linux container image is still digest-pinned")
+
+print("build steps")
+checkout = next(s for s in build["steps"] if s.get("uses") == "actions/checkout@v4")
+check("inputs.sha" in checkout["with"]["ref"],
+      "checkout honours the backfill sha")
+upload = next(s for s in build["steps"] if s.get("uses") == "actions/upload-artifact@v4")
+check(upload["with"]["overwrite"] is True,
+      "artifact upload overwrites, so a re-run replaces its own stale zip")
+check(upload["with"]["if-no-files-found"] == "error",
+      "a leg that produced no zip fails instead of shipping nothing")
+
+print("publish gate")
+gate = str(publish["if"])
+check("always()" in gate,
+      "publish runs even when a build leg failed")
+check("cancelled()" in gate,
+      "publish does not run on a cancelled run")
+check("pull_request" in gate,
+      "publish never runs for pull requests")
+check(publish["needs"] == ["build", "gcmm-coordinator-tests"],
+      "publish still depends on the coordinator tests for ordering")
+check(publish["permissions"].get("contents") == "write",
+      "publish may write releases")
+check(publish["permissions"].get("actions") == "read",
+      "publish may list this run's artifacts and jobs")
+check("timeout-minutes" in publish, "publish has a timeout")
+
+scripts = []
+for job_name, job in jobs.items():
+    for step in job.get("steps", []):
+        if "run" not in step:
+            continue
+        # GitHub's default shell is bash on Linux and macOS and pwsh on
+        # Windows; steps that override it say so explicitly.
+        shell = step.get("shell", "bash")
+        scripts.append((job_name, step.get("name", "<unnamed>"), shell, step["run"]))
+
+publish_scripts = "\n".join(s for job, _, _, s in scripts if job == "publish")
+
+# Comments in the workflow explain *why* a flag is not used ("never
+# --clobber"), so the negative assertions below must look at executable lines
+# only. Trailing comments are stripped too, except inside quotes, which is good
+# enough here because none of the asserted patterns appear in a string.
+def executable(text):
+    lines = []
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("#"):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+publish_code = executable(publish_scripts)
+
+print("publish behaviour")
+check('tag="build-$SHORT"' in publish_code,
+      "the tag is derived from the commit sha")
+check("--target \"$SHA\"" in publish_code,
+      "the tag is created at the built commit")
+# A build artifact must never be replaced: it is what someone downloaded and
+# hashed. The checksum file is derived metadata about the whole release and is
+# the single deliberate exception, so assert on which paths carry the flag.
+clobber_lines = [
+    line for line in publish_code.splitlines()
+    if "--clobber" in line and not line.lstrip().startswith("#")
+]
+check(all("sha256sums.txt" in line for line in clobber_lines),
+      "only the checksum file may be replaced, never a build artifact")
+check(any("sha256sums.txt" in line for line in clobber_lines),
+      "the checksum file is refreshed so it covers backfilled assets")
+check("gh release delete" not in publish_code,
+      "no release or tag is ever deleted")
+check("grep -qxF \"$base\"" in publish_code,
+      "existing assets are detected and kept")
+check("git/ref/heads/main" in publish_code,
+      "latest is only claimed when the commit is the head of main")
+check("--latest" in publish_code,
+      "latest is set explicitly")
+check("gh run download" in publish_code,
+      "artifacts are fetched with the CLI rather than download-artifact")
+check("sha256sums.txt" in publish_code,
+      "a checksum file is published")
+check("if [ \"$SHA\" = \"$head\" ]" in publish_code,
+      "a backfill of an older commit does not steal the latest badge")
+check("compare/main..." in publish_code,
+      "a dispatch is refused unless the commit is on main")
+# The compare status is relative to main, so an ancestor of main reports
+# "behind". Accepting only ahead/identical would reject every legitimate
+# backfill, which is the bug this assertion exists to catch.
+check("behind|identical)" in publish_code,
+      "an ancestor of main (status behind) is accepted as merged")
+check("is not on main" in publish_code,
+      "an unmerged commit is rejected")
+# A backfill adds an asset to a release whose body was written by an earlier
+# pass, so the metadata has to be recomputed from the release's own assets and
+# rewritten. Without this the release keeps saying a platform is missing.
+check(publish_code.count("render_notes ") >= 2,
+      "release notes are rendered both before creating and after uploading")
+check("gh release edit \"$tag\"" in publish_code,
+      "the existing release's title and body are updated after a backfill")
+
+print("run scripts")
+out = ROOT / "ci-tests" / "scripts"
+out.mkdir(parents=True, exist_ok=True)
+for old in out.glob("*.sh"):
+    old.unlink()
+for old in out.glob("*.ps1"):
+    old.unlink()
+counts = {"ps1": 0, "sh": 0}
+for index, (job_name, step_name, shell, script) in enumerate(scripts):
+    suffix = "ps1" if shell.startswith("pwsh") or shell.startswith("powershell") else "sh"
+    counts[suffix] += 1
+    path = out / f"{index:02d}-{job_name}-{re.sub(r'[^a-z0-9]+', '-', step_name.lower())}.{suffix}"
+    path.write_text(script, encoding="utf-8", newline="\n")
+print(f"  wrote {counts['sh']} bash script(s) and {counts['ps1']} pwsh script(s) "
+      f"to {out.relative_to(ROOT)}")
+
+print()
+if failures:
+    print(f"{len(failures)} check(s) failed")
+    sys.exit(1)
+print("all checks passed")

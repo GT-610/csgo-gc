@@ -5,10 +5,35 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  # Backfill entry point. The primary way to fill in a platform that failed is
+  # to re-run only that job on the original run, which this workflow supports
+  # without extra work (see the publish job). GitHub allows that for 30 days
+  # after the first run; past that, or once the run's artifacts have expired,
+  # dispatch this workflow with the commit you want to build and it publishes
+  # to the same build-<sha7> release. The publish job refuses any commit that is
+  # not already on main.
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: >-
+          Commit to build and publish; it must already be on main. Leave empty
+          to build the selected ref.
+        required: false
+        type: string
+
+# Serialise per branch. Pull requests may cancel their own superseded runs,
+# because only the newest commit matters there. A push to main must never
+# cancel the previous one: every merged commit is supposed to keep its own
+# release, and a cancelled run has no release. Combined with cancel-in-progress
+# being false on main, two quick pushes queue instead of racing.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Least privilege for the whole workflow. The build jobs only read the
 # repository and upload artifacts; the publish job re-grants itself
-# contents: write below, which is the only job that needs it.
+# contents: write and actions: read below, which is the only job that needs
+# them.
 permissions:
   contents: read
 
@@ -24,10 +49,20 @@ jobs:
   build:
     runs-on: ${{ matrix.os }}
 
+    # Hard ceiling per platform. A job without this inherits the 360 minute
+    # default, so a macOS leg that is queued and then silently stuck can hold
+    # the whole run, and therefore publish, for six hours. These values are
+    # roughly 4-6x the observed worst case, so they only fire on a real stall.
+    timeout-minutes: ${{ matrix.timeout }}
+
     env:
       SCCACHE_GHA_ENABLED: "true"
 
     strategy:
+      # Do not let one platform's failure cancel the others. Publish ships
+      # whichever platforms produced an artifact, so an ubuntu failure must not
+      # throw away the Windows and macOS legs that would otherwise ship.
+      fail-fast: false
       matrix:
         # The Linux job must not use the ubuntu-latest alias: that alias is
         # migrated gradually and silently changes the glibc the release
@@ -52,9 +87,22 @@ jobs:
             container_image: ubuntu@sha256:e0f80c829509ef4df9e76bd8944eb7b8ec25cbb379b112a7f9448b2c77a77c9b
             container_digest: sha256:e0f80c829509ef4df9e76bd8944eb7b8ec25cbb379b112a7f9448b2c77a77c9b
             platform: ubuntu-22.04
+            timeout: 60
+          # macOS is the least reliable leg: the hosted arm64 pool reports
+          # capacity pressure, so the job sometimes waits and is then cancelled
+          # with "not acquired by Runner", which is unrelated to this code.
+          # A shorter ceiling keeps that cost bounded.
+          - os: macos-15
+            timeout: 60
+          - os: windows-latest
+            timeout: 75
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        # workflow_dispatch may target an older commit for backfilling a
+        # platform that failed. Push and pull_request resolve to github.sha.
+        ref: ${{ inputs.sha || github.sha }}
 
     # sccache only for the native builds. The Linux build runs in a container
     # with its own glibc, so a host-provided sccache/PATH cannot be used there.
@@ -405,38 +453,276 @@ jobs:
       with:
         name: artifact-${{ matrix.platform || matrix.os }}
         path: ${{ github.workspace }}/csgo_gc-${{ matrix.platform || matrix.os }}.zip
+        # A re-run of this job must be able to replace its own artifact from a
+        # previous attempt; without this, that attempt's stale zip would be
+        # kept and published. Names are still unique per platform per run.
+        overwrite: true
+        if-no-files-found: error
 
   publish:
-    if: github.event_name != 'pull_request'
+    # Publish whoever succeeded. This job runs even when a build leg failed or
+    # was cancelled, because the failure that motivated this design is
+    # environmental: the hosted macOS pool reports capacity pressure and the
+    # job is cancelled with "not acquired by Runner", which has nothing to do
+    # with the commit being released. Gating the release on all three platforms
+    # meant one flaky pool withheld Windows and Linux too (runs 46015998322,
+    # 47136820032).
+    #
+    # `always() && !cancelled()` is deliberate: `always()` is what lets the job
+    # run after a failed `needs` entry, and `!cancelled()` then excludes a
+    # manual cancellation, because a half-published release is worse than none
+    # and a cancelled run can simply be started again.
+    if: ${{ always() && !cancelled() && github.event_name != 'pull_request' }}
     needs: [build, gcmm-coordinator-tests]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: write
+      # Listing this run's own artifacts and job conclusions. Artifacts are
+      # read through the REST API rather than actions/download-artifact because
+      # that action fails hard when nothing matches, which is exactly the case
+      # this job must tolerate (every leg failed).
+      actions: read
     steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Create continuous release
+      - name: Resolve the published commit
+        id: target
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
+          # On workflow_dispatch github.sha is the dispatched ref's tip, not the
+          # commit the caller asked for, so a backfill must resolve its own sha.
+          REQUESTED: ${{ inputs.sha }}
         run: |
-          TAG=continuous
-          files=( $(find artifacts -type f -name "*.zip") )
+          set -euo pipefail
 
-          # Only publish when the build produced at least one artifact.
-          if [ ${#files[@]} -gt 0 ]; then
-            gh release delete "$TAG" --cleanup-tag --repo "$REPO" --yes || true
-
-            # kludge to avoid the release being created as a draft...
-            sleep 10s
-
-            gh release create "$TAG" --repo "$REPO" \
-              --title "Continuous Build" \
-              --notes "$SHA" \
-              --target "$SHA"
-
-            gh release upload "$TAG" --repo "$REPO" "${files[@]}" --clobber
+          # workflow_dispatch can run on any branch, but releases are cut only
+          # from main. Without this guard someone could dispatch a feature
+          # branch and publish an unreviewed build as build-<sha7>. The commit
+          # must also be reachable from main, so a backfill cannot publish a
+          # commit that was never merged.
+          if [ -n "${REQUESTED:-}" ]; then
+            sha="$(gh api "repos/$REPO/commits/$REQUESTED" --jq .sha)"
+          else
+            sha="${{ github.sha }}"
           fi
+
+          # The status is relative to the first side of the triple-dot range,
+          # i.e. compare/main...<sha>: "behind" means <sha> is an ancestor of
+          # main (already merged, the normal case for a backfill), "identical"
+          # means it is main itself. "ahead" would mean <sha> carries commits
+          # main does not have, and "diverged" a branch both ahead and behind;
+          # both are unmerged work and must not be published.
+          merged="$(
+            gh api "repos/$REPO/compare/main...$sha" --jq '.status' 2>/dev/null || echo unknown
+          )"
+          case "$merged" in
+            behind|identical) ;;
+            *)
+              echo "::error::$sha is not on main (compare status: $merged); refusing to publish."
+              exit 1
+              ;;
+          esac
+
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Download artifacts of this run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+
+          # The artifact list is the authority on what shipped, not the matrix.
+          # Actions keeps the artifacts of attempts that were not re-run, so
+          # after "Re-run failed jobs" (which is how a failed platform is
+          # normally backfilled) this sees the previously successful platforms
+          # plus the rebuilt one.
+          gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --paginate \
+            --jq '.artifacts[] | select(.expired | not) | .name' > artifact-names.txt
+          cat artifact-names.txt
+
+          if [ -s artifact-names.txt ]; then
+            # One directory per artifact; the zip names are still unique.
+            gh run download "$RUN_ID" --repo "$REPO" \
+              --pattern 'artifact-*' --dir artifacts
+          fi
+
+          # Record the outcome for the next step and for anyone reading the run.
+          {
+            echo "### Build results for ${{ steps.target.outputs.short }}"
+            echo
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --paginate \
+              --jq '.jobs[] | "| \(.name) | \(.conclusion // .status) |"'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish release for this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ steps.target.outputs.sha }}
+          SHORT: ${{ steps.target.outputs.short }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t files < <(find artifacts -type f -name '*.zip' | sort)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No build produced a zip; nothing to publish."
+            echo "Nothing published: no platform produced an artifact." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          tag="build-$SHORT"
+
+          # Checksums. This file is derived metadata, not a build artifact: it
+          # has to describe every asset in the release, including one a
+          # backfill added later. So it is merged rather than rewritten, and it
+          # is the only asset that gets --clobber, because a checksum file that
+          # silently omits an asset is worse than one that is rewritten.
+          : > new.sums
+          for f in "${files[@]}"; do
+            printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")" >> new.sums
+          done
+
+          mkdir -p prior
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            gh release download "$tag" --repo "$REPO" \
+              --pattern 'sha256sums.txt' --dir prior >/dev/null 2>&1 || true
+          fi
+          if [ -f prior/sha256sums.txt ]; then
+            # Keep entries for assets this attempt did not produce; replace the
+            # ones it did, so re-running one platform updates only that line.
+            awk 'NR==FNR{replaced[$2]=1; next} !($2 in replaced)' \
+              new.sums prior/sha256sums.txt > merged.sums
+            cat new.sums >> merged.sums
+          else
+            cp new.sums merged.sums
+          fi
+          sort -k2 merged.sums > sha256sums.txt
+
+          status="$(
+            gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --paginate \
+              --jq '.jobs[] | select(.name | startswith("build"))
+                    | "| \(.name) | \(.conclusion // .status) |"'
+          )"
+
+          # Render the title and body from a given platform list. Called twice:
+          # once before creating the release (from this attempt's files) and
+          # once after uploading, from the assets the release actually holds.
+          # Without the second call a backfill would leave a body that still
+          # claims a platform is missing while its asset is sitting right there.
+          render_notes() {
+            local plats="$1"
+            # The heredoc body and its EOF sit at the same indentation as the
+            # rest of this script, which YAML strips from every line of the
+            # block scalar equally, so EOF still lands in column 0 for the
+            # shell. Do not indent EOF deeper than the body.
+            cat > notes.md <<EOF
+          Build of commit \`$SHA\`.
+
+          **Platforms included:** $plats
+
+          | Build job | Result |
+          | --- | --- |
+          $status
+
+          Each release is tied to one commit. A platform that failed to build
+          (most often macOS, whose hosted pool reports capacity pressure) is
+          not published here; either re-run that job on this run and publish
+          again, or pick the newest earlier build that includes it. Verify
+          downloads against \`sha256sums.txt\`.
+          EOF
+          }
+
+          # Platforms present in this attempt, for the initial creation.
+          platforms=""
+          for f in "${files[@]}"; do
+            p="$(basename "$f" .zip)"
+            p="${p#csgo_gc-}"
+            if [ -z "$platforms" ]; then platforms="$p"; else platforms="$platforms, $p"; fi
+          done
+          render_notes "$platforms"
+
+          # Create once, then only add. The tag is derived from the commit, so
+          # it can never point at a different tree than the one it was built
+          # from, and re-running a leg publishes into the same release instead
+          # of producing a second one.
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $tag exists; adding any missing assets only."
+          else
+            gh release create "$tag" --repo "$REPO" \
+              --target "$SHA" \
+              --title "Build $SHORT — $platforms" \
+              --notes-file notes.md
+          fi
+
+          # Never --clobber for a build artifact: one already published is what
+          # someone may have downloaded and hashed, so replacing it silently
+          # would defeat sha256sums.txt. Re-running a leg adds only the assets
+          # it made. sha256sums.txt is handled separately below because it is
+          # metadata about the whole release rather than a build output.
+          mapfile -t existing < <(gh release view "$tag" --repo "$REPO" \
+            --json assets --jq '.assets[].name')
+          upload=()
+          for f in "${files[@]}"; do
+            base="$(basename "$f")"
+            if printf '%s\n' "${existing[@]}" | grep -qxF "$base"; then
+              echo "Asset $base already present; keeping it."
+            else
+              upload+=("$f")
+            fi
+          done
+
+          if [ ${#upload[@]} -gt 0 ]; then
+            gh release upload "$tag" --repo "$REPO" "${upload[@]}"
+          fi
+
+          # The checksum file must describe every asset, so it is always
+          # replaced; --clobber is required because the name already exists once
+          # any earlier attempt published it.
+          gh release upload "$tag" --repo "$REPO" sha256sums.txt --clobber
+
+          # Recompute from the assets the release now holds, not from this
+          # attempt's files, and rewrite both the title and the body so they
+          # match the contents after a backfill.
+          mapfile -t all_assets < <(gh release view "$tag" --repo "$REPO" \
+            --json assets --jq '.assets[].name')
+          platforms=""
+          for name in "${all_assets[@]}"; do
+            case "$name" in
+              *.zip)
+                p="${name%.zip}"
+                p="${p#csgo_gc-}"
+                if [ -z "$platforms" ]; then platforms="$p"; else platforms="$platforms, $p"; fi
+                ;;
+            esac
+          done
+          render_notes "$platforms"
+
+          gh release edit "$tag" --repo "$REPO" \
+            --title "Build $SHORT — $platforms" \
+            --notes-file notes.md
+
+          # Only the current head of main may claim the "Latest" badge. A
+          # backfill of an older commit must not drag the badge backwards, and
+          # a build missing a platform should not be presented as the newest
+          # recommended download while a newer commit exists.
+          head="$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')"
+          if [ "$SHA" = "$head" ]; then
+            gh release edit "$tag" --repo "$REPO" --latest
+          else
+            echo "Not marking $tag as latest: main is at $head."
+          fi
+
+          {
+            echo
+            echo "Published [$tag](${{ github.server_url }}/$REPO/releases/tag/$tag)"
+            echo "with: $platforms"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+
