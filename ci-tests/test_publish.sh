@@ -108,8 +108,8 @@ case "$*" in
       # skip the target comparison, so the step must stop.
       exit 0
     else
-      # Confirmed absent. The real API answers a missing ref with HTTP 422 and
-      # this message, which is what the step's case pattern matches on.
+      # Confirmed absent. The real API answers an absent ref with HTTP 422 and
+      # this message, which is the only thing the step accepts as absence.
       echo "gh: No commit found for SHA: $tag (HTTP 422)" >&2
       exit 1
     fi
@@ -761,6 +761,27 @@ eq "an empty lookup result stops the publish" \
 case "$out20b" in
   *"did not yield a commit sha"*) pass "the refusal names the unusable answer" ;;
   *) fail "the refusal names the unusable answer (got: $out20b)" ;;
+esac
+eq "nothing was published" \
+  "$(ls -1 "$WORK/state/releases" 2>/dev/null | wc -l | tr -d ' ')" "0"
+
+echo
+echo "scenario 20c: an HTTP 404 does not prove the tag is absent"
+# A 404 from the commits endpoint means the repository is missing or not
+# visible, which says nothing about the tag. Reading it as absence would skip
+# the target comparison, so the step must stop like it does for any other
+# failed lookup.
+make_payload "$WORK/p20c" windows-latest
+export STUB_TAG_ERROR="gh: Not Found (HTTP 404)"
+out20c="$(run_publish "$SHA_B" "$SHA_B" "$WORK/p20c" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 0)"
+rc=$?
+unset STUB_TAG_ERROR
+eq "an HTTP 404 stops the publish" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out20c" in
+  *"Could not determine whether $TAG_B exists"*) pass "the refusal names the failed lookup" ;;
+  *) fail "the refusal names the failed lookup (got: $out20c)" ;;
 esac
 eq "nothing was published" \
   "$(ls -1 "$WORK/state/releases" 2>/dev/null | wc -l | tr -d ' ')" "0"

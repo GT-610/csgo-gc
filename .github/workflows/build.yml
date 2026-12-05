@@ -705,16 +705,16 @@ jobs:
           # `target_commitish` is ignored when the tag exists, so `--target`
           # would not save it.
           #
-          # The commits endpoint answers a missing ref with HTTP 422 "No commit
-          # found for SHA", and a missing repository with 404. Every other
-          # failure (401, 403, 5xx, a network error) is a lookup that did not
-          # answer, so the step stops instead of guessing.
+          # The commits endpoint answers an absent ref with HTTP 422 "No commit
+          # found for SHA". That message is the only thing accepted as absence:
+          # a 404 from this endpoint means the *repository* is missing or not
+          # visible, which says nothing about the tag, so it stops the step like
+          # any other failure. So do 401, 403, 5xx and network errors.
           #
           # stderr is captured so the message can be matched and printed, which
           # means a successful call's output has to be validated rather than
           # trusted: only a 40-character hex sha is an answer, and anything else
           # on a zero exit is treated as a lookup that did not answer.
-          tag_err=""
           tag_sha=""
           if tag_out="$(gh api "repos/$REPO/commits/$tag" --jq .sha 2>&1)"; then
             case "$tag_out" in
@@ -734,7 +734,7 @@ jobs:
             fi
           else
             case "$tag_out" in
-              *"No commit found for SHA"*|*"HTTP 404"*)
+              *"No commit found for SHA"*)
                 # Confirmed absent: the normal first publication.
                 tag_exists=no
                 ;;

@@ -231,6 +231,10 @@ check("Could not determine whether" in publish_code,
       "only a confirmed not-found answer counts as an absent tag")
 check("No commit found for SHA" in publish_code,
       "the absent case matches the API's real 422 message")
+# A 404 from the commits endpoint means the repository is missing or not
+# visible, not that the tag is absent, so it must not be accepted as absence.
+check("HTTP 404" not in publish_code,
+      "an HTTP 404 is not accepted as proof that the tag is absent")
 # `gh api --paginate --jq` prints one count per page, so the pages must be
 # summed. `--slurp` is not an alternative: gh rejects it together with `--jq`.
 check("awk" in publish_code and "wf_pages" in publish_code,
