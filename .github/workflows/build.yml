@@ -484,6 +484,16 @@ jobs:
       # this job must tolerate (every leg failed).
       actions: read
     steps:
+      # The sponsor block and the workflow's own text live in the repository,
+      # so the publish job needs a checkout. Only those few files are fetched:
+      # the build outputs come from this run's artifacts, not from a build here.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
       - name: Resolve the published commit
         id: target
         env:
@@ -605,60 +615,31 @@ jobs:
           fi
           sort -k2 merged.sums > sha256sums.txt
 
-          status="$(
-            gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --paginate \
-              --jq '.jobs[] | select(.name | startswith("build"))
-                    | "| \(.name) | \(.conclusion // .status) |"'
-          )"
-
-          # Render the title and body from a given platform list. Called twice:
-          # once before creating the release (from this attempt's files) and
-          # once after uploading, from the assets the release actually holds.
-          # Without the second call a backfill would leave a body that still
-          # claims a platform is missing while its asset is sitting right there.
-          render_notes() {
-            local plats="$1"
-            # The heredoc body and its EOF sit at the same indentation as the
-            # rest of this script, which YAML strips from every line of the
-            # block scalar equally, so EOF still lands in column 0 for the
-            # shell. Do not indent EOF deeper than the body.
-            cat > notes.md <<EOF
-          Build of commit \`$SHA\`.
-
-          **Platforms included:** $plats
-
-          | Build job | Result |
-          | --- | --- |
-          $status
-
-          Each release is tied to one commit. A platform that failed to build
-          (most often macOS, whose hosted pool reports capacity pressure) is
-          not published here; either re-run that job on this run and publish
-          again, or pick the newest earlier build that includes it. Verify
-          downloads against \`sha256sums.txt\`.
-          EOF
-          }
-
-          # Platforms present in this attempt, for the initial creation.
+          # Platforms present in this attempt.
           platforms=""
           for f in "${files[@]}"; do
             p="$(basename "$f" .zip)"
             p="${p#csgo_gc-}"
             if [ -z "$platforms" ]; then platforms="$p"; else platforms="$platforms, $p"; fi
           done
-          render_notes "$platforms"
 
           # Create once, then only add. The tag is derived from the commit, so
           # it can never point at a different tree than the one it was built
           # from, and re-running a leg publishes into the same release instead
           # of producing a second one.
+          #
+          # `--notes` is rendered above the generated notes, so the sponsor
+          # block ends up first and "What's Changed" follows it. A re-run of an
+          # existing release keeps the notes it was created with and only gains
+          # the missing assets.
           if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
             echo "Release $tag exists; adding any missing assets only."
           else
             gh release create "$tag" --repo "$REPO" \
               --target "$SHA" \
               --title "Build $SHORT — $platforms" \
-              --notes-file notes.md
+              --generate-notes \
+              --notes "$(cat "$GITHUB_WORKSPACE/.github/sponsor.txt")"
           fi
 
           # Never --clobber for a build artifact: one already published is what
@@ -686,27 +667,6 @@ jobs:
           # replaced; --clobber is required because the name already exists once
           # any earlier attempt published it.
           gh release upload "$tag" --repo "$REPO" sha256sums.txt --clobber
-
-          # Recompute from the assets the release now holds, not from this
-          # attempt's files, and rewrite both the title and the body so they
-          # match the contents after a backfill.
-          mapfile -t all_assets < <(gh release view "$tag" --repo "$REPO" \
-            --json assets --jq '.assets[].name')
-          platforms=""
-          for name in "${all_assets[@]}"; do
-            case "$name" in
-              *.zip)
-                p="${name%.zip}"
-                p="${p#csgo_gc-}"
-                if [ -z "$platforms" ]; then platforms="$p"; else platforms="$platforms, $p"; fi
-                ;;
-            esac
-          done
-          render_notes "$platforms"
-
-          gh release edit "$tag" --repo "$REPO" \
-            --title "Build $SHORT — $platforms" \
-            --notes-file notes.md
 
           # Only the current head of main may claim the "Latest" badge. A
           # backfill of an older commit must not drag the badge backwards, and

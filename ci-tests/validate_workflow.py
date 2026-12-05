@@ -159,13 +159,22 @@ check("behind|identical)" in publish_code,
       "an ancestor of main (status behind) is accepted as merged")
 check("is not on main" in publish_code,
       "an unmerged commit is rejected")
-# A backfill adds an asset to a release whose body was written by an earlier
-# pass, so the metadata has to be recomputed from the release's own assets and
-# rewritten. Without this the release keeps saying a platform is missing.
-check(publish_code.count("render_notes ") >= 2,
-      "release notes are rendered both before creating and after uploading")
-check("gh release edit \"$tag\"" in publish_code,
-      "the existing release's title and body are updated after a backfill")
+# Each publication is a new tag, so the notes are produced in one
+# `release create` rather than by editing a release afterwards. gh renders
+# --notes above the generated notes, which is the sponsor-then-changelog
+# layout, so both flags belong on that single call.
+check("--generate-notes" in publish_code,
+      "release notes are generated from the commits in this build")
+check("--notes " in publish_code or '--notes"' in publish_code,
+      "a sponsor block is prepended to the generated notes")
+check("notes.md" not in publish_code,
+      "the body is not assembled by hand")
+check("releases/generate-notes" not in publish_code,
+      "the notes API is not called separately")
+check("sponsor.txt" in publish_code,
+      "the sponsor text is read from the repository, not inlined")
+check((ROOT / ".github" / "sponsor.txt").is_file(),
+      "the sponsor text file exists")
 
 print("run scripts")
 out = ROOT / "ci-tests" / "scripts"

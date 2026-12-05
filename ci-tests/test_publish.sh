@@ -132,6 +132,9 @@ case "$*" in
     ;;
   "release create"*)
     mkdir -p "${STUB_STATE}/releases/$3/assets"
+    # Record the flags so tests can assert the notes are generated and the
+    # sponsor text is prepended in the same call.
+    printf '%s\n' "$*" > "${STUB_STATE}/releases/$3/create-call"
     ;;
   "release upload"*)
     tag="$3"; shift 3
@@ -261,6 +264,16 @@ eq "checksum lists three assets" "$(wc -l < "$(ASSETS $TAG_A)/sha256sums.txt" | 
 eq "head commit claims latest" "$(cat "$WORK/state/latest" 2>/dev/null)" "$TAG_A"
 eq "no release deleted" "$(grep -c 'release delete' "$WORK/state/calls" || true)" "0"
 eq "tag is commit-derived" "$(ls -1 "$WORK/state/releases")" "$TAG_A"
+# The release body is one create call: generated notes plus the sponsor block.
+create_call="$(cat "$WORK/state/releases/$TAG_A/create-call" 2>/dev/null)"
+case "$create_call" in
+  *--generate-notes*) pass "notes are generated on create" ;;
+  *) fail "notes are generated on create" ;;
+esac
+case "$create_call" in
+  *--notes*) pass "sponsor block is passed with the generated notes" ;;
+  *) fail "sponsor block is passed with the generated notes" ;;
+esac
 
 echo
 echo "scenario 2: macOS cancelled, Windows and Linux built"
@@ -285,21 +298,9 @@ eq "still exactly one release" "$(ls -1 "$WORK/state/releases" | wc -l | tr -d '
 file_yes "macOS added to the existing release" "$(ASSETS $TAG_B)/csgo_gc-macos-15.zip"
 eq "checksum now covers all three" "$(wc -l < "$(ASSETS $TAG_B)/sha256sums.txt" | tr -d ' ')" "3"
 file_yes "existing ubuntu asset untouched" "$(ASSETS $TAG_B)/csgo_gc-ubuntu-22.04.zip"
-# The first pass published a body saying macOS was missing. After the backfill
-# the metadata must describe all three, or the release lies about its contents.
-file_yes "notes rewritten after backfill" "$WORK/state/releases/$TAG_B/notes.md"
-# The order within the list follows whatever order the release returns its
-# assets in, so compare as a set rather than pinning a particular ordering.
-same_set() {
-  local got want
-  got="$(printf '%s\n' "$2" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | sort | tr '\n' ' ')"
-  want="$(printf '%s\n' "$3" | tr ',' '\n' | sed 's/^ *//; s/ *$//' | sort | tr '\n' ' ')"
-  if [ "$got" = "$want" ]; then pass "$1"; else fail "$1 (want [$want], got [$got])"; fi
-}
-title_plats="$(sed -n 's/^Build bbbbbbb — //p' "$WORK/state/releases/$TAG_B/title" 2>/dev/null)"
-same_set "title lists all three platforms" "$title_plats" "ubuntu-22.04, macos-15, windows-latest"
-body_plats="$(sed -n 's/^\*\*Platforms included:\*\* //p' "$WORK/state/releases/$TAG_B/notes.md" 2>/dev/null)"
-same_set "body lists all three platforms" "$body_plats" "ubuntu-22.04, macos-15, windows-latest"
+# A re-run adds only the asset. The release text stays as it was written when
+# the tag was created, so the notes are not regenerated on top of it.
+file_no "notes not rewritten by a backfill" "$WORK/state/releases/$TAG_B/notes.md"
 
 echo
 echo "scenario 4: every leg failed"
