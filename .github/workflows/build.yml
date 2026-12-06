@@ -501,6 +501,10 @@ jobs:
     needs: [build, gcmm-coordinator-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      # Empty when this run published nothing, so `promote` can skip.
+      published: ${{ steps.publish.outputs.published }}
     # Two publish runs for the same commit must not interleave, or they read
     # the same sha256sums.txt and each rewrites it, dropping the other's entry.
     # Grouping by the published commit serialises exactly the runs that touch
@@ -603,6 +607,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish release for this commit
+        id: publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -955,16 +960,58 @@ jobs:
             gh release edit "$tag" --repo "$REPO" --draft=false --latest=false
           fi
 
-          # Only the head of main may claim the badge, and only once it is visible.
-          head="$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')"
-          if [ "$SHA" = "$head" ]; then
-            gh release edit "$tag" --repo "$REPO" --latest
-          else
-            echo "Not marking $tag as latest: main is at $head."
-          fi
+          # The Latest badge is claimed by the `promote` job, not here: it is one
+          # decision about the repository rather than about this release, and
+          # deciding it here would let two commits race (see that job).
+          {
+            echo "tag=$tag"
+            echo "published=yes"
+          } >> "$GITHUB_OUTPUT"
 
           {
             echo
             echo "Published [$tag](${{ github.server_url }}/$REPO/releases/tag/$tag)"
             echo "with: $platforms"
           } >> "$GITHUB_STEP_SUMMARY"
+  promote:
+    # Only the head of main may hold the Latest badge, and that is a decision
+    # about the repository rather than about one release. Making it inside
+    # `publish` races: publisher A can read head=A, pause while main advances
+    # to B, and then make its older release Latest after B already promoted
+    # itself. `--latest` is an explicit selection, so the older one wins.
+    #
+    # The fix is a lock shared by every commit, held only around the read of
+    # main and the promotion. Platform builds and asset uploads stay
+    # per-commit and fully parallel; this job waits for its own publish and
+    # for whatever promotion is already running, nothing more.
+    if: ${{ always() && !cancelled()
+            && github.event_name != 'pull_request'
+            && needs.publish.result == 'success'
+            && needs.publish.outputs.published == 'yes' }}
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # One group for all commits, so the read of main and the promotion that
+    # follows it cannot interleave with another commit doing the same.
+    concurrency:
+      group: promote-latest
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Promote the head of main, if this is it
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.publish.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Read main while holding the lock, not before it: that is the whole
+          # point of serialising this step.
+          head="$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')"
+          if [ "$TAG" = "build-${head:0:7}" ]; then
+            gh release edit "$TAG" --repo "$REPO" --latest
+            echo "Marked $TAG as latest."
+          else
+            echo "Not marking $TAG as latest: main is at $head."
+          fi
