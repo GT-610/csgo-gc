@@ -159,6 +159,36 @@ Finalize must publish created inventory SOs before its success response, and a
 partial creation failure must remove unpublished items and clear the pending
 transaction.
 
+## Release Workflow
+
+Every commit merged to `main` is published as its own release tagged
+`build-<sha7>`, containing whichever platforms built successfully. Releases are
+append-only: a tag is created once and assets are added to it, never deleted or
+replaced.
+
+Publishing must not be gated on every platform succeeding. The macOS leg is
+periodically cancelled by the hosted runner pool for capacity reasons, which
+says nothing about the commit; requiring it withheld the Windows and Linux
+builds too. The `publish` job therefore runs on `always() && !cancelled()` and
+ships whatever produced an artifact.
+
+To add a platform that failed, re-run that job on the original run. If the run
+has expired, dispatch the workflow with the `sha` input; the commit must already
+be on `main`.
+
+One case needs a credential with `workflows: write`, which `GITHUB_TOKEN` can
+never hold: a commit whose target changes `.github/workflows` relative to `main`.
+GitHub checks that on the resolved target of the ref it is about to create, so it
+applies to creating the `build-<sha7>` tag *and* to publishing a draft.
+
+Create the tag by hand (`git tag build-<sha7> <sha> && git push origin <tag>`)
+and re-run. The tag needs no new ref, so assets upload normally. That does not
+make the release public by itself, though: if the draft's target still changes
+workflow files, `gh release edit --draft=false` is also refused, and the release
+stays a draft until a maintainer publishes it with a credential that holds the
+permission. A later re-run of an already published release is an ordinary asset
+upload. Do not add a PAT to CI for this.
+
 ## Documentation Repository
 
 The documentation site is maintained in the separate `csgo-gc-docs` repository

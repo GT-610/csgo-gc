@@ -5,10 +5,42 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  # Backfill entry point. The primary way to fill in a platform that failed is
+  # to re-run only that job on the original run, which this workflow supports
+  # without extra work (see the publish job). GitHub allows that for 30 days
+  # after the first run; past that, or once the run's artifacts have expired,
+  # dispatch this workflow with the commit you want to build and it publishes
+  # to the same build-<sha7> release. The publish job refuses any commit that is
+  # not already on main.
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: >-
+          Commit to build and publish; it must already be on main. Leave empty
+          to build the selected ref.
+        required: false
+        type: string
+
+# Pull requests cancel their own superseded runs, because only the newest
+# commit matters there. A push to main must never be lost: every merged commit
+# is supposed to keep its own release, and a cancelled run has no release.
+#
+# `cancel-in-progress: false` alone would not achieve that. With the default
+# `queue: single`, a group retains only one *pending* run, so with a shared
+# group, when A is running and B is pending, a third push C replaces B and B
+# never publishes. Giving each push its own group means nothing is cancelled or
+# replaced. (`queue: max` would retain up to 100 pending runs, but it cannot be
+# combined with `cancel-in-progress: true`, which the pull-request runs need.)
+# The serialisation the publish step actually needs is per release tag, not per
+# ref, so it lives on that job instead (see `concurrency` under `publish`).
+concurrency:
+  group: build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Least privilege for the whole workflow. The build jobs only read the
 # repository and upload artifacts; the publish job re-grants itself
-# contents: write below, which is the only job that needs it.
+# contents: write and actions: read below, which is the only job that needs
+# them.
 permissions:
   contents: read
 
@@ -18,16 +50,34 @@ jobs:
     timeout-minutes: 5
     steps:
     - uses: actions/checkout@v4
+      with:
+        # The tests gate publishing, so they must run against the commit that is
+        # published. On workflow_dispatch github.sha is the dispatched ref's tip
+        # (usually main), not the commit named by the `sha` input, so checking
+        # out the default ref would test a different tree than the build does:
+        # passing tests at main could release a backfilled commit whose own
+        # tests fail. Push and pull_request resolve to github.sha, as before.
+        ref: ${{ inputs.sha || github.sha }}
     - name: Test the GCMM coordinator
       run: python3 -m unittest discover -s examples/gcmm -p test_coordinator.py -v
 
   build:
     runs-on: ${{ matrix.os }}
 
+    # Hard ceiling per platform. A job without this inherits the 360 minute
+    # default, so a macOS leg that is queued and then silently stuck can hold
+    # the whole run, and therefore publish, for six hours. These values are
+    # roughly 4-6x the observed worst case, so they only fire on a real stall.
+    timeout-minutes: ${{ matrix.timeout }}
+
     env:
       SCCACHE_GHA_ENABLED: "true"
 
     strategy:
+      # Do not let one platform's failure cancel the others. Publish ships
+      # whichever platforms produced an artifact, so an ubuntu failure must not
+      # throw away the Windows and macOS legs that would otherwise ship.
+      fail-fast: false
       matrix:
         # The Linux job must not use the ubuntu-latest alias: that alias is
         # migrated gradually and silently changes the glibc the release
@@ -52,9 +102,22 @@ jobs:
             container_image: ubuntu@sha256:e0f80c829509ef4df9e76bd8944eb7b8ec25cbb379b112a7f9448b2c77a77c9b
             container_digest: sha256:e0f80c829509ef4df9e76bd8944eb7b8ec25cbb379b112a7f9448b2c77a77c9b
             platform: ubuntu-22.04
+            timeout: 60
+          # macOS is the least reliable leg: the hosted arm64 pool reports
+          # capacity pressure, so the job sometimes waits and is then cancelled
+          # with "not acquired by Runner", which is unrelated to this code.
+          # A shorter ceiling keeps that cost bounded.
+          - os: macos-15
+            timeout: 60
+          - os: windows-latest
+            timeout: 75
 
     steps:
     - uses: actions/checkout@v4
+      with:
+        # workflow_dispatch may target an older commit for backfilling a
+        # platform that failed. Push and pull_request resolve to github.sha.
+        ref: ${{ inputs.sha || github.sha }}
 
     # sccache only for the native builds. The Linux build runs in a container
     # with its own glibc, so a host-provided sccache/PATH cannot be used there.
@@ -405,38 +468,598 @@ jobs:
       with:
         name: artifact-${{ matrix.platform || matrix.os }}
         path: ${{ github.workspace }}/csgo_gc-${{ matrix.platform || matrix.os }}.zip
+        # A re-run of this job must be able to replace its own artifact from a
+        # previous attempt; without this, that attempt's stale zip would be
+        # kept and published. Names are still unique per platform per run.
+        overwrite: true
+        if-no-files-found: error
 
   publish:
-    if: github.event_name != 'pull_request'
+    # Publish whoever succeeded. This job runs even when a build leg failed or
+    # was cancelled, because the failure that motivated this design is
+    # environmental: the hosted macOS pool reports capacity pressure and the
+    # job is cancelled with "not acquired by Runner", which has nothing to do
+    # with the commit being released. Gating the release on all three platforms
+    # meant one flaky pool withheld Windows and Linux too (runs 46015998322,
+    # 47136820032).
+    #
+    # `always() && !cancelled()` is deliberate: `always()` is what lets the job
+    # run after a failed `needs` entry, and `!cancelled()` then excludes a
+    # manual cancellation, because a half-published release is worse than none
+    # and a cancelled run can simply be started again.
+    # `always()` is here only to look past the *platform* legs: a leg cancelled
+    # by the hosted pool's capacity pressure must not withhold the platforms
+    # that did build. It must not be read as "publish regardless of the tests".
+    # The coordinator tests are fast and deterministic (a few seconds, no
+    # network), so a failure there is a real defect in the merged tree and is
+    # kept as a gate. `!cancelled()` excludes a manual cancellation, because a
+    # half-published release is worse than none and a cancelled run can simply
+    # be started again.
+    if: ${{ always() && !cancelled()
+            && github.event_name != 'pull_request'
+            && needs.gcmm-coordinator-tests.result == 'success' }}
     needs: [build, gcmm-coordinator-tests]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+      # The full commit this release belongs to. `promote` compares it with the
+      # head of main: comparing the abbreviated tag would promote the wrong
+      # release if an older commit and main share their first seven characters.
+      sha: ${{ steps.target.outputs.sha }}
+      # Empty when this run published nothing, so `promote` can skip.
+      published: ${{ steps.publish.outputs.published }}
+    # Two publish runs for the same commit must not interleave, or they read
+    # the same sha256sums.txt and each rewrites it, dropping the other's entry.
+    # Grouping by the published commit serialises exactly the runs that touch
+    # one release, including a re-run and a dispatch of the same commit.
+    concurrency:
+      group: publish-${{ inputs.sha || github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: write
+      # Listing this run's own artifacts and job conclusions. Artifacts are
+      # read through the REST API rather than actions/download-artifact because
+      # that action fails hard when nothing matches, which is exactly the case
+      # this job must tolerate (every leg failed).
+      actions: read
     steps:
-      - uses: actions/download-artifact@v4
+      # The sponsor block and the workflow's own text live in the repository,
+      # so the publish job needs a checkout. Only those few files are fetched:
+      # the build outputs come from this run's artifacts, not from a build here.
+      - uses: actions/checkout@v4
         with:
-          path: artifacts
+          ref: ${{ inputs.sha || github.sha }}
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
 
-      - name: Create continuous release
+      - name: Resolve the published commit
+        id: target
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          SHA: ${{ github.sha }}
+          # On workflow_dispatch github.sha is the dispatched ref's tip, not the
+          # commit the caller asked for, so a backfill must resolve its own sha.
+          REQUESTED: ${{ inputs.sha }}
         run: |
-          TAG=continuous
-          files=( $(find artifacts -type f -name "*.zip") )
+          set -euo pipefail
 
-          # Only publish when the build produced at least one artifact.
-          if [ ${#files[@]} -gt 0 ]; then
-            gh release delete "$TAG" --cleanup-tag --repo "$REPO" --yes || true
-
-            # kludge to avoid the release being created as a draft...
-            sleep 10s
-
-            gh release create "$TAG" --repo "$REPO" \
-              --title "Continuous Build" \
-              --notes "$SHA" \
-              --target "$SHA"
-
-            gh release upload "$TAG" --repo "$REPO" "${files[@]}" --clobber
+          # workflow_dispatch can run on any branch, but releases are cut only
+          # from main. Without this guard someone could dispatch a feature
+          # branch and publish an unreviewed build as build-<sha7>. The commit
+          # must also be reachable from main, so a backfill cannot publish a
+          # commit that was never merged.
+          if [ -n "${REQUESTED:-}" ]; then
+            sha="$(gh api "repos/$REPO/commits/$REQUESTED" --jq .sha)"
+          else
+            sha="${{ github.sha }}"
           fi
+
+          # The status is relative to the first side of the triple-dot range,
+          # i.e. compare/main...<sha>: "behind" means <sha> is an ancestor of
+          # main (already merged, the normal case for a backfill), "identical"
+          # means it is main itself. "ahead" would mean <sha> carries commits
+          # main does not have, and "diverged" a branch both ahead and behind;
+          # both are unmerged work and must not be published.
+          merged="$(
+            gh api "repos/$REPO/compare/main...$sha" --jq '.status' 2>/dev/null || echo unknown
+          )"
+          case "$merged" in
+            behind|identical) ;;
+            *)
+              echo "::error::$sha is not on main (compare status: $merged); refusing to publish."
+              exit 1
+              ;;
+          esac
+
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Download artifacts of this run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+
+          # The artifact list is the authority on what shipped, not the matrix.
+          # Actions keeps the artifacts of attempts that were not re-run, so
+          # after "Re-run failed jobs" (which is how a failed platform is
+          # normally backfilled) this sees the previously successful platforms
+          # plus the rebuilt one.
+          gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --paginate \
+            --jq '.artifacts[] | select(.expired | not) | .name' > artifact-names.txt
+          cat artifact-names.txt
+
+          if [ -s artifact-names.txt ]; then
+            # One directory per artifact; the zip names are still unique.
+            gh run download "$RUN_ID" --repo "$REPO" \
+              --pattern 'artifact-*' --dir artifacts
+          fi
+
+          # Record the outcome for the next step and for anyone reading the run.
+          {
+            echo "### Build results for ${{ steps.target.outputs.short }}"
+            echo
+            echo "| Job | Result |"
+            echo "| --- | --- |"
+            gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" --paginate \
+              --jq '.jobs[] | "| \(.name) | \(.conclusion // .status) |"'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish release for this commit
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          SHA: ${{ steps.target.outputs.sha }}
+          SHORT: ${{ steps.target.outputs.short }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t files < <(find artifacts -type f -name '*.zip' | sort)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No build produced a zip; nothing to publish."
+            echo "Nothing published: no platform produced an artifact." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          tag="build-$SHORT"
+
+          platforms=""
+          for f in "${files[@]}"; do
+            p="$(basename "$f" .zip)"
+            p="${p#csgo_gc-}"
+            if [ -z "$platforms" ]; then platforms="$p"; else platforms="$platforms, $p"; fi
+          done
+
+          # ---- release state, read once -----------------------------------------------
+          # A draft has no git tag until it is published, so "is there a release" and "is
+          # there a tag" are different questions and both are needed below. This answer
+          # decides whether the release gets published at all, so a lookup that does not
+          # answer stops the step instead of being read as "not a draft".
+          rel_json=""
+          if ! rel_json="$(gh release view "$tag" --repo "$REPO" \
+            --json isDraft,targetCommitish 2>&1)"; then
+            case "$rel_json" in
+              *"release not found"*|*"HTTP 404"*) rel_json="" ;;
+              *)
+                echo "::error::Could not read the state of $tag:"
+                echo "$rel_json"
+                echo "Refusing to continue without knowing whether it is a draft."
+                exit 1
+                ;;
+            esac
+          fi
+
+          release_is_draft=no
+          release_target=""
+          if [ -n "$rel_json" ]; then
+            case "$rel_json" in
+              *'"isDraft":true'*) release_is_draft=yes ;;
+            esac
+            release_target="$(printf '%s' "$rel_json" \
+              | sed -n 's/.*"targetCommitish":"\([^"]*\)".*/\1/p')"
+          fi
+
+          # ---- tag --------------------------------------------------------------------
+          # Only the API's own "no commit found" answer counts as absence. Any other
+          # failure would skip the comparison below, and `target_commitish` is ignored
+          # when the tag exists, so a mismatching tag would receive these assets. A 404
+          # means the repository is not visible, which says nothing about the tag.
+          tag_sha=""
+          if tag_out="$(gh api "repos/$REPO/commits/$tag" --jq .sha 2>&1)"; then
+            case "$tag_out" in
+              *[!0-9a-f]*|"") ;;
+              *)
+                if [ ${#tag_out} -eq 40 ]; then
+                  tag_sha="$tag_out"
+                fi
+                ;;
+            esac
+            if [ -z "$tag_sha" ]; then
+              echo "::error::Resolving $tag did not yield a commit sha:"
+              echo "$tag_out"
+              echo "Refusing to publish without knowing what the tag points at."
+              exit 1
+            fi
+          else
+            case "$tag_out" in
+              *"No commit found for SHA"*) ;;
+              *)
+                echo "::error::Could not determine whether $tag exists:"
+                echo "$tag_out"
+                echo "Refusing to publish: treating this as an absent tag could attach"
+                echo "the assets to a tag owned by another commit."
+                exit 1
+                ;;
+            esac
+          fi
+
+          if [ -n "$tag_sha" ] && [ "$tag_sha" != "$SHA" ]; then
+            echo "::error::$tag already exists but points at $tag_sha, not $SHA."
+            echo "Publishing would attach this build's assets to another commit's release."
+            echo "Delete or rename that tag, then re-run this job."
+            exit 1
+          fi
+
+          # A draft with no tag yet is an interrupted publication. It is published into
+          # the commit it was created at, so a different target is another commit that
+          # merely shares the seven-character prefix.
+          if [ -z "$tag_sha" ] && [ "$release_is_draft" = yes ] \
+            && [ -n "$release_target" ] && [ "$release_target" != "$SHA" ]; then
+            echo "::error::Draft $tag targets $release_target, not $SHA."
+            echo "Publishing it would create the tag at that commit and attach this"
+            echo "build's assets to it. Delete the draft, then re-run."
+            exit 1
+          fi
+
+          # ---- workflows permission ---------------------------------------------------
+          # Creating a tag, or publishing a draft, whose target changes
+          # .github/workflows relative to the default branch needs the `workflows`
+          # permission, which GITHUB_TOKEN can never hold. Both create a ref, so both are
+          # gated; a plain asset upload to a tag that already exists is not.
+          if [ -z "$tag_sha" ]; then
+            wf_pages=""
+            # `filename` is the destination of a rename, so a workflow moved out
+            # of .github/workflows would count as zero. `previous_filename`
+            # covers the other side; a file still counts once, because this is a
+            # set membership test and `| length` counts matching entries.
+            if ! wf_pages="$(gh api "repos/$REPO/compare/$SHA...main" --paginate \
+              --jq '[.files[]? | select((.filename | startswith(".github/workflows/"))
+                    or (.previous_filename // "" | startswith(".github/workflows/")))] | length')"; then
+              echo "::error::Could not compare $SHA with main; refusing to decide whether"
+              echo "this commit's workflows still match."
+              exit 1
+            fi
+            # One count per page, so two pages with no changes yields "0\n0".
+            wf_changed="$(printf '%s\n' "$wf_pages" | awk '{ n += $1 } END { print n + 0 }')"
+            if [ "${wf_changed:-0}" != "0" ]; then
+              if [ "$release_is_draft" = yes ]; then
+                echo "::error::Cannot publish the draft $tag: this commit's workflow files"
+                echo "differ from main ($wf_changed path(s)). Publishing a draft resolves"
+                echo "its target commit, so update-release applies the same workflows"
+                echo "permission as creating the tag, which GITHUB_TOKEN cannot hold."
+                echo "A re-run hits the same wall."
+                echo
+                echo "With a credential that can write .github/workflows, after checking"
+                echo "the assets and regenerating sha256sums.txt:"
+                echo "  gh release edit $tag --repo $REPO --draft=false --latest=false"
+              else
+                echo "::error::Cannot create the tag $tag: this commit's workflow files"
+                echo "differ from main ($wf_changed path(s)), and creating a ref that"
+                echo "changes .github/workflows needs the workflows permission, which"
+                echo "GITHUB_TOKEN cannot hold."
+                echo
+                echo "A re-run cannot recover this: GitHub re-runs a job with the commit"
+                echo "and workflow file the run was created with, so the same guard fails."
+                echo "With a credential that can write .github/workflows:"
+                echo "  git tag $tag $SHA && git push origin $tag    # then re-run"
+                echo "A tag that already exists needs no new ref, so the rest of this job"
+                echo "then proceeds normally."
+              fi
+              exit 1
+            fi
+          fi
+
+          # ---- create as a draft ------------------------------------------------------
+          # Draft, so a failed upload leaves an invisible release rather than a public
+          # empty one. `gh release view` finds drafts, so a re-run finishes the same one.
+          if [ -z "$rel_json" ]; then
+            gh release create "$tag" --repo "$REPO" \
+              --target "$SHA" \
+              --title "Build $SHORT — $platforms" \
+              --generate-notes \
+              --notes "$(cat "${GITHUB_WORKSPACE:-.}/.github/sponsor.txt")" \
+              --latest=false \
+              --draft
+            release_is_draft=yes
+          fi
+
+          # ---- assets -----------------------------------------------------------------
+          # One listing serves both the completeness check and the checksum set.
+          asset_rows=""
+          if ! asset_rows="$(gh release view "$tag" --repo "$REPO" \
+            --json assets --jq '.assets[] | "\(.name) \(.size) \(.state)"')"; then
+            echo "::error::Could not list the assets of $tag; refusing to guess which of"
+            echo "them are already published."
+            exit 1
+          fi
+
+          declare -A present=()   # every attached asset, name -> size
+          declare -A usable=()    # 1 when uploaded and non-empty
+          while read -r name size state; do
+            [ -n "$name" ] || continue
+            present["$name"]="$size"
+            if [ "$state" = uploaded ] && [ "${size:-0}" -gt 0 ]; then
+              usable["$name"]=1
+            fi
+          done < <(printf '%s\n' "$asset_rows")
+
+          # A same-named asset is not necessarily a finished one: a failed upload can
+          # leave an empty file, and skipping it would publish a checksum for a broken
+          # archive. Every retained zip is checked, including platforms this attempt did
+          # not rebuild. Sizes are deliberately not compared with the local file — a
+          # rebuild legitimately differs, and replacing a published asset would
+          # invalidate the hash someone already downloaded.
+          replace=()
+          for name in "${!present[@]}"; do
+            case "$name" in *.zip) ;; *) continue ;; esac
+            if [ -n "${usable[$name]:-}" ]; then
+              continue
+            fi
+            local_f=""
+            for f in "${files[@]}"; do
+              if [ "$(basename "$f")" = "$name" ]; then local_f="$f"; fi
+            done
+            if [ -z "$local_f" ]; then
+              echo "::error::Published asset $name is incomplete (size ${present[$name]:-0})"
+              echo "and this attempt did not rebuild it. Re-run the leg that produces it."
+              exit 1
+            fi
+            echo "Asset $name is incomplete; replacing it."
+            replace+=("$name")
+          done
+
+          upload=()
+          for f in "${files[@]}"; do
+            base="$(basename "$f")"
+            if [ -n "${usable[$base]:-}" ]; then
+              echo "Asset $base already present and complete; keeping it."
+            else
+              upload+=("$f")
+            fi
+          done
+
+          # ---- checksums: read the old manifest before touching the release ----
+          # A backfill into a published release makes each uploaded zip public
+          # immediately. Reading the old manifest after that would mean a failed
+          # download leaves a public zip that the existing manifest does not
+          # list, so this has to happen first, while nothing has changed yet.
+          prior=""
+          if [ -n "${present[sha256sums.txt]:-}" ]; then
+            mkdir -p prior
+            if ! gh release download "$tag" --repo "$REPO" \
+              --pattern 'sha256sums.txt' --dir prior >/dev/null 2>&1 \
+              || [ ! -f prior/sha256sums.txt ]; then
+              echo "::error::The release has a sha256sums.txt that could not be downloaded."
+              echo "Refusing to replace it, because the replacement would lose the entries"
+              echo "for platforms this attempt did not build."
+              exit 1
+            fi
+            prior="$(cat prior/sha256sums.txt)"
+          fi
+
+          # Deleting first frees the name: --clobber is never used for a build
+          # artifact. One call per asset, because delete-asset takes one name.
+          for name in "${replace[@]}"; do
+            gh release delete-asset "$tag" "$name" --repo "$REPO" --yes
+          done
+          if [ ${#upload[@]} -gt 0 ]; then
+            gh release upload "$tag" --repo "$REPO" "${upload[@]}"
+          fi
+
+          # ---- checksums: write the new manifest ------------------------------
+          # It describes what the release now holds: a zip uploaded now is hashed
+          # from the local file, a retained one keeps its recorded hash, because a
+          # rebuild is not the file people download.
+
+          declare -A just_uploaded=()
+          for f in "${upload[@]}"; do
+            just_uploaded["$(basename "$f")"]=1
+          done
+
+          # The set the release holds now: what was there before the uploads,
+          # what this attempt uploaded, and anything attached in between. That
+          # last case is why the release is listed again rather than assumed to
+          # be "present + upload": someone can add a zip while this runs, and a
+          # manifest that omitted it would be wrong until the next run.
+          declare -A live=()
+          for name in "${!present[@]}"; do
+            case "$name" in *.zip) live["$name"]=1 ;; esac
+          done
+          for name in "${!just_uploaded[@]}"; do live["$name"]=1; done
+          after_rows=""
+          if after_rows="$(gh release view "$tag" --repo "$REPO" \
+            --json assets --jq '.assets[].name | select(endswith(".zip"))')"; then
+            while read -r name; do
+              [ -n "$name" ] && live["$name"]=1
+            done < <(printf '%s\n' "$after_rows")
+          else
+            echo "::warning::could not re-list $tag; the checksum file may not"
+            echo "cover a zip attached during this run"
+          fi
+
+          if [ ${#live[@]} -eq 0 ]; then
+            echo "::error::$tag reports no zip assets, which cannot be right after an"
+            echo "upload; refusing to write an empty sha256sums.txt."
+            exit 1
+          fi
+
+          : > sha256sums.txt
+          for name in "${!live[@]}"; do
+            if [ -n "${just_uploaded[$name]:-}" ]; then
+              local_f=""
+              for f in "${files[@]}"; do
+                if [ "$(basename "$f")" = "$name" ]; then local_f="$f"; fi
+              done
+              digest=""
+              if [ -n "$local_f" ]; then
+                digest="$(sha256sum "$local_f" 2>/dev/null | cut -d' ' -f1 || true)"
+              fi
+              # A failed `sha256sum` must not write a line with no digest: that
+              # line would look like a usable entry to the next run, which keeps
+              # any non-UNKNOWN prior line as-is.
+              if [ -n "$digest" ]; then
+                printf '%s  %s\n' "$digest" "$name" >> sha256sums.txt
+              else
+                printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
+                echo "::warning::could not hash $name; recording it as UNKNOWN"
+              fi
+              continue
+            fi
+
+            line="$(printf '%s\n' "$prior" | grep -F " $name" | head -n 1 || true)"
+            # An entry without a digest is as useless as UNKNOWN.
+            case "$line" in
+              UNKNOWN*|" "*|"") line="" ;;
+            esac
+            if [ -n "$line" ]; then
+              printf '%s\n' "$line" >> sha256sums.txt
+              continue
+            fi
+
+            # No usable hash on record. The published file itself is the only reliable
+            # source, so download and hash that: it fills in an UNKNOWN entry and cannot
+            # disagree with the download.
+            mkdir -p retained
+            hash=""
+            if gh release download "$tag" --repo "$REPO" --pattern "$name" --dir retained \
+              >/dev/null 2>&1 && [ -f "retained/$name" ]; then
+              hash="$(sha256sum "retained/$name" | cut -d' ' -f1)"
+            fi
+            if [ -n "$hash" ]; then
+              printf '%s  %s\n' "$hash" "$name" >> sha256sums.txt
+              echo "hashed the published $name; the entry is now recorded"
+            else
+              printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
+              echo "::warning::could not determine the checksum of $name; it stays UNKNOWN"
+            fi
+          done
+
+          sort -k2 sha256sums.txt -o sha256sums.txt
+          gh release upload "$tag" --repo "$REPO" sha256sums.txt --clobber
+
+          # ---- publish, then badge ----------------------------------------------------
+          # Only a real draft: `gh release edit` sends a PATCH even when nothing changes,
+          # and update-release applies the workflows permission to the release's target,
+          # so a no-op PATCH could fail a healthy re-run. --latest=false is required
+          # because publishing applies make_latest=true by default, and the promotion
+          # below could not undo it.
+          if [ "$release_is_draft" = yes ]; then
+            gh release edit "$tag" --repo "$REPO" --draft=false --latest=false
+          fi
+
+          # The Latest badge is claimed by the `promote` job, not here: it is one
+          # decision about the repository rather than about this release, and
+          # deciding it here would let two commits race (see that job).
+          {
+            echo "tag=$tag"
+            echo "published=yes"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo
+            echo "Published [$tag](${{ github.server_url }}/$REPO/releases/tag/$tag)"
+            echo "with: $platforms"
+          } >> "$GITHUB_STEP_SUMMARY"
+  promote:
+    # The invariant is "the release for the head of main holds the Latest
+    # badge", and that is a decision about the repository rather than about one
+    # release. Making it inside `publish` races: publisher A can read head=A,
+    # pause while main advances to B, and then make its older release Latest
+    # after B already promoted itself. `--latest` is an explicit selection, so
+    # the older one wins.
+    #
+    # The fix is a lock shared by every commit, held only around the read of
+    # main and the promotion. Platform builds and asset uploads stay
+    # per-commit and fully parallel; this job waits for its own publish and
+    # for whatever promotion is already running, nothing more.
+    if: ${{ always() && !cancelled()
+            && github.event_name != 'pull_request'
+            && needs.publish.result == 'success'
+            && needs.publish.outputs.published == 'yes' }}
+    needs: [publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # One group for all commits, so the read of main and the promotion that
+    # follows it cannot interleave with another commit doing the same.
+    #
+    # `queue: max` would keep a dropped promotion from being lost, but it is
+    # gated behind the `actions-nga` Actions version and is not accepted by the
+    # workflow schema everywhere, so it is deliberately not used. The step
+    # instead promotes the head's release rather than its own, which makes it
+    # idempotent: any run that survives the single pending slot repairs the
+    # badge even if the head's own promotion was the one that got dropped.
+    concurrency:
+      group: promote-latest
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Give the Latest badge to the head of main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.publish.outputs.tag }}
+          SHA: ${{ needs.publish.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SHA" ]; then
+            echo "::error::No commit sha reached this job; refusing to guess."
+            exit 1
+          fi
+
+          # Read main while holding the lock, not before it: that is the whole
+          # point of serialising this step.
+          head="$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')"
+          head_tag="build-${head:0:7}"
+          if [ "$SHA" = "$head" ]; then
+            echo "This run published $TAG, which is the head of main."
+          else
+            echo "This run published $TAG; main is at $head, so the badge belongs"
+            echo "to $head_tag. Promoting that one instead."
+          fi
+
+          # Resolve the tag to a commit instead of trusting the name: a draft has
+          # no tag yet, so a successful lookup already proves the release is
+          # published, and a mismatch proves an older commit owns the same
+          # seven-character prefix. Both cases mean "leave the badge alone".
+          tag_sha=""
+          if tag_out="$(gh api "repos/$REPO/commits/$head_tag" --jq .sha 2>&1)"; then
+            tag_sha="$tag_out"
+          else
+            case "$tag_out" in
+              *"No commit found for SHA"*)
+                echo "$head_tag does not exist yet; its own publish will promote it."
+                exit 0
+                ;;
+              *)
+                echo "::error::Could not resolve $head_tag:"
+                echo "$tag_out"
+                exit 1
+                ;;
+            esac
+          fi
+          if [ "$tag_sha" != "$head" ]; then
+            echo "::warning::$head_tag points at $tag_sha, not at $head; the badge"
+            echo "is left alone rather than given to another commit's release."
+            exit 0
+          fi
+
+          gh release edit "$head_tag" --repo "$REPO" --latest
+          echo "Marked $head_tag as latest."

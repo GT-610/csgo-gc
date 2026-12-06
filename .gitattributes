@@ -1,0 +1,7 @@
+# Shell scripts must keep LF endings: a CRLF bash script fails with
+# "bad interpreter" or "\r: command not found" when run on Linux or in MSYS2.
+*.sh text eol=lf
+
+# The release body is pasted verbatim into GitHub releases, so keep it LF
+# rather than letting a CRLF checkout put stray carriage returns in the text.
+.github/sponsor.txt text eol=lf
