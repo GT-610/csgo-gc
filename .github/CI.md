@@ -144,32 +144,45 @@ for such a commit:
    gh release view build-<sha7> --repo GT-610/csgo-gc --json isDraft,assets
    ```
 
-   Every expected platform must be present, `uploaded`, and non-zero. Replace
-   anything else rather than publishing around it — a zero-byte ZIP satisfies
-   "the asset exists" but is unusable:
+   Every ZIP that is *present* must be `uploaded` and non-zero; replace
+   anything else rather than publishing around it, because a zero-byte ZIP
+   satisfies "the asset exists" but is unusable. A platform that never built is
+   a different matter: a release is allowed to ship only the platforms that
+   succeeded, so a missing ZIP does not block publication, only a broken one
+   does.
 
    ```sh
    gh release delete-asset build-<sha7> <broken.zip> --repo GT-610/csgo-gc --yes
    gh release upload build-<sha7> <path/to/that.zip> --repo GT-610/csgo-gc
    ```
 
-   Then regenerate the checksum file so it covers every ZIP actually in the
-   release, and only then publish:
+   Then regenerate the checksum file from what the release actually holds, and
+   only then publish. Download into a fresh directory, or an unrelated ZIP left
+   there would be hashed and listed without being in the release:
 
    ```sh
-   gh release download build-<sha7> --repo GT-610/csgo-gc --dir rel
-   (cd rel && sha256sum *.zip) > sha256sums.txt
-   gh release upload build-<sha7> sha256sums.txt --repo GT-610/csgo-gc --clobber
+   set -e
+   rel="$(mktemp -d)"
+   gh release download build-<sha7> --repo GT-610/csgo-gc --dir "$rel"
+   (cd "$rel" && sha256sum *.zip) > "$rel/sha256sums.txt"
+   gh release upload build-<sha7> "$rel/sha256sums.txt" --repo GT-610/csgo-gc --clobber
    gh release edit build-<sha7> --repo GT-610/csgo-gc --draft=false --latest=false
    ```
+
+   `set -e` matters: without it a failed download or `sha256sum` would carry on
+   and upload an empty or partial checksum file, then publish the draft.
 
    Skipping the checksum step would publish new ZIPs with no coverage in
    `sha256sums.txt`, or with none at all. `--latest=false` matters for the same
    reason the workflow passes it: publishing applies `make_latest` by default,
    so an older draft would otherwise take the Latest badge.
 
-   Re-running the publish job is preferable when it is available: it does all
-   of the above from the release's real contents, including the checksum file.
+   Re-running the publish job is preferable when it is available *and the
+   guard permits it*: it does all of the above from the release's real
+   contents, including the checksum file. The guard refuses when this commit's
+   workflow files differ from `main`, which is exactly the case this section is
+   about — so for such a commit the manual procedure above is the only route,
+   not a fallback.
 
    Once the draft is published the tag exists, and later re-runs of that commit
    are ordinary asset additions.
