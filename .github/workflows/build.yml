@@ -503,6 +503,10 @@ jobs:
     timeout-minutes: 15
     outputs:
       tag: ${{ steps.publish.outputs.tag }}
+      # The full commit this release belongs to. `promote` compares it with the
+      # head of main: comparing the abbreviated tag would promote the wrong
+      # release if an older commit and main share their first seven characters.
+      sha: ${{ steps.target.outputs.sha }}
       # Empty when this run published nothing, so `promote` can skip.
       published: ${{ steps.publish.outputs.published }}
     # Two publish runs for the same commit must not interleave, or they read
@@ -974,11 +978,12 @@ jobs:
             echo "with: $platforms"
           } >> "$GITHUB_STEP_SUMMARY"
   promote:
-    # Only the head of main may hold the Latest badge, and that is a decision
-    # about the repository rather than about one release. Making it inside
-    # `publish` races: publisher A can read head=A, pause while main advances
-    # to B, and then make its older release Latest after B already promoted
-    # itself. `--latest` is an explicit selection, so the older one wins.
+    # The invariant is "the release for the head of main holds the Latest
+    # badge", and that is a decision about the repository rather than about one
+    # release. Making it inside `publish` races: publisher A can read head=A,
+    # pause while main advances to B, and then make its older release Latest
+    # after B already promoted itself. `--latest` is an explicit selection, so
+    # the older one wins.
     #
     # The fix is a lock shared by every commit, held only around the read of
     # main and the promotion. Platform builds and asset uploads stay
@@ -993,25 +998,68 @@ jobs:
     timeout-minutes: 5
     # One group for all commits, so the read of main and the promotion that
     # follows it cannot interleave with another commit doing the same.
+    #
+    # `queue: max` would keep a dropped promotion from being lost, but it is
+    # gated behind the `actions-nga` Actions version and is not accepted by the
+    # workflow schema everywhere, so it is deliberately not used. The step
+    # instead promotes the head's release rather than its own, which makes it
+    # idempotent: any run that survives the single pending slot repairs the
+    # badge even if the head's own promotion was the one that got dropped.
     concurrency:
       group: promote-latest
       cancel-in-progress: false
     permissions:
       contents: write
     steps:
-      - name: Promote the head of main, if this is it
+      - name: Give the Latest badge to the head of main
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ needs.publish.outputs.tag }}
+          SHA: ${{ needs.publish.outputs.sha }}
         run: |
           set -euo pipefail
+          if [ -z "$SHA" ]; then
+            echo "::error::No commit sha reached this job; refusing to guess."
+            exit 1
+          fi
+
           # Read main while holding the lock, not before it: that is the whole
           # point of serialising this step.
           head="$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')"
-          if [ "$TAG" = "build-${head:0:7}" ]; then
-            gh release edit "$TAG" --repo "$REPO" --latest
-            echo "Marked $TAG as latest."
+          head_tag="build-${head:0:7}"
+          if [ "$SHA" = "$head" ]; then
+            echo "This run published $TAG, which is the head of main."
           else
-            echo "Not marking $TAG as latest: main is at $head."
+            echo "This run published $TAG; main is at $head, so the badge belongs"
+            echo "to $head_tag. Promoting that one instead."
           fi
+
+          # Resolve the tag to a commit instead of trusting the name: a draft has
+          # no tag yet, so a successful lookup already proves the release is
+          # published, and a mismatch proves an older commit owns the same
+          # seven-character prefix. Both cases mean "leave the badge alone".
+          tag_sha=""
+          if tag_out="$(gh api "repos/$REPO/commits/$head_tag" --jq .sha 2>&1)"; then
+            tag_sha="$tag_out"
+          else
+            case "$tag_out" in
+              *"No commit found for SHA"*)
+                echo "$head_tag does not exist yet; its own publish will promote it."
+                exit 0
+                ;;
+              *)
+                echo "::error::Could not resolve $head_tag:"
+                echo "$tag_out"
+                exit 1
+                ;;
+            esac
+          fi
+          if [ "$tag_sha" != "$head" ]; then
+            echo "::warning::$head_tag points at $tag_sha, not at $head; the badge"
+            echo "is left alone rather than given to another commit's release."
+            exit 0
+          fi
+
+          gh release edit "$head_tag" --repo "$REPO" --latest
+          echo "Marked $head_tag as latest."
