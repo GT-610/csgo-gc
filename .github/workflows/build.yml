@@ -621,7 +621,6 @@ jobs:
 
           tag="build-$SHORT"
 
-          # Platforms present in this attempt.
           platforms=""
           for f in "${files[@]}"; do
             p="$(basename "$f" .zip)"
@@ -629,81 +628,16 @@ jobs:
             if [ -z "$platforms" ]; then platforms="$p"; else platforms="$platforms, $p"; fi
           done
 
-          # Read the existing checksum file first: entries for assets this
-          # attempt did not build are reused below. A download failure must
-          # stop the step, or the rewrite would drop those entries.
-          mkdir -p prior
-          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
-            # Checked, not assigned blindly: under `set -e` an unchecked
-            # failure aborts with no message.
-            has_sums=""
-            if ! has_sums="$(gh release view "$tag" --repo "$REPO" \
-              --json assets --jq '[.assets[].name | select(. == "sha256sums.txt")] | length')"; then
-              echo "::error::Could not list the assets of $tag; refusing to replace"
-              echo "sha256sums.txt without knowing whether one is already published."
-              exit 1
-            fi
-            if [ "${has_sums:-0}" != "0" ]; then
-              # A failed download must stop the step before anything is
-              # replaced, because the replacement would then be missing the
-              # entries for platforms this attempt did not build. The two
-              # conditions are combined with `&&` inside the success branch
-              # rather than written as `if ! gh ... || [ ! -f ... ]`: that
-              # reads as "either the download failed or the file is missing",
-              # which is the same thing here, but it hides which one happened
-              # and makes the intent harder to see.
-              dl_ok=no
-              if gh release download "$tag" --repo "$REPO" \
-                --pattern 'sha256sums.txt' --dir prior >/dev/null 2>&1 \
-                && [ -f prior/sha256sums.txt ]; then
-                dl_ok=yes
-              fi
-              if [ "$dl_ok" = no ]; then
-                echo "::error::The release has a sha256sums.txt but it could not be"
-                echo "downloaded. Refusing to replace it, because the replacement"
-                echo "would be missing this attempt's platforms' siblings. Re-run"
-                echo "the job, or restore the file by hand first."
-                exit 1
-              fi
-            fi
-          fi
-
-          # Create once, then only add: the tag is derived from the commit, so
-          # re-running a leg publishes into the same release.
-          #
-          # `--notes` renders above the generated notes (sponsor block first).
-          # `--latest=false` is essential: a new release claims Latest by
-          # default and the guarded promotion below could not undo it.
-          #
-          # Creating a tag that changes .github/workflows needs the `workflows`
-          # permission, which GITHUB_TOKEN cannot hold; only *creating* a ref is
-          # affected. Check first so the failure names the cause.
-          #
-          # The commits endpoint also resolves annotated tags to their commit.
-          # The target is compared, not merely found: build-<sha7> is short
-          # enough that another commit could share the prefix.
-          # Whether a release already exists has to be known before the tag
-          # guard, because the two are not the same question. A release is
-          # created as a draft and the git tag only materialises when it is
-          # published, so an incomplete publication leaves a draft with no tag.
-          # Treating that as "first publication" would send the re-run through
-          # the tag guard, which can refuse it for a workflow-changing commit
-          # and strand the draft. Check the release first and remember it.
-          release_exists=no
-          release_is_draft=no
-          release_target=""
-          draft_pending=no
-          # Checked, not probed: an indeterminate answer here decides whether
-          # the release gets published at all, so a transient failure must stop
-          # the step rather than quietly leave a draft invisible.
+          # ---- release state, read once -----------------------------------------------
+          # A draft has no git tag until it is published, so "is there a release" and "is
+          # there a tag" are different questions and both are needed below. This answer
+          # decides whether the release gets published at all, so a lookup that does not
+          # answer stops the step instead of being read as "not a draft".
           rel_json=""
           if ! rel_json="$(gh release view "$tag" --repo "$REPO" \
             --json isDraft,targetCommitish 2>&1)"; then
             case "$rel_json" in
-              *"release not found"*|*"HTTP 404"*)
-                # No release yet: the normal first publication.
-                rel_json=""
-                ;;
+              *"release not found"*|*"HTTP 404"*) rel_json="" ;;
               *)
                 echo "::error::Could not read the state of $tag:"
                 echo "$rel_json"
@@ -712,29 +646,22 @@ jobs:
                 ;;
             esac
           fi
+
+          release_is_draft=no
+          release_target=""
           if [ -n "$rel_json" ]; then
-            release_exists=yes
             case "$rel_json" in
               *'"isDraft":true'*) release_is_draft=yes ;;
             esac
-            # The draft keeps the target it was created with, and publishing it
-            # creates the tag at that commit. A draft is only this run's to
-            # finish when the targets agree; otherwise this build's assets
-            # would be published under another commit's tag.
             release_target="$(printf '%s' "$rel_json" \
               | sed -n 's/.*"targetCommitish":"\([^"]*\)".*/\1/p')"
           fi
 
-          tag_exists=no
-          tag_sha=""
-          # Only a confirmed "no such ref" answer counts as absence: any other
-          # failure would skip the target comparison, and `target_commitish` is
-          # ignored when the tag exists, so a mismatching tag would receive
-          # these assets. An absent ref answers 422 "No commit found for SHA";
-          # a 404 means the repository is not visible and proves nothing.
-          #
-          # stderr is captured to match the message, so a zero exit is validated
-          # rather than trusted: only a 40-character hex sha is an answer.
+          # ---- tag --------------------------------------------------------------------
+          # Only the API's own "no commit found" answer counts as absence. Any other
+          # failure would skip the comparison below, and `target_commitish` is ignored
+          # when the tag exists, so a mismatching tag would receive these assets. A 404
+          # means the repository is not visible, which says nothing about the tag.
           tag_sha=""
           if tag_out="$(gh api "repos/$REPO/commits/$tag" --jq .sha 2>&1)"; then
             case "$tag_out" in
@@ -742,11 +669,10 @@ jobs:
               *)
                 if [ ${#tag_out} -eq 40 ]; then
                   tag_sha="$tag_out"
-                  tag_exists=yes
                 fi
                 ;;
             esac
-            if [ "$tag_exists" != yes ]; then
+            if [ -z "$tag_sha" ]; then
               echo "::error::Resolving $tag did not yield a commit sha:"
               echo "$tag_out"
               echo "Refusing to publish without knowing what the tag points at."
@@ -754,100 +680,82 @@ jobs:
             fi
           else
             case "$tag_out" in
-              *"No commit found for SHA"*)
-                # Confirmed absent: the normal first publication.
-                tag_exists=no
-                ;;
+              *"No commit found for SHA"*) ;;
               *)
                 echo "::error::Could not determine whether $tag exists:"
                 echo "$tag_out"
-                echo "Refusing to publish: treating this as an absent tag could"
-                echo "attach the assets to a tag owned by another commit."
+                echo "Refusing to publish: treating this as an absent tag could attach"
+                echo "the assets to a tag owned by another commit."
                 exit 1
                 ;;
             esac
           fi
-          if [ "$tag_exists" = yes ] && [ "$tag_sha" != "$SHA" ]; then
+
+          if [ -n "$tag_sha" ] && [ "$tag_sha" != "$SHA" ]; then
             echo "::error::$tag already exists but points at $tag_sha, not $SHA."
-            echo "Publishing would attach this build's assets to another commit's"
-            echo "release. Delete or rename that tag, then re-run this job."
+            echo "Publishing would attach this build's assets to another commit's release."
+            echo "Delete or rename that tag, then re-run this job."
             exit 1
           fi
 
-          # A draft with no tag yet is an interrupted publication, not a first
-          # one. Its target is compared first: a draft publishes into the commit
-          # it was created at, so another commit sharing the prefix would
-          # receive these assets.
-          if [ "$tag_exists" = no ] && [ "$release_is_draft" = yes ]; then
-            if [ -n "$release_target" ] && [ "$release_target" != "$SHA" ]; then
-              echo "::error::Draft $tag targets $release_target, not $SHA."
-              echo "Publishing it would create the tag at that commit and attach"
-              echo "this build's assets to it. Delete the draft, then re-run."
-              exit 1
-            fi
-            # Finishing a draft is a PATCH, and update-release carries the
-            # same workflows restriction as create, so the guard below applies
-            # here too: this branch skips the *tag* question, not permissions.
-            echo "Found draft release $tag for $SHA with no tag yet."
-            draft_pending=yes
+          # A draft with no tag yet is an interrupted publication. It is published into
+          # the commit it was created at, so a different target is another commit that
+          # merely shares the seven-character prefix.
+          if [ -z "$tag_sha" ] && [ "$release_is_draft" = yes ] \
+            && [ -n "$release_target" ] && [ "$release_target" != "$SHA" ]; then
+            echo "::error::Draft $tag targets $release_target, not $SHA."
+            echo "Publishing it would create the tag at that commit and attach this"
+            echo "build's assets to it. Delete the draft, then re-run."
+            exit 1
           fi
 
-          if [ "$tag_exists" = no ]; then
-            # `--paginate --jq` prints one count per page, so two pages with no
-            # changes yields "0\n0" and would reject an eligible backfill. Sum
-            # the pages (`--slurp` is rejected together with `--jq`).
+          # ---- workflows permission ---------------------------------------------------
+          # Creating a tag, or publishing a draft, whose target changes
+          # .github/workflows relative to the default branch needs the `workflows`
+          # permission, which GITHUB_TOKEN can never hold. Both create a ref, so both are
+          # gated; a plain asset upload to a tag that already exists is not.
+          if [ -z "$tag_sha" ]; then
             wf_pages=""
             if ! wf_pages="$(gh api "repos/$REPO/compare/$SHA...main" --paginate \
               --jq '[.files[]?.filename | select(startswith(".github/workflows/"))] | length')"; then
-              echo "::error::Could not compare $SHA with main; refusing to decide"
-              echo "whether this commit's workflows still match."
+              echo "::error::Could not compare $SHA with main; refusing to decide whether"
+              echo "this commit's workflows still match."
               exit 1
             fi
+            # One count per page, so two pages with no changes yields "0\n0".
             wf_changed="$(printf '%s\n' "$wf_pages" | awk '{ n += $1 } END { print n + 0 }')"
             if [ "${wf_changed:-0}" != "0" ]; then
-              if [ "$draft_pending" = yes ]; then
-                echo "::error::Cannot publish the draft $tag: this commit's"
-                echo "workflow files differ from main ($wf_changed path(s))."
-                echo "Publishing a draft resolves its target commit, so the"
-                echo "update-release endpoint applies the same workflows"
-                echo "permission as creating the tag, which GITHUB_TOKEN cannot"
-                echo "hold. A re-run hits the same wall."
+              if [ "$release_is_draft" = yes ]; then
+                echo "::error::Cannot publish the draft $tag: this commit's workflow files"
+                echo "differ from main ($wf_changed path(s)). Publishing a draft resolves"
+                echo "its target commit, so update-release applies the same workflows"
+                echo "permission as creating the tag, which GITHUB_TOKEN cannot hold."
+                echo "A re-run hits the same wall."
                 echo
-                echo "Publish it with a credential that can write"
-                echo ".github/workflows, or delete the draft and publish from a"
-                echo "commit whose workflows match main. Check the assets and"
-                echo "regenerate sha256sums.txt first; publishing attaches nothing:"
-                echo "  gh release view $tag --repo $REPO --json isDraft,assets"
+                echo "With a credential that can write .github/workflows, after checking"
+                echo "the assets and regenerating sha256sums.txt:"
                 echo "  gh release edit $tag --repo $REPO --draft=false --latest=false"
-                exit 1
+              else
+                echo "::error::Cannot create the tag $tag: this commit's workflow files"
+                echo "differ from main ($wf_changed path(s)), and creating a ref that"
+                echo "changes .github/workflows needs the workflows permission, which"
+                echo "GITHUB_TOKEN cannot hold."
+                echo
+                echo "A re-run cannot recover this: GitHub re-runs a job with the commit"
+                echo "and workflow file the run was created with, so the same guard fails."
+                echo "With a credential that can write .github/workflows:"
+                echo "  git tag $tag $SHA && git push origin $tag    # then re-run"
+                echo "A tag that already exists needs no new ref, so the rest of this job"
+                echo "then proceeds normally."
               fi
-              echo "::error::Cannot create the tag $tag: this commit's workflow"
-              echo "files differ from main ($wf_changed path(s)), and creating a"
-              echo "ref that changes .github/workflows needs the workflows"
-              echo "permission, which GITHUB_TOKEN cannot hold."
-              echo
-              echo "A re-run cannot recover this: GitHub re-runs a job with the"
-              echo "commit and the workflow file that the run was created with, so"
-              echo "the same guard would fail again."
-              echo "Options:"
-              echo "  1. Create the tag once, by hand, with a credential that can"
-              echo "     write to .github/workflows, then re-run this job. Only"
-              echo "     creating a ref is restricted; attaching assets to a tag"
-              echo "     that already exists needs no new ref, so the rest of this"
-              echo "     job, including the release, proceeds normally:"
-              echo "       git tag $tag $SHA && git push origin $tag"
-              echo "  2. Publish from a commit whose workflows match main."
               exit 1
             fi
           fi
 
-          # Created as a draft and published only once every asset is
-          # attached, so a failed upload leaves an invisible draft rather than a
-          # public empty release. `gh release view` finds drafts (it falls back
-          # to GraphQL), so a re-run finishes the same release.
-          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
-            echo "Release $tag exists; adding any missing assets only."
-          else
+          # ---- create as a draft ------------------------------------------------------
+          # Draft, so a failed upload leaves an invisible release rather than a public
+          # empty one. `gh release view` finds drafts, so a re-run finishes the same one.
+          if [ -z "$rel_json" ]; then
             gh release create "$tag" --repo "$REPO" \
               --target "$SHA" \
               --title "Build $SHORT — $platforms" \
@@ -855,201 +763,167 @@ jobs:
               --notes "$(cat "${GITHUB_WORKSPACE:-.}/.github/sponsor.txt")" \
               --latest=false \
               --draft
-            # This run just created it as a draft, so it is one to publish at
-            # the end even though the lookup above found nothing.
             release_is_draft=yes
           fi
 
-          # Never --clobber a complete build artifact: it is what someone may
-          # already have hashed. A same-named asset is not necessarily finished
-          # though — a failed upload can leave an empty file — so a retained one
-          # is kept only when GitHub reports it `uploaded` and non-empty.
-          #
-          # Deliberately not "size equals the local file": a rebuild legitimately
-          # differs, and replacing a published asset would invalidate its hash.
-          #
-          # The listing is checked, not `mapfile < <(gh ...)`: a process
-          # substitution hides the failure and yields an empty array.
-          existing_names=""
-          if ! existing_names="$(gh release view "$tag" --repo "$REPO" \
+          # ---- assets -----------------------------------------------------------------
+          # One listing serves both the completeness check and the checksum set.
+          asset_rows=""
+          if ! asset_rows="$(gh release view "$tag" --repo "$REPO" \
             --json assets --jq '.assets[] | "\(.name) \(.size) \(.state)"')"; then
-            echo "::error::Could not list the assets of $tag; refusing to guess"
-            echo "which of them are already published."
+            echo "::error::Could not list the assets of $tag; refusing to guess which of"
+            echo "them are already published."
             exit 1
           fi
-          mapfile -t existing < <(printf '%s' "$existing_names")
-          upload=()
+
+          declare -A present=()   # every attached asset, name -> size
+          declare -A usable=()    # 1 when uploaded and non-empty
+          while read -r name size state; do
+            [ -n "$name" ] || continue
+            present["$name"]="$size"
+            if [ "$state" = uploaded ] && [ "${size:-0}" -gt 0 ]; then
+              usable["$name"]=1
+            fi
+          done < <(printf '%s\n' "$asset_rows")
+
+          # A same-named asset is not necessarily a finished one: a failed upload can
+          # leave an empty file, and skipping it would publish a checksum for a broken
+          # archive. Every retained zip is checked, including platforms this attempt did
+          # not rebuild. Sizes are deliberately not compared with the local file — a
+          # rebuild legitimately differs, and replacing a published asset would
+          # invalidate the hash someone already downloaded.
           replace=()
-          # Every retained zip is checked, not just the ones rebuilt here: an
-          # empty Linux zip would otherwise be published by a Windows-only run.
-          for line in "${existing[@]}"; do
-            name="$(printf '%s' "$line" | cut -d' ' -f1)"
-            case "$name" in
-              *.zip) ;;
-              *) continue ;;
-            esac
-            got_size="$(printf '%s' "$line" | cut -d' ' -f2)"
-            got_state="$(printf '%s' "$line" | cut -d' ' -f3)"
-            if [ "$got_state" = "uploaded" ] && [ "${got_size:-0}" -gt 0 ]; then
+          for name in "${!present[@]}"; do
+            case "$name" in *.zip) ;; *) continue ;; esac
+            if [ -n "${usable[$name]:-}" ]; then
               continue
             fi
-            # Incomplete, and this attempt may have no replacement for it.
             local_f=""
             for f in "${files[@]}"; do
               if [ "$(basename "$f")" = "$name" ]; then local_f="$f"; fi
             done
             if [ -z "$local_f" ]; then
-              echo "::error::Published asset $name is incomplete (size" \
-                "${got_size:-0}, state ${got_state:-unknown}) and this attempt"
-              echo "did not rebuild it. Re-run the leg that produces it, or"
-              echo "delete the asset and re-run."
+              echo "::error::Published asset $name is incomplete (size ${present[$name]:-0})"
+              echo "and this attempt did not rebuild it. Re-run the leg that produces it."
               exit 1
             fi
-            echo "Asset $name is incomplete (size ${got_size:-0}," \
-              "state ${got_state:-unknown}); replacing it."
+            echo "Asset $name is incomplete; replacing it."
             replace+=("$name")
           done
+
+          upload=()
           for f in "${files[@]}"; do
             base="$(basename "$f")"
-            row=""
-            for line in "${existing[@]}"; do
-              if [ "${line%% *}" = "$base" ]; then row="$line"; fi
-            done
-            if [ -z "$row" ]; then
-              upload+=("$f")
-              continue
-            fi
-            got_size="$(printf '%s\n' "$row" | cut -d' ' -f2)"
-            got_state="$(printf '%s\n' "$row" | cut -d' ' -f3)"
-            if [ "$got_state" = "uploaded" ] && [ "${got_size:-0}" -gt 0 ]; then
+            if [ -n "${usable[$base]:-}" ]; then
               echo "Asset $base already present and complete; keeping it."
             else
               upload+=("$f")
             fi
           done
 
-          # Deleting first frees the name (no --clobber for artifacts). One
-          # call per asset: delete-asset takes a single name, so passing the
-          # array would fail before deleting anything when two are broken.
-          for asset in "${replace[@]}"; do
-            gh release delete-asset "$tag" "$asset" --repo "$REPO" --yes
+          # Deleting first frees the name: --clobber is never used for a build artifact.
+          # One call per asset, because delete-asset takes a single name.
+          for name in "${replace[@]}"; do
+            gh release delete-asset "$tag" "$name" --repo "$REPO" --yes
           done
           if [ ${#upload[@]} -gt 0 ]; then
             gh release upload "$tag" --repo "$REPO" "${upload[@]}"
           fi
 
-          # Checksums describe what the release now holds. A newly uploaded zip
-          # is hashed now; a retained one keeps its recorded hash, because a
-          # rebuild is not the file people download.
-          : > new.sums
-          for f in "${files[@]}"; do
-            printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$(basename "$f")" >> new.sums
+          # ---- checksums --------------------------------------------------------------
+          # They describe what the release now holds: a zip uploaded now is hashed from
+          # the local file, a retained one keeps its recorded hash, because a rebuild is
+          # not the file people download.
+          prior=""
+          if [ -n "${present[sha256sums.txt]:-}" ]; then
+            mkdir -p prior
+            if ! gh release download "$tag" --repo "$REPO" \
+              --pattern 'sha256sums.txt' --dir prior >/dev/null 2>&1 \
+              || [ ! -f prior/sha256sums.txt ]; then
+              echo "::error::The release has a sha256sums.txt that could not be downloaded."
+              echo "Refusing to replace it, because the replacement would lose the entries"
+              echo "for platforms this attempt did not build."
+              exit 1
+            fi
+            prior="$(cat prior/sha256sums.txt)"
+          fi
+
+          declare -A just_uploaded=()
+          for f in "${upload[@]}"; do
+            just_uploaded["$(basename "$f")"]=1
           done
 
-          # Checked, for the same reason: a failed listing would otherwise
-          # produce an empty file and clobber a good one. `gh` applies the jq
-          # filter itself, so no separate jq is needed.
-          published_names=""
-          if ! published_names="$(gh release view "$tag" --repo "$REPO" \
-            --json assets --jq '.assets[].name | select(endswith(".zip"))')"; then
-            echo "::error::Could not list the assets of $tag; refusing to replace"
-            echo "sha256sums.txt with anything derived from an unknown asset set."
-            exit 1
-          fi
-          # `printf '%s'` rather than `printf '%s\n'`: with an empty variable the
-          # latter would produce one empty line, and `mapfile` would turn that
-          # into a single empty element instead of an empty array.
-          mapfile -t published < <(printf '%s' "$published_names")
-          if [ ${#published[@]} -eq 0 ]; then
-            echo "::error::$tag reports no zip assets, which cannot be right after"
-            echo "an upload; refusing to write an empty sha256sums.txt."
+          # The set the release holds now: what was already there, plus what was just
+          # uploaded. No second listing is needed to learn that.
+          declare -A live=()
+          for name in "${!present[@]}"; do
+            case "$name" in *.zip) live["$name"]=1 ;; esac
+          done
+          for name in "${!just_uploaded[@]}"; do live["$name"]=1; done
+
+          if [ ${#live[@]} -eq 0 ]; then
+            echo "::error::$tag reports no zip assets, which cannot be right after an"
+            echo "upload; refusing to write an empty sha256sums.txt."
             exit 1
           fi
 
           : > sha256sums.txt
-          for name in "${published[@]}"; do
-            # Was this zip uploaded by this attempt, or retained from before?
-            # Note `"${upload[@]}"` rather than `"${upload[@]:-}"`: the latter
-            # yields a single empty element when the array is empty, which
-            # made `basename` return "." and could match nothing useful.
-            uploaded_now=no
-            if [ ${#upload[@]} -gt 0 ]; then
-              for f in "${upload[@]}"; do
-                if [ "$(basename "$f")" = "$name" ]; then uploaded_now=yes; fi
+          for name in "${!live[@]}"; do
+            if [ -n "${just_uploaded[$name]:-}" ]; then
+              local_f=""
+              for f in "${files[@]}"; do
+                if [ "$(basename "$f")" = "$name" ]; then local_f="$f"; fi
               done
-            fi
-
-            # A previously recorded `UNKNOWN` is not an answer, so it does not
-            # count as a known hash: the entry is resolved again below.
-            prior_line=""
-            if [ -f prior/sha256sums.txt ]; then
-              # `|| true`: grep exits 1 when nothing matches, and under
-              # `set -e` that would abort the whole step on the very common
-              # case of a name that is not in the file.
-              prior_line="$(grep -F " $name" prior/sha256sums.txt | head -n 1 || true)"
-              case "$prior_line" in
-                UNKNOWN*|"") prior_line="" ;;
-              esac
-            fi
-
-            if [ "$uploaded_now" = yes ]; then
-              line="$(grep -F " $name" new.sums | head -n 1 || true)"
-              if [ -n "$line" ]; then
-                printf '%s\n' "$line" >> sha256sums.txt
+              if [ -n "$local_f" ]; then
+                printf '%s  %s\n' "$(sha256sum "$local_f" | cut -d' ' -f1)" "$name" >> sha256sums.txt
               else
                 printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
                 echo "::warning::no checksum available for $name"
               fi
-            elif [ -n "$prior_line" ]; then
-              # Retained asset: keep the hash that matches the file people
-              # actually download.
-              printf '%s\n' "$prior_line" >> sha256sums.txt
+              continue
+            fi
+
+            line="$(printf '%s\n' "$prior" | grep -F " $name" | head -n 1 || true)"
+            case "$line" in
+              UNKNOWN*) line="" ;;
+            esac
+            if [ -n "$line" ]; then
+              printf '%s\n' "$line" >> sha256sums.txt
+              continue
+            fi
+
+            # No usable hash on record. The published file itself is the only reliable
+            # source, so download and hash that: it fills in an UNKNOWN entry and cannot
+            # disagree with the download.
+            mkdir -p retained
+            hash=""
+            if gh release download "$tag" --repo "$REPO" --pattern "$name" --dir retained \
+              >/dev/null 2>&1 && [ -f "retained/$name" ]; then
+              hash="$(sha256sum "retained/$name" | cut -d' ' -f1)"
+            fi
+            if [ -n "$hash" ]; then
+              printf '%s  %s\n' "$hash" "$name" >> sha256sums.txt
+              echo "hashed the published $name; the entry is now recorded"
             else
-              # No usable hash on record. The published file itself is the only
-              # reliable source, so download and hash that: it fills in an
-              # UNKNOWN entry and cannot disagree with the download.
-              hash=""
-              rm -rf retained
-              if gh release download "$tag" --repo "$REPO" \
-                --pattern "$name" --dir retained >/dev/null 2>&1 \
-                && [ -f "retained/$name" ]; then
-                hash="$(sha256sum "retained/$name" | cut -d' ' -f1)"
-              fi
-              if [ -n "$hash" ]; then
-                printf '%s  %s\n' "$hash" "$name" >> sha256sums.txt
-                echo "hashed the published $name; the entry is now recorded"
-              else
-                # Still unknown. Keep marking the gap rather than inventing a
-                # value that looks authoritative.
-                printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
-                echo "::warning::could not determine the checksum of the published" \
-                  "$name; it stays UNKNOWN until it can be downloaded"
-              fi
+              printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
+              echo "::warning::could not determine the checksum of $name; it stays UNKNOWN"
             fi
           done
-          sort -k2 sha256sums.txt -o sha256sums.txt
 
-          # The checksum file must describe every asset, so it is always
-          # replaced; --clobber is required because the name already exists once
-          # any earlier attempt published it.
+          sort -k2 sha256sums.txt -o sha256sums.txt
           gh release upload "$tag" --repo "$REPO" sha256sums.txt --clobber
 
-          # Publish only a real draft: `gh release edit` sends a PATCH even
-          # when nothing changes, and update-release applies the workflows
-          # permission to the release's target, so a no-op PATCH could fail a
-          # healthy re-run. `--latest=false` is required: publishing applies
-          # make_latest=true by default and the promotion below cannot undo it.
+          # ---- publish, then badge ----------------------------------------------------
+          # Only a real draft: `gh release edit` sends a PATCH even when nothing changes,
+          # and update-release applies the workflows permission to the release's target,
+          # so a no-op PATCH could fail a healthy re-run. --latest=false is required
+          # because publishing applies make_latest=true by default, and the promotion
+          # below could not undo it.
           if [ "$release_is_draft" = yes ]; then
             gh release edit "$tag" --repo "$REPO" --draft=false --latest=false
           fi
 
-          # Only the current head of main may claim the "Latest" badge. A
-          # backfill of an older commit must not drag the badge backwards, and
-          # a build missing a platform should not be presented as the newest
-          # recommended download while a newer commit exists.
-          #
-          # This runs after the draft is published: the badge belongs on a
-          # release people can see.
+          # Only the head of main may claim the badge, and only once it is visible.
           head="$(gh api "repos/$REPO/git/ref/heads/main" --jq '.object.sha')"
           if [ "$SHA" = "$head" ]; then
             gh release edit "$tag" --repo "$REPO" --latest
@@ -1062,5 +936,3 @@ jobs:
             echo "Published [$tag](${{ github.server_url }}/$REPO/releases/tag/$tag)"
             echo "with: $platforms"
           } >> "$GITHUB_STEP_SUMMARY"
-
-
