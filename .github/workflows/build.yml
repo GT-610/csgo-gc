@@ -716,8 +716,13 @@ jobs:
           # gated; a plain asset upload to a tag that already exists is not.
           if [ -z "$tag_sha" ]; then
             wf_pages=""
+            # `filename` is the destination of a rename, so a workflow moved out
+            # of .github/workflows would count as zero. `previous_filename`
+            # covers the other side; a file still counts once, because this is a
+            # set membership test and `| length` counts matching entries.
             if ! wf_pages="$(gh api "repos/$REPO/compare/$SHA...main" --paginate \
-              --jq '[.files[]?.filename | select(startswith(".github/workflows/"))] | length')"; then
+              --jq '[.files[]? | select((.filename | startswith(".github/workflows/"))
+                    or (.previous_filename // "" | startswith(".github/workflows/")))] | length')"; then
               echo "::error::Could not compare $SHA with main; refusing to decide whether"
               echo "this commit's workflows still match."
               exit 1
@@ -821,19 +826,11 @@ jobs:
             fi
           done
 
-          # Deleting first frees the name: --clobber is never used for a build artifact.
-          # One call per asset, because delete-asset takes a single name.
-          for name in "${replace[@]}"; do
-            gh release delete-asset "$tag" "$name" --repo "$REPO" --yes
-          done
-          if [ ${#upload[@]} -gt 0 ]; then
-            gh release upload "$tag" --repo "$REPO" "${upload[@]}"
-          fi
-
-          # ---- checksums --------------------------------------------------------------
-          # They describe what the release now holds: a zip uploaded now is hashed from
-          # the local file, a retained one keeps its recorded hash, because a rebuild is
-          # not the file people download.
+          # ---- checksums: read the old manifest before touching the release ----
+          # A backfill into a published release makes each uploaded zip public
+          # immediately. Reading the old manifest after that would mean a failed
+          # download leaves a public zip that the existing manifest does not
+          # list, so this has to happen first, while nothing has changed yet.
           prior=""
           if [ -n "${present[sha256sums.txt]:-}" ]; then
             mkdir -p prior
@@ -848,18 +845,45 @@ jobs:
             prior="$(cat prior/sha256sums.txt)"
           fi
 
+          # Deleting first frees the name: --clobber is never used for a build
+          # artifact. One call per asset, because delete-asset takes one name.
+          for name in "${replace[@]}"; do
+            gh release delete-asset "$tag" "$name" --repo "$REPO" --yes
+          done
+          if [ ${#upload[@]} -gt 0 ]; then
+            gh release upload "$tag" --repo "$REPO" "${upload[@]}"
+          fi
+
+          # ---- checksums: write the new manifest ------------------------------
+          # It describes what the release now holds: a zip uploaded now is hashed
+          # from the local file, a retained one keeps its recorded hash, because a
+          # rebuild is not the file people download.
+
           declare -A just_uploaded=()
           for f in "${upload[@]}"; do
             just_uploaded["$(basename "$f")"]=1
           done
 
-          # The set the release holds now: what was already there, plus what was just
-          # uploaded. No second listing is needed to learn that.
+          # The set the release holds now: what was there before the uploads,
+          # what this attempt uploaded, and anything attached in between. That
+          # last case is why the release is listed again rather than assumed to
+          # be "present + upload": someone can add a zip while this runs, and a
+          # manifest that omitted it would be wrong until the next run.
           declare -A live=()
           for name in "${!present[@]}"; do
             case "$name" in *.zip) live["$name"]=1 ;; esac
           done
           for name in "${!just_uploaded[@]}"; do live["$name"]=1; done
+          after_rows=""
+          if after_rows="$(gh release view "$tag" --repo "$REPO" \
+            --json assets --jq '.assets[].name | select(endswith(".zip"))')"; then
+            while read -r name; do
+              [ -n "$name" ] && live["$name"]=1
+            done < <(printf '%s\n' "$after_rows")
+          else
+            echo "::warning::could not re-list $tag; the checksum file may not"
+            echo "cover a zip attached during this run"
+          fi
 
           if [ ${#live[@]} -eq 0 ]; then
             echo "::error::$tag reports no zip assets, which cannot be right after an"
@@ -874,18 +898,26 @@ jobs:
               for f in "${files[@]}"; do
                 if [ "$(basename "$f")" = "$name" ]; then local_f="$f"; fi
               done
+              digest=""
               if [ -n "$local_f" ]; then
-                printf '%s  %s\n' "$(sha256sum "$local_f" | cut -d' ' -f1)" "$name" >> sha256sums.txt
+                digest="$(sha256sum "$local_f" 2>/dev/null | cut -d' ' -f1 || true)"
+              fi
+              # A failed `sha256sum` must not write a line with no digest: that
+              # line would look like a usable entry to the next run, which keeps
+              # any non-UNKNOWN prior line as-is.
+              if [ -n "$digest" ]; then
+                printf '%s  %s\n' "$digest" "$name" >> sha256sums.txt
               else
                 printf 'UNKNOWN  %s\n' "$name" >> sha256sums.txt
-                echo "::warning::no checksum available for $name"
+                echo "::warning::could not hash $name; recording it as UNKNOWN"
               fi
               continue
             fi
 
             line="$(printf '%s\n' "$prior" | grep -F " $name" | head -n 1 || true)"
+            # An entry without a digest is as useless as UNKNOWN.
             case "$line" in
-              UNKNOWN*) line="" ;;
+              UNKNOWN*|" "*|"") line="" ;;
             esac
             if [ -n "$line" ]; then
               printf '%s\n' "$line" >> sha256sums.txt

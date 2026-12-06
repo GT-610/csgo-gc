@@ -177,11 +177,17 @@ has expired, dispatch the workflow with the `sha` input; the commit must already
 be on `main`.
 
 One case needs a credential with `workflows: write`, which `GITHUB_TOKEN` can
-never hold: creating a `build-<sha7>` tag, or publishing a draft, whose target
-commit changes `.github/workflows` relative to `main`. Create the tag by hand
-(`git tag build-<sha7> <sha> && git push origin <tag>`) and re-run; a later
-re-run of that commit is an ordinary asset upload. Do not add a PAT to CI for
-this.
+never hold: a commit whose target changes `.github/workflows` relative to `main`.
+GitHub checks that on the resolved target of the ref it is about to create, so it
+applies to creating the `build-<sha7>` tag *and* to publishing a draft.
+
+Create the tag by hand (`git tag build-<sha7> <sha> && git push origin <tag>`)
+and re-run. The tag needs no new ref, so assets upload normally. That does not
+make the release public by itself, though: if the draft's target still changes
+workflow files, `gh release edit --draft=false` is also refused, and the release
+stays a draft until a maintainer publishes it with a credential that holds the
+permission. A later re-run of an already published release is an ordinary asset
+upload. Do not add a PAT to CI for this.
 
 ## Documentation Repository
 
