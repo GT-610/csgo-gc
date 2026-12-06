@@ -164,14 +164,24 @@ transaction.
 Every commit merged to `main` is published as its own release tagged
 `build-<sha7>`, containing whichever platforms built successfully. Releases are
 append-only: a tag is created once and assets are added to it, never deleted or
-replaced. `.github/CI.md` documents the model and how to publish a platform that
-failed.
+replaced.
 
 Publishing must not be gated on every platform succeeding. The macOS leg is
 periodically cancelled by the hosted runner pool for capacity reasons, which
 says nothing about the commit; requiring it withheld the Windows and Linux
 builds too. The `publish` job therefore runs on `always() && !cancelled()` and
 ships whatever produced an artifact.
+
+To add a platform that failed, re-run that job on the original run. If the run
+has expired, dispatch the workflow with the `sha` input; the commit must already
+be on `main`.
+
+One case needs a credential with `workflows: write`, which `GITHUB_TOKEN` can
+never hold: creating a `build-<sha7>` tag, or publishing a draft, whose target
+commit changes `.github/workflows` relative to `main`. Create the tag by hand
+(`git tag build-<sha7> <sha> && git push origin <tag>`) and re-run; a later
+re-run of that commit is an ordinary asset upload. Do not add a PAT to CI for
+this.
 
 ## Documentation Repository
 

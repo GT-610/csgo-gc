@@ -1,5 +1,2 @@
 /*build*/
 /.idea
-
-# Extracted by ci-tests/validate_workflow.py from the workflow at run time.
-/ci-tests/scripts/
