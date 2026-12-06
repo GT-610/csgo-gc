@@ -134,20 +134,42 @@ for such a commit:
    Publishing a draft is an update to the release, and the update endpoint
    carries the same `workflows` requirement as creating one, applied to the
    draft's resolved target. So a draft left behind on such a commit has to be
-   published with a credential that holds that permission:
+   published with a credential that holds that permission.
+
+   Publishing a draft attaches nothing and regenerates nothing, so the checks
+   have to be done by hand first. List the assets and check each ZIP's `size`
+   and `state`:
 
    ```sh
    gh release view build-<sha7> --repo GT-610/csgo-gc --json isDraft,assets
+   ```
+
+   Every expected platform must be present, `uploaded`, and non-zero. Replace
+   anything else rather than publishing around it — a zero-byte ZIP satisfies
+   "the asset exists" but is unusable:
+
+   ```sh
+   gh release delete-asset build-<sha7> <broken.zip> --repo GT-610/csgo-gc --yes
+   gh release upload build-<sha7> <path/to/that.zip> --repo GT-610/csgo-gc
+   ```
+
+   Then regenerate the checksum file so it covers every ZIP actually in the
+   release, and only then publish:
+
+   ```sh
+   gh release download build-<sha7> --repo GT-610/csgo-gc --dir rel
+   (cd rel && sha256sum *.zip) > sha256sums.txt
+   gh release upload build-<sha7> sha256sums.txt --repo GT-610/csgo-gc --clobber
    gh release edit build-<sha7> --repo GT-610/csgo-gc --draft=false --latest=false
    ```
 
-   Check the assets first: publishing a draft does not attach anything, so a
-   draft that is still missing a platform would go public incomplete. Add what
-   is missing with `gh release upload` before the edit, and re-run the publish
-   job instead if you can — it uploads only what is missing and rewrites the
-   checksum file. `--latest=false` matters for the same reason the workflow
-   passes it: publishing applies `make_latest` by default, so an older draft
-   would otherwise take the Latest badge.
+   Skipping the checksum step would publish new ZIPs with no coverage in
+   `sha256sums.txt`, or with none at all. `--latest=false` matters for the same
+   reason the workflow passes it: publishing applies `make_latest` by default,
+   so an older draft would otherwise take the Latest badge.
+
+   Re-running the publish job is preferable when it is available: it does all
+   of the above from the release's real contents, including the checksum file.
 
    Once the draft is published the tag exists, and later re-runs of that commit
    are ordinary asset additions.

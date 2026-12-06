@@ -227,6 +227,13 @@ case "$*" in
       fi
       exit 0
     fi
+    # Fault injection: the metadata lookup fails for a reason other than "no
+    # such release". That answer decides whether the release gets published at
+    # all, so the step must stop rather than silently leave a draft invisible.
+    if [ -n "${STUB_VIEW_ERROR:-}" ]; then
+      echo "$STUB_VIEW_ERROR" >&2
+      exit 1
+    fi
     echo "release not found" >&2
     exit 1
     ;;
@@ -1024,6 +1031,25 @@ case "$out20c" in
 esac
 eq "nothing was published" \
   "$(ls -1 "$WORK/state/releases" 2>/dev/null | wc -l | tr -d ' ')" "0"
+
+echo
+echo "scenario 20d: an unreadable release state stops instead of skipping publication"
+# The draft flag decides whether the release is published at all. If the lookup
+# fails transiently and that is read as "not a draft", an older commit's draft
+# is never published and the job still reports success — the release stays
+# invisible with nothing to show for it.
+make_payload "$WORK/p20d" windows-latest
+export STUB_VIEW_ERROR="gh: Server Error (HTTP 502)"
+out20d="$(run_publish "$SHA_B" "$SHA_B" "$WORK/p20d" "artifact-windows-latest" \
+  $'build (windows-latest, Release)\tsuccess' fresh behind 0)"
+rc=$?
+unset STUB_VIEW_ERROR
+eq "an unreadable release state stops the publish" \
+  "$([ "$rc" -ne 0 ] && echo nonzero || echo zero)" "nonzero"
+case "$out20d" in
+  *"without knowing whether it is a draft"*) pass "the refusal names the failed lookup" ;;
+  *) fail "the refusal names the failed lookup (got: $out20d)" ;;
+esac
 
 echo
 echo "scenario 21: a multi-page compare with no workflow changes is accepted"

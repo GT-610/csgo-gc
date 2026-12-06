@@ -693,8 +693,26 @@ jobs:
           release_is_draft=no
           release_target=""
           draft_pending=no
-          if rel_json="$(gh release view "$tag" --repo "$REPO" \
-            --json isDraft,targetCommitish 2>/dev/null)"; then
+          # Checked, not probed: an indeterminate answer here decides whether
+          # the release gets published at all, so a transient failure must stop
+          # the step rather than quietly leave a draft invisible.
+          rel_json=""
+          if ! rel_json="$(gh release view "$tag" --repo "$REPO" \
+            --json isDraft,targetCommitish 2>&1)"; then
+            case "$rel_json" in
+              *"release not found"*|*"HTTP 404"*)
+                # No release yet: the normal first publication.
+                rel_json=""
+                ;;
+              *)
+                echo "::error::Could not read the state of $tag:"
+                echo "$rel_json"
+                echo "Refusing to continue without knowing whether it is a draft."
+                exit 1
+                ;;
+            esac
+          fi
+          if [ -n "$rel_json" ]; then
             release_exists=yes
             case "$rel_json" in
               *'"isDraft":true'*) release_is_draft=yes ;;
@@ -797,8 +815,10 @@ jobs:
                 echo
                 echo "Publish it with a credential that can write"
                 echo ".github/workflows, or delete the draft and publish from a"
-                echo "commit whose workflows match main:"
-                echo "  gh release edit $tag --repo $REPO --draft=false"
+                echo "commit whose workflows match main. Check the assets and"
+                echo "regenerate sha256sums.txt first; publishing attaches nothing:"
+                echo "  gh release view $tag --repo $REPO --json isDraft,assets"
+                echo "  gh release edit $tag --repo $REPO --draft=false --latest=false"
                 exit 1
               fi
               echo "::error::Cannot create the tag $tag: this commit's workflow"

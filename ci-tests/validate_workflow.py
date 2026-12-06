@@ -279,10 +279,17 @@ check("Could not determine whether" in publish_code,
       "only a confirmed not-found answer counts as an absent tag")
 check("No commit found for SHA" in publish_code,
       "the absent case matches the API's real 422 message")
-# A 404 from the commits endpoint means the repository is missing or not
-# visible, not that the tag is absent, so it must not be accepted as absence.
-check("HTTP 404" not in publish_code,
+# A 404 from the *commits* endpoint means the repository is missing or not
+# visible, not that the tag is absent, so it must not be accepted as absence
+# there. The release lookup is different: `gh release view` on a release that
+# does not exist legitimately reports 404, and that is the "no release yet"
+# case. Assert on the tag lookup's own case arm.
+tag_lookup = publish_code[publish_code.index('gh api "repos/$REPO/commits/$tag"'):
+                          publish_code.index("if [ \"$tag_exists\" = yes ]")]
+check("HTTP 404" not in tag_lookup,
       "an HTTP 404 is not accepted as proof that the tag is absent")
+check("No commit found for SHA" in tag_lookup,
+      "the tag lookup accepts only the API's real 422 absence message")
 # `gh api --paginate --jq` prints one count per page, so the pages must be
 # summed. `--slurp` is not an alternative: gh rejects it together with `--jq`.
 check("awk" in publish_code and "wf_pages" in publish_code,
