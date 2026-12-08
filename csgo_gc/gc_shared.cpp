@@ -1,8 +1,9 @@
 #include "stdafx.h"
 #include "gc_shared.h"
 
-void SharedGC::StartThread()
+void SharedGC::StartThread(GCWorkerService *workerService)
 {
+    m_workerService = workerService;
     m_thread = std::thread{ &SharedGC::WorkerThread, this };
 }
 
@@ -26,9 +27,18 @@ void SharedGC::WorkerThread()
         {
             std::unique_lock lock{ m_gcEventMutex };
 
-            // sleep until we get an event, or are shutting down
-            m_cv.wait(lock, [this]
-                { return !m_gcEvents.empty() || m_stopping; });
+            // Networking backends that own this worker need a regular service
+            // cadence even when the game-facing GC queue is idle.
+            if (m_workerService && m_workerService->NeedsTicks())
+            {
+                m_cv.wait_for(lock, std::chrono::milliseconds{ 10 }, [this]
+                    { return !m_gcEvents.empty() || m_stopping; });
+            }
+            else
+            {
+                m_cv.wait(lock, [this]
+                    { return !m_gcEvents.empty() || m_stopping; });
+            }
 
             if (m_gcEvents.empty() && m_stopping)
             {
@@ -38,6 +48,7 @@ void SharedGC::WorkerThread()
             std::swap(events, m_gcEvents);
         }
 
+        if (m_workerService) m_workerService->Tick();
 
         for (EventData &event : events)
         {
@@ -47,6 +58,8 @@ void SharedGC::WorkerThread()
 
         events.clear();
     }
+
+    if (m_workerService) m_workerService->Stop();
 }
 
 void SharedGC::GetHostEvents(std::vector<EventData> &events)

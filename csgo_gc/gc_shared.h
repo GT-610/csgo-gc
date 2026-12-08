@@ -34,6 +34,15 @@ struct EventData
     uint64_t generation{}; // local routing generation, never inferred from SteamID alone
 };
 
+class GCWorkerService
+{
+public:
+    virtual ~GCWorkerService() = default;
+    virtual bool NeedsTicks() const = 0;
+    virtual void Tick() = 0;
+    virtual void Stop() = 0;
+};
+
 // shared logic between client and server gcs
 class SharedGC
 {
@@ -45,7 +54,7 @@ public:
 
 protected:
     // must be manually called by the gc
-    void StartThread();
+    void StartThread(GCWorkerService *workerService = nullptr);
     void StopThread();
 
     void PostToHost(HostEvent type, uint64_t id, const void *data, uint32_t dataSize,
@@ -62,6 +71,7 @@ private:
     std::condition_variable m_cv;
     std::vector<EventData> m_gcEvents;
     std::thread m_thread;
+    GCWorkerService *m_workerService{};
     bool m_stopping{ false };
 
     std::mutex m_hostEventMutex;

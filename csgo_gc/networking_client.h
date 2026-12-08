@@ -1,6 +1,8 @@
 #pragma once
 
 #include "inventory_sync.h"
+#include "gc_shared.h"
+#include "networking_sockets_probe.h"
 
 class ClientGC;
 struct EventData;
@@ -10,10 +12,15 @@ struct AuthTicket
     std::vector<uint8_t> buffer;
 };
 
-class NetworkingClient
+class NetworkingClient : public GCWorkerService
 {
 public:
-    NetworkingClient(ISteamNetworkingMessages *networkingMessages);
+    NetworkingClient(ISteamNetworkingMessages *networkingMessages,
+        ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
+        bool probeEnabled, uint32_t pauseCallbacksMs);
+    explicit NetworkingClient(ISteamNetworkingMessages *networkingMessages)
+        : NetworkingClient(networkingMessages, nullptr, nullptr, false, 0) {}
+
     void SetNetworkingMessages(ISteamNetworkingMessages *networkingMessages);
     void Update(ClientGC *gc, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void SendMessage(const void *data, uint32_t size);
@@ -24,6 +31,9 @@ public:
     void HandleSessionFailed(uint64_t steamId);
     void SetAuthTicket(uint32_t handle, const void *data, uint32_t size);
     void ClearAuthTicket(uint32_t handle);
+    bool NeedsTicks() const override { return m_socketsProbe.Enabled(); }
+    void Tick() override { m_socketsProbe.Tick(); }
+    void Stop() override { m_socketsProbe.Stop(); }
 
 private:
     bool HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message,
@@ -34,6 +44,7 @@ private:
     void Pump(std::chrono::steady_clock::time_point now);
 
     ISteamNetworkingMessages *m_networkingMessages;
+    NetworkingSocketsProbe m_socketsProbe{ NetworkingSocketsProbe::Role::Client };
     uint64_t m_serverSteamId{};
     uint64_t m_transportGeneration{};
     uint64_t m_gcEventGeneration{}; // Invalidates queued work between the host and ClientGC.

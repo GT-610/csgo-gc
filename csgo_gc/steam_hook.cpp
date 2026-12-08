@@ -51,6 +51,7 @@ struct SteamNetworkingIdentity;
 // these should come after steam includes
 #include "networking_client.h"
 #include "networking_server.h"
+#include "networking_sockets_probe.h"
 
 // glue for the old interfaces below...
 #define STEAM_METHOD_DESC(DESC) STEAM_DESC(DESC)
@@ -172,17 +173,20 @@ class GCWrapper final
 {
 public:
     template<typename... Args>
-    GCWrapper(ISteamNetworkingMessages *networkingMessages, HSteamPipe steamPipe,
-        HSteamUser steamUser, Args &&...args)
-        : m_gc{ std::forward<Args>(args)... }
-        , m_networking{ networkingMessages }
+    GCWrapper(ISteamNetworkingMessages *networkingMessages,
+        ISteamNetworkingSockets *networkingSockets, ISteamNetworkingUtils *networkingUtils,
+        bool socketsProbeEnabled, uint32_t pauseCallbacksMs,
+        HSteamPipe steamPipe, HSteamUser steamUser, Args &&...args)
+        : m_networking{ networkingMessages, networkingSockets, networkingUtils,
+            socketsProbeEnabled, pauseCallbacksMs }
+        , m_gc{ std::forward<Args>(args)..., &m_networking }
         , m_steamPipe{ steamPipe }
         , m_steamUser{ steamUser }
     {
     }
 
-    GC m_gc;
     Networking m_networking;
+    GC m_gc;
     GCMessageQueue m_messageQueue;
     HSteamPipe m_steamPipe;
     HSteamUser m_steamUser;
@@ -735,8 +739,18 @@ public:
                 return;
             }
 
+            const bool socketsProbeEnabled = GetConfig().m_networkingSocketsProbe;
+            auto *networkingSockets = socketsProbeEnabled
+                ? static_cast<ISteamNetworkingSockets *>(s_actualSteamClient->GetISteamGenericInterface(
+                    user, pipe, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION))
+                : nullptr;
+            auto *networkingUtils = socketsProbeEnabled
+                ? static_cast<ISteamNetworkingUtils *>(s_actualSteamClient->GetISteamGenericInterface(
+                    user, pipe, STEAMNETWORKINGUTILS_INTERFACE_VERSION))
+                : nullptr;
             auto *serverGC = new GCWrapper<ServerGC, NetworkingServer>{
-                networkingMessages, pipe, user };
+                networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled,
+                GetConfig().m_networkingSocketsProbePauseCallbacksMs, pipe, user };
             {
                 std::lock_guard lifecycleLock{ s_serverGCLifecycleMutex };
                 // Publish the pointer only after the wrapper is fully constructed;
@@ -756,8 +770,18 @@ public:
                 return;
             }
 
+            const bool socketsProbeEnabled = GetConfig().m_networkingSocketsProbe;
+            auto *networkingSockets = socketsProbeEnabled
+                ? static_cast<ISteamNetworkingSockets *>(s_actualSteamClient->GetISteamGenericInterface(
+                    user, pipe, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION))
+                : nullptr;
+            auto *networkingUtils = socketsProbeEnabled
+                ? static_cast<ISteamNetworkingUtils *>(s_actualSteamClient->GetISteamGenericInterface(
+                    user, pipe, STEAMNETWORKINGUTILS_INTERFACE_VERSION))
+                : nullptr;
             s_clientGC = new GCWrapper<ClientGC, NetworkingClient>{
-                networkingMessages, pipe, user, steamId };
+                networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled,
+                GetConfig().m_networkingSocketsProbePauseCallbacksMs, pipe, user, steamId };
             s_rconServer.RegisterClient(&s_clientGC->m_gc);
         }
     }
@@ -2148,6 +2172,8 @@ static void StartPanoramaWatch()
 
 static void Hk_SteamAPI_RunCallbacks()
 {
+    if (NetworkingSocketsProbe::ShouldPauseNormalCallbacks()) return;
+
     const auto callbackPassStarted = std::chrono::steady_clock::now();
     std::optional<uint64_t> transactionToAuthorize;
 

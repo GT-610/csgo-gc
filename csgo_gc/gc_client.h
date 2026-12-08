@@ -7,7 +7,7 @@
 class ClientGC final : public SharedGC
 {
 public:
-    ClientGC(uint64_t steamId);
+    ClientGC(uint64_t steamId, GCWorkerService *workerService = nullptr);
     ~ClientGC();
     // The number of music kit MVPs to publish in the local player's round_mvp
     // event, or 0 when nothing should be published. Returns 0 when the StatTrak

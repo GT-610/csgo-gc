@@ -20,12 +20,15 @@ static uint64_t NewInstanceId()
     return value ? value : 1;
 }
 
-NetworkingServer::NetworkingServer(ISteamNetworkingMessages *networkingMessages)
+NetworkingServer::NetworkingServer(ISteamNetworkingMessages *networkingMessages,
+    ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
+    bool probeEnabled, uint32_t pauseCallbacksMs)
     : m_networkingMessages{ networkingMessages }
     , m_instance{ NewInstanceId() }
     , m_sessionRequest{ this, &NetworkingServer::OnSessionRequest }
     , m_sessionFailed{ this, &NetworkingServer::OnSessionFailed }
 {
+    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs);
 }
 
 uint64_t NetworkingServer::TransportGeneration(uint64_t steamId) const
@@ -234,11 +237,13 @@ void NetworkingServer::ClientConnected(uint64_t steamId, const void *ticket, uin
     session.transportRecoveryPending = false;
     InvalidateCache(steamId, session, "auth session started");
     SendConnectMessage(steamId, session, std::chrono::steady_clock::now());
+    m_socketsProbe.ConnectToClient(steamId);
 }
 
 void NetworkingServer::ClientDisconnected(uint64_t steamId)
 {
     if (!m_clients.erase(steamId)) return;
+    m_socketsProbe.DisconnectClient(steamId);
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(steamId);
     m_networkingMessages->CloseChannelWithUser(identity, NetMessageChannel);

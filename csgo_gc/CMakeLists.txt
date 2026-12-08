@@ -42,6 +42,7 @@ add_library(csgo_gc SHARED
     music_kit.cpp
     networking_client.cpp
     networking_server.cpp
+    networking_sockets_probe.cpp
     panorama.cpp
 
     rcon_server.cpp
@@ -166,6 +167,7 @@ if (BUILD_TESTING)
         keyvalue.cpp
         networking_client.cpp
         networking_server.cpp
+        networking_sockets_probe.cpp
         souvenir.cpp)
 
     target_precompile_headers(gc_message_tests PRIVATE stdafx.h)

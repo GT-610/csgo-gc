@@ -1,0 +1,85 @@
+#pragma once
+
+#include <steam/isteamnetworkingsockets.h>
+#include <steam/isteamnetworkingutils.h>
+
+class NetworkingSocketsProbe
+{
+public:
+    enum class Role { Client, Server };
+
+    static constexpr int VirtualPort = 47;
+
+    explicit NetworkingSocketsProbe(Role role);
+    ~NetworkingSocketsProbe();
+    NetworkingSocketsProbe(const NetworkingSocketsProbe &) = delete;
+    NetworkingSocketsProbe &operator=(const NetworkingSocketsProbe &) = delete;
+
+    void Configure(ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
+        bool enabled, uint32_t pauseCallbacksMs = 0);
+    bool Start();
+    void Tick();
+    void Stop();
+    bool IsActive() const { return m_active.load(std::memory_order_acquire); }
+    bool Enabled() const { return m_enabled; }
+    bool NormalCallbacksPaused() const;
+    static bool ShouldPauseNormalCallbacks();
+
+    // These queue work for the owning GC worker; they never call Steam on the caller thread.
+    void ConnectToClient(uint64_t steamId);
+    void DisconnectClient(uint64_t steamId);
+    static void SetClientExpectedPeer(uint64_t steamId);
+
+private:
+    enum class CommandType { Connect, Disconnect };
+    struct Command
+    {
+        CommandType type;
+        uint64_t steamId;
+    };
+    struct PendingIncoming
+    {
+        HSteamNetConnection connection;
+        uint64_t peer;
+        std::chrono::steady_clock::time_point started;
+    };
+
+    static void OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info);
+    void HandleConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info);
+    void ProcessCommands();
+    void ProcessStatusChanges();
+    void AcceptIncoming(HSteamNetConnection connection, uint64_t peer);
+    void ReceiveMessages();
+    void SendPing(HSteamNetConnection connection);
+    void SendPong(HSteamNetConnection connection, uint64_t sequence);
+    void ClosePeer(uint64_t steamId, const char *reason);
+    void Log(const char *message, uint64_t peer = 0, HSteamNetConnection connection = 0) const;
+
+    ISteamNetworkingSockets *m_sockets{};
+    ISteamNetworkingUtils *m_utils{};
+    const Role m_role;
+    uint32_t m_pauseCallbacksMs{};
+    HSteamListenSocket m_listenSocket{};
+    HSteamNetConnection m_clientConnection{};
+    uint64_t m_clientPeer{};
+    std::unordered_map<uint64_t, HSteamNetConnection> m_serverConnections;
+    std::unordered_map<HSteamNetConnection, uint64_t> m_serverPeers;
+    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_lastPingByPeer;
+    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_sentPings;
+    std::mutex m_commandMutex;
+    std::vector<Command> m_commands;
+    std::vector<PendingIncoming> m_pendingIncoming;
+    std::mutex m_statusChangeMutex;
+    std::vector<SteamNetConnectionStatusChangedCallback_t> m_statusChanges;
+    std::atomic<bool> m_active{};
+    uint64_t m_nextSequence{};
+    bool m_enabled{};
+    bool m_started{};
+    bool m_stopping{};
+    bool m_pauseAnnounced{};
+
+    static std::atomic<NetworkingSocketsProbe *> s_instance;
+    static std::mutex s_callbackMutex;
+    static std::atomic<uint64_t> s_expectedClientPeer;
+    static std::atomic<int64_t> s_pauseUntilTicks;
+};

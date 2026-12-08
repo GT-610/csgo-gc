@@ -6,7 +6,7 @@
 class ServerGC final : public SharedGC
 {
 public:
-    ServerGC();
+    explicit ServerGC(GCWorkerService *workerService = nullptr);
     ~ServerGC();
 
     // The music kit MVP count to publish for this player in their round_mvp event,

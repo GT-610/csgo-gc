@@ -8,11 +8,14 @@ constexpr auto FastRetryDelay = std::chrono::seconds{ 2 };
 constexpr auto IdleRetryDelay = std::chrono::seconds{ 60 };
 }
 
-NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages)
+NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages,
+    ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
+    bool probeEnabled, uint32_t pauseCallbacksMs)
     : m_networkingMessages{ networkingMessages }
     , m_sessionRequest{ this, &NetworkingClient::OnSessionRequest }
     , m_sessionFailed{ this, &NetworkingClient::OnSessionFailed }
 {
+    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs);
 }
 
 void NetworkingClient::SetNetworkingMessages(ISteamNetworkingMessages *networkingMessages)
@@ -101,6 +104,7 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         m_cacheSyncId = id;
         if (m_serverSteamId != steamId) ++m_transportGeneration;
         m_serverSteamId = steamId;
+        NetworkingSocketsProbe::SetClientExpectedPeer(steamId);
         ++m_gcEventGeneration;
         m_resync = false;
         m_clearGCContext = false;
@@ -296,6 +300,7 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
             m_clearGCContext = true;
             m_refreshMusicKitState = false;
             m_resync = false;
+            NetworkingSocketsProbe::SetClientExpectedPeer(0);
         }
     }
     m_tickets.erase(it);
