@@ -48,6 +48,8 @@ add_library(csgo_gc SHARED
     saved_item_shuffles.cpp
     souvenir.cpp
     steam_hook.cpp
+    voice_init_guard.cpp
+    voice_init_guard_patch.cpp
     watch_passthrough.cpp)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
@@ -188,6 +190,31 @@ if (BUILD_TESTING)
     endif()
 
     add_test(NAME gc_message_tests COMMAND gc_message_tests)
+
+    if (WIN32)
+        add_executable(voice_init_guard_patch_tests
+            voice_init_guard_patch.cpp
+            voice_init_guard_patch_tests.cpp)
+        target_compile_options(voice_init_guard_patch_tests PRIVATE /W4 /wd4244 /wd4819)
+        target_compile_definitions(voice_init_guard_patch_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+        add_test(NAME voice_init_guard_patch_tests COMMAND voice_init_guard_patch_tests)
+
+        add_executable(voice_init_guard_runtime_tests
+            voice_init_guard_patch.cpp
+            voice_init_guard_runtime_tests.cpp)
+        target_compile_options(voice_init_guard_runtime_tests PRIVATE /W4 /wd4244 /wd4819)
+        target_compile_definitions(voice_init_guard_runtime_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
+
+        # Opt-in: needs a real vaudio_celt.dll from a final CS:GO build, which
+        # no CI runner has. Point this at one to run the in-process check.
+        set(CSGO_GC_CELT_DLL "" CACHE FILEPATH
+            "Path to a final-build vaudio_celt.dll for the voiceinit guard runtime test")
+        if (CSGO_GC_CELT_DLL)
+            add_test(NAME voice_init_guard_runtime_tests
+                COMMAND voice_init_guard_runtime_tests "${CSGO_GC_CELT_DLL}")
+        endif()
+    endif()
+
     foreach(enabled IN ITEMS 0 1)
         if(enabled)
             set(gcmm_mode enabled)
