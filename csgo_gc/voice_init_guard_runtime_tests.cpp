@@ -47,8 +47,13 @@ static bool PatchLoadedCelt(HMODULE module)
         auto *start = base + section[i].VirtualAddress;
         size_t size = section[i].Misc.VirtualSize;
         size_t offset = 0;
-        if (VoiceInitGuard::FindCeltVersionCheck(start, size, offset)
-            != VoiceInitGuard::CeltVersionCheckStatus::NeedsPatch)
+        VoiceInitGuard::CeltVersionCheckStatus status =
+            VoiceInitGuard::FindCeltVersionCheck(start, size, offset);
+        if (status == VoiceInitGuard::CeltVersionCheckStatus::AlreadyPatched)
+        {
+            return true;
+        }
+        if (status != VoiceInitGuard::CeltVersionCheckStatus::NeedsPatch)
         {
             return false;
         }
@@ -89,6 +94,27 @@ static int TestCelt(const char *path, bool applyPatch)
         fprintf(stderr, "the verified CELT guard signature was not patched\n");
         FreeLibrary(module);
         return 3;
+    }
+
+    // The guard keeps one loader reference for the process lifetime. The
+    // filesystem's later LoadModule call must share this mapped image, and its
+    // unload must not remove the patched copy.
+    HMODULE engineReference = LoadLibraryExA(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (engineReference != module)
+    {
+        fprintf(stderr, "a repeated load did not return the pinned CELT image\n");
+        return 9;
+    }
+    if (!FreeLibrary(engineReference) || GetModuleHandleA("vaudio_celt.dll") != module)
+    {
+        fprintf(stderr, "releasing the second reference removed the pinned CELT image\n");
+        return 10;
+    }
+
+    if (applyPatch && !PatchLoadedCelt(module))
+    {
+        fprintf(stderr, "CELT patch was lost after releasing the second reference\n");
+        return 11;
     }
 
     auto factory = reinterpret_cast<CreateInterfaceFn>(GetProcAddress(module, "CreateInterface"));

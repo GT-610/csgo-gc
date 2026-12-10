@@ -3,12 +3,11 @@
 #include "voice_init_guard_patch.h"
 #include "platform.h"
 
+#ifndef _WIN32
 #include <funchook.h>
-
-#ifdef _WIN32
-#include <windows.h>
-#else
 #include <dlfcn.h>
+#else
+#include <windows.h>
 #endif
 
 namespace VoiceInitGuard
@@ -16,10 +15,12 @@ namespace VoiceInitGuard
 namespace
 {
 
-static funchook_t *s_funchook;
 static std::mutex s_patchMutex;
-static bool s_hookInstalled;
+static bool s_guardInstalled;
 static bool s_patchResultLogged;
+
+#ifndef _WIN32
+static funchook_t *s_funchook;
 
 static bool IsCeltModulePath(const char *path)
 {
@@ -45,10 +46,7 @@ static bool IsCeltModulePath(const char *path)
         {
             return i == sizeof(celtName) - 1;
         }
-#ifdef _WIN32
-        actual = static_cast<unsigned char>(tolower(actual));
-#endif
-        if (actual != celtName[i])
+        if (actual != static_cast<unsigned char>(celtName[i]))
         {
             return false;
         }
@@ -57,23 +55,65 @@ static bool IsCeltModulePath(const char *path)
     const char suffix = baseName[sizeof(celtName) - 1];
     return suffix == '\0' || suffix == '.' || suffix == '_';
 }
+#else
+static HMODULE s_pinnedCeltModule;
+
+// Return the loaded module's path without truncating long installation paths.
+static bool GetModulePath(HMODULE module, std::wstring &path)
+{
+    std::vector<wchar_t> buffer(32768);
+    DWORD length = GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
+    if (length == 0 || length >= static_cast<DWORD>(buffer.size()))
+    {
+        return false;
+    }
+
+    path.assign(buffer.data(), length);
+    return true;
+}
+
+static bool GetFullPath(const std::wstring &path, std::wstring &fullPath)
+{
+    std::vector<wchar_t> buffer(32768);
+    DWORD length = GetFullPathNameW(path.c_str(), static_cast<DWORD>(buffer.size()), buffer.data(), nullptr);
+    if (length == 0 || length >= static_cast<DWORD>(buffer.size()))
+    {
+        return false;
+    }
+
+    fullPath.assign(buffer.data(), length);
+    return true;
+}
+
+static bool PathsMatch(const std::wstring &left, const std::wstring &right)
+{
+    std::wstring fullLeft;
+    std::wstring fullRight;
+    if (!GetFullPath(left, fullLeft) || !GetFullPath(right, fullRight))
+    {
+        return false;
+    }
+
+    return CompareStringOrdinal(fullLeft.c_str(), static_cast<int>(fullLeft.size()),
+        fullRight.c_str(), static_cast<int>(fullRight.size()), TRUE) == CSTR_EQUAL;
+}
+#endif
 
 #ifdef _WIN32
 // Resolve the x86 code section of the module this load call just returned.
-// Working from the handle keeps the guard tied to the image the engine is
-// about to use, even if another module of the same name is already mapped.
 static bool GetCeltCodeSection(HMODULE module, uint8_t **start, size_t &size)
 {
     auto *base = reinterpret_cast<uint8_t *>(module);
     auto *dosHeader = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
-    if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE)
+    if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE || dosHeader->e_lfanew <= 0)
     {
         return false;
     }
 
     auto *ntHeaders = reinterpret_cast<IMAGE_NT_HEADERS32 *>(base + dosHeader->e_lfanew);
     if (ntHeaders->Signature != IMAGE_NT_SIGNATURE
-        || ntHeaders->FileHeader.Machine != IMAGE_FILE_MACHINE_I386)
+        || ntHeaders->FileHeader.Machine != IMAGE_FILE_MACHINE_I386
+        || ntHeaders->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
     {
         return false;
     }
@@ -100,8 +140,7 @@ static Dlopen_t s_originalDlopen;
 
 // Turn the signed upper-bound-only check into an unsigned range check so a
 // negative version coming from the network can no longer index before the
-// four-entry table. Returns false when the image is not the verified one, in
-// which case the caller must not let the engine initialise the codec.
+// four-entry table. Returns false when the image is not the verified one.
 static bool MakeCeltVersionCheckSafe(uint8_t *codeStart, size_t codeSize)
 {
     std::lock_guard lock{ s_patchMutex };
@@ -140,6 +179,7 @@ static bool MakeCeltVersionCheckSafe(uint8_t *codeStart, size_t codeSize)
     return true;
 }
 
+#ifndef _WIN32
 static bool IsAlreadyLoadedCeltSafe()
 {
     uint8_t *codeStart = nullptr;
@@ -153,35 +193,67 @@ static bool IsAlreadyLoadedCeltSafe()
 
     return MakeCeltVersionCheckSafe(codeStart, static_cast<size_t>(codeEnd - codeStart));
 }
-
-#ifdef _WIN32
-using LoadLibraryExA_t = HMODULE(WINAPI *)(LPCSTR, HANDLE, DWORD);
-static LoadLibraryExA_t s_originalLoadLibraryExA;
-
-static HMODULE WINAPI Hook_LoadLibraryExA(LPCSTR fileName, HANDLE file, DWORD flags)
+#else
+// CELT is loaded through the filesystem module interface, whose implementation
+// lives outside engine.dll. The launcher runs InstallGC before LauncherMain and
+// stores the game DLLs under the executable's bin directory. Preloading that
+// exact image lets the filesystem's later EXECUTABLE_PATH load share it. Keep our
+// reference for the process lifetime so Voice_Deinit cannot unload the patch.
+static bool PreloadAndPinCelt()
 {
-    HMODULE module = s_originalLoadLibraryExA(fileName, file, flags);
-    if (!module || !IsCeltModulePath(fileName))
+    if (s_pinnedCeltModule)
     {
-        return module;
+        return true;
     }
+
+    HMODULE executable = GetModuleHandleW(nullptr);
+    std::wstring executablePath;
+    if (!executable || !GetModulePath(executable, executablePath))
+    {
+        return false;
+    }
+
+    size_t separator = executablePath.find_last_of(L"\\/");
+    if (separator == std::wstring::npos)
+    {
+        return false;
+    }
+
+    std::wstring celtPath = executablePath.substr(0, separator + 1);
+    celtPath.append(L"bin\\vaudio_celt.dll");
+
+    // Refuse a same-named image from a different location. The filesystem's
+    // EXECUTABLE_PATH loader resolves the codec from this bin directory; an
+    // ambiguous pre-existing image could otherwise leave a second copy unpatched.
+    HMODULE alreadyLoaded = GetModuleHandleW(L"vaudio_celt.dll");
+    if (alreadyLoaded)
+    {
+        std::wstring loadedPath;
+        if (!GetModulePath(alreadyLoaded, loadedPath) || !PathsMatch(loadedPath, celtPath))
+        {
+            return false;
+        }
+    }
+
+    HMODULE module = LoadLibraryExW(celtPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!module || (alreadyLoaded && module != alreadyLoaded))
+    {
+        return false;
+    }
+
+    // This reference is deliberately never released. The engine owns its own
+    // LoadModule/UnloadModule reference, while this one keeps the patched image
+    // mapped across Voice_Deinit and subsequent voice reinitialization.
+    s_pinnedCeltModule = module;
 
     uint8_t *codeStart = nullptr;
     size_t codeSize = 0;
-    if (GetCeltCodeSection(module, &codeStart, codeSize) && MakeCeltVersionCheckSafe(codeStart, codeSize))
-    {
-        return module;
-    }
-
-    // Fail closed: the engine sees a failed load, prints "Unable to load voice
-    // codec" and disables voice, so it never reaches the codec's Init with an
-    // attacker-controlled version. The module is deliberately left mapped
-    // instead of being unloaded, because this codec's teardown path is not
-    // safe to run from inside a loader hook.
-    Platform::Print("voiceinit guard: refusing an unsupported CELT module; voice codec disabled for safety\n");
-    return nullptr;
+    return GetCeltCodeSection(module, &codeStart, codeSize)
+        && MakeCeltVersionCheckSafe(codeStart, codeSize);
 }
-#else
+#endif
+
+#ifndef _WIN32
 static void *Hook_dlopen(const char *fileName, int flags)
 {
     void *module = s_originalDlopen(fileName, flags);
@@ -195,12 +267,10 @@ static void *Hook_dlopen(const char *fileName, int flags)
         return module;
     }
 
-    // Same fail-closed contract as on Windows: report a failed load rather
-    // than unloading the module from inside the loader hook.
+    // Fail closed without unloading from inside a loader hook.
     Platform::Print("voiceinit guard: refusing an unsupported CELT module; voice codec disabled for safety\n");
     return nullptr;
 }
-#endif
 
 template<typename Function>
 static void InstallLoaderHook(const char *name, Function target, Function hook, Function &original)
@@ -227,28 +297,22 @@ static void InstallLoaderHook(const char *name, Function target, Function hook, 
             funchook_error_message(s_funchook));
     }
 }
+#endif
 
 } // namespace
 
 void Install()
 {
-    if (s_hookInstalled)
+    if (s_guardInstalled)
     {
         return;
     }
 
 #ifdef _WIN32
-    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-    auto loadLibraryExA = kernel32
-        ? reinterpret_cast<LoadLibraryExA_t>(GetProcAddress(kernel32, "LoadLibraryExA"))
-        : nullptr;
-    if (!loadLibraryExA)
+    if (!PreloadAndPinCelt())
     {
-        Platform::Error("voiceinit guard: could not resolve LoadLibraryExA");
+        Platform::Error("voiceinit guard: could not preload and safely pin vaudio_celt.dll");
     }
-
-    InstallLoaderHook("LoadLibraryExA", loadLibraryExA, &Hook_LoadLibraryExA,
-        s_originalLoadLibraryExA);
 #else
     auto dlopenFunction = reinterpret_cast<Dlopen_t>(dlsym(RTLD_DEFAULT, "dlopen"));
     if (!dlopenFunction)
@@ -257,17 +321,14 @@ void Install()
     }
 
     InstallLoaderHook("dlopen", dlopenFunction, &Hook_dlopen, s_originalDlopen);
-#endif
 
-    s_hookInstalled = true;
-
-    // Usually the codec is loaded lazily, but if an embedding launcher loaded it
-    // before InstallGC, patch it now or refuse to start without a safe guard.
     if (Platform::GetModuleBitness("vaudio_celt") != 0 && !IsAlreadyLoadedCeltSafe())
     {
         Platform::Error("voiceinit guard: an already-loaded CELT module is unsupported");
     }
+#endif
 
+    s_guardInstalled = true;
     Platform::Print("voiceinit guard: armed before client engine startup\n");
 }
 
