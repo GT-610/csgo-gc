@@ -18,6 +18,7 @@ namespace
 static std::mutex s_patchMutex;
 static bool s_guardInstalled;
 static bool s_patchResultLogged;
+static bool s_patchFailed;
 
 #ifndef _WIN32
 static funchook_t *s_funchook;
@@ -144,6 +145,10 @@ static Dlopen_t s_originalDlopen;
 static bool MakeCeltVersionCheckSafe(uint8_t *codeStart, size_t codeSize)
 {
     std::lock_guard lock{ s_patchMutex };
+    if (s_patchFailed)
+    {
+        return false;
+    }
 
     size_t opcodeOffset = 0;
     CeltVersionCheckStatus status = FindCeltVersionCheck(codeStart, codeSize, opcodeOffset);
@@ -151,9 +156,15 @@ static bool MakeCeltVersionCheckSafe(uint8_t *codeStart, size_t codeSize)
     if (status == CeltVersionCheckStatus::NeedsPatch)
     {
         const uint8_t originalOpcode = codeStart[opcodeOffset];
-        const uint8_t safeOpcode = originalOpcode == 0x8D ? 0x83 : 0x73;
+        uint8_t safeOpcode = 0;
+        if (!GetSafeCeltBranchOpcode(originalOpcode, safeOpcode) || safeOpcode == originalOpcode)
+        {
+            return false;
+        }
+
         if (!Platform::WriteToProtectedMemory(codeStart + opcodeOffset, &safeOpcode, 1, true))
         {
+            s_patchFailed = true;
             return false;
         }
 
@@ -161,6 +172,7 @@ static bool MakeCeltVersionCheckSafe(uint8_t *codeStart, size_t codeSize)
         status = FindCeltVersionCheck(codeStart, codeSize, verifiedOffset);
         if (status != CeltVersionCheckStatus::AlreadyPatched || verifiedOffset != opcodeOffset)
         {
+            s_patchFailed = true;
             return false;
         }
     }
@@ -262,7 +274,15 @@ static void *Hook_dlopen(const char *fileName, int flags)
         return module;
     }
 
-    if (IsAlreadyLoadedCeltSafe())
+    // dlopen returned a retained reference. Resolve the codec factory from that
+    // handle and locate its containing image so a similarly named client/server
+    // module cannot satisfy verification for a different returned image.
+    void *factory = dlsym(module, "CreateInterface");
+    uint8_t *codeStart = nullptr;
+    uint8_t *codeEnd = nullptr;
+    if (factory && Platform::GetModuleCodeSectionFromAddress(factory, &codeStart, &codeEnd)
+        && codeStart && codeEnd && codeEnd > codeStart
+        && MakeCeltVersionCheckSafe(codeStart, static_cast<size_t>(codeEnd - codeStart)))
     {
         return module;
     }

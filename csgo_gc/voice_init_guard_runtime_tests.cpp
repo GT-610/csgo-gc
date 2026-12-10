@@ -58,18 +58,28 @@ static bool PatchLoadedCelt(HMODULE module)
             return false;
         }
 
+        uint8_t safeOpcode = 0;
+        if (!VoiceInitGuard::GetSafeCeltBranchOpcode(start[offset], safeOpcode)
+            || safeOpcode == start[offset])
+        {
+            return false;
+        }
+
         DWORD oldProtect = 0;
         if (!VirtualProtect(start + offset, 1, PAGE_EXECUTE_READWRITE, &oldProtect))
         {
             return false;
         }
 
-        const uint8_t safeOpcode = 0x83;
         memcpy(start + offset, &safeOpcode, 1);
-        FlushInstructionCache(GetCurrentProcess(), start + offset, 1);
+        const bool cacheSyncOk = FlushInstructionCache(GetCurrentProcess(), start + offset, 1) != FALSE;
 
         DWORD ignored = 0;
-        VirtualProtect(start + offset, 1, oldProtect, &ignored);
+        const bool restoreOk = VirtualProtect(start + offset, 1, oldProtect, &ignored) != FALSE;
+        if (!cacheSyncOk || !restoreOk)
+        {
+            return false;
+        }
 
         size_t verifiedOffset = 0;
         return VoiceInitGuard::FindCeltVersionCheck(start, size, verifiedOffset)

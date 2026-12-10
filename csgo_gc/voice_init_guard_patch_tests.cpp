@@ -37,6 +37,18 @@ static constexpr size_t kFalseReturnOffset = 48;
 static constexpr size_t kCodeSize = kFalseReturnOffset + sizeof(kFalseReturn);
 static constexpr size_t kBranchOpcodeOffset = 4;
 static constexpr size_t kBranchDisplacementOffset = 6;
+static constexpr size_t kShortFalseReturnOffset = 32;
+static constexpr size_t kShortCodeSize = kShortFalseReturnOffset + sizeof(kFalseReturn);
+
+static void BuildShortVulnerable(uint8_t *code)
+{
+    memset(code, 0x90, kShortCodeSize);
+    memcpy(code, kPrologue, 3); // cmp eax, 4
+    code[3] = 0x7D; // short jge
+    code[4] = static_cast<uint8_t>(kShortFalseReturnOffset - 5);
+    memcpy(code + 5, kPrologue + 9, 9); // table-load instruction prefix
+    memcpy(code + kShortFalseReturnOffset, kFalseReturn, sizeof(kFalseReturn));
+}
 
 static void BuildVulnerable(uint8_t *code)
 {
@@ -65,6 +77,21 @@ int main()
         "patched sequence is recognised as already safe");
     Check(offset == kBranchOpcodeOffset, "patched offset is unchanged");
 
+    uint8_t shortCode[kShortCodeSize];
+    BuildShortVulnerable(shortCode);
+    Check(VoiceInitGuard::FindCeltVersionCheck(shortCode, sizeof(shortCode), offset)
+            == VoiceInitGuard::CeltVersionCheckStatus::NeedsPatch,
+        "short-form vulnerable branch is recognised");
+    Check(offset == 3, "short-form branch opcode offset is reported");
+    uint8_t safeShortOpcode = 0;
+    Check(VoiceInitGuard::GetSafeCeltBranchOpcode(shortCode[offset], safeShortOpcode)
+            && safeShortOpcode == 0x73,
+        "short JGE maps to short JAE");
+    shortCode[offset] = safeShortOpcode;
+    Check(VoiceInitGuard::FindCeltVersionCheck(shortCode, sizeof(shortCode), offset)
+            == VoiceInitGuard::CeltVersionCheckStatus::AlreadyPatched,
+        "short-form safe branch is recognised");
+
     // A second copy means the signature is ambiguous. Guessing which one is the
     // real check would risk patching unrelated code, so it must be refused.
     uint8_t duplicated[kCodeSize * 2];
@@ -73,6 +100,22 @@ int main()
     Check(VoiceInitGuard::FindCeltVersionCheck(duplicated, sizeof(duplicated), offset)
             == VoiceInitGuard::CeltVersionCheckStatus::Unsupported,
         "ambiguous match is refused");
+
+    uint8_t validThenInvalid[100];
+    memset(validThenInvalid, 0x90, sizeof(validThenInvalid));
+    BuildVulnerable(validThenInvalid);
+    constexpr size_t kInvalidCandidateOffset = 64;
+    memcpy(validThenInvalid + kInvalidCandidateOffset, kPrologue, 3);
+    validThenInvalid[kInvalidCandidateOffset + 3] = 0x0F;
+    validThenInvalid[kInvalidCandidateOffset + 4] = 0x8D;
+    const int32_t invalidCandidateDisplacement = static_cast<int32_t>(kFalseReturnOffset)
+        - static_cast<int32_t>(kInvalidCandidateOffset + 3 + 6);
+    memcpy(validThenInvalid + kInvalidCandidateOffset + 5,
+        &invalidCandidateDisplacement, sizeof(invalidCandidateDisplacement));
+    Check(VoiceInitGuard::FindCeltVersionCheck(validThenInvalid, sizeof(validThenInvalid), offset)
+            == VoiceInitGuard::CeltVersionCheckStatus::NeedsPatch,
+        "valid match remains selected before an invalid later candidate");
+    Check(offset == kBranchOpcodeOffset, "invalid later candidate does not overwrite the valid offset");
 
     // A comparison with the right shape but no four-entry table access behind
     // it is not this bug and must not be touched.
@@ -101,6 +144,24 @@ int main()
     Check(VoiceInitGuard::FindCeltVersionCheck(code, kCodeSize - 1, offset)
             == VoiceInitGuard::CeltVersionCheckStatus::Unsupported,
         "truncated code section is refused");
+
+    uint8_t truncatedTableInstruction[37];
+    memset(truncatedTableInstruction, 0x90, sizeof(truncatedTableInstruction));
+    constexpr size_t kLateCompareOffset = 16;
+    constexpr size_t kLateBranchOffset = kLateCompareOffset + 3;
+    constexpr size_t kLateFallthroughOffset = kLateBranchOffset + 6;
+    memcpy(truncatedTableInstruction, kFalseReturn, sizeof(kFalseReturn));
+    memcpy(truncatedTableInstruction + kLateCompareOffset, kPrologue, 3);
+    truncatedTableInstruction[kLateBranchOffset] = 0x0F;
+    truncatedTableInstruction[kLateBranchOffset + 1] = 0x8D;
+    const int32_t backToFalseReturn = -static_cast<int32_t>(kLateFallthroughOffset);
+    memcpy(truncatedTableInstruction + kLateBranchOffset + 2,
+        &backToFalseReturn, sizeof(backToFalseReturn));
+    memcpy(truncatedTableInstruction + kLateFallthroughOffset, kPrologue + 9, 9);
+    Check(VoiceInitGuard::FindCeltVersionCheck(
+            truncatedTableInstruction, sizeof(truncatedTableInstruction), offset)
+            == VoiceInitGuard::CeltVersionCheckStatus::Unsupported,
+        "incomplete table-load displacement at section end is refused");
 
     Check(VoiceInitGuard::FindCeltVersionCheck(nullptr, 0, offset)
             == VoiceInitGuard::CeltVersionCheckStatus::Unsupported,

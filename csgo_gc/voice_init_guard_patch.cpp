@@ -1,7 +1,6 @@
 #include "voice_init_guard_patch.h"
 
 #include <cstring>
-#include <limits>
 
 namespace VoiceInitGuard
 {
@@ -23,6 +22,25 @@ static bool IsFalseReturnPath(const uint8_t *code, size_t codeSize, size_t offse
 }
 
 } // namespace
+
+bool GetSafeCeltBranchOpcode(uint8_t branchOpcode, uint8_t &safeOpcode)
+{
+    switch (branchOpcode)
+    {
+    case 0x8D: // near JGE
+        safeOpcode = 0x83; // near JAE
+        return true;
+    case 0x7D: // short JGE
+        safeOpcode = 0x73; // short JAE
+        return true;
+    case 0x83: // already-safe near JAE
+    case 0x73: // already-safe short JAE
+        safeOpcode = branchOpcode;
+        return true;
+    default:
+        return false;
+    }
+}
 
 CeltVersionCheckStatus FindCeltVersionCheck(const uint8_t *code, size_t codeSize,
     size_t &branchOpcodeOffset)
@@ -53,6 +71,7 @@ CeltVersionCheckStatus FindCeltVersionCheck(const uint8_t *code, size_t codeSize
         }
 
         const size_t branchOffset = compareOffset + sizeof(CompareEaxVersion);
+        size_t candidateOpcodeOffset = 0;
         size_t fallthroughOffset = 0;
         size_t branchTarget = 0;
         uint8_t branchOpcode = 0;
@@ -70,7 +89,7 @@ CeltVersionCheckStatus FindCeltVersionCheck(const uint8_t *code, size_t codeSize
             }
 
             branchOpcode = code[branchOffset + 1];
-            matchedOpcodeOffset = branchOffset + 1;
+            candidateOpcodeOffset = branchOffset + 1;
             fallthroughOffset = branchOffset + 6;
             branchTarget = static_cast<size_t>(target);
         }
@@ -85,7 +104,7 @@ CeltVersionCheckStatus FindCeltVersionCheck(const uint8_t *code, size_t codeSize
             }
 
             branchOpcode = code[branchOffset];
-            matchedOpcodeOffset = branchOffset;
+            candidateOpcodeOffset = branchOffset;
             fallthroughOffset = branchOffset + 2;
             branchTarget = static_cast<size_t>(target);
         }
@@ -97,13 +116,17 @@ CeltVersionCheckStatus FindCeltVersionCheck(const uint8_t *code, size_t codeSize
         // This exact sequence is the vulnerable four-entry table access in the
         // supported x86 CELT codec. Requiring both the table access and the
         // false-return target keeps a coincidental comparison from being patched.
-        if (!Matches(code, codeSize, fallthroughOffset, IndexTable, sizeof(IndexTable))
+        constexpr size_t IndexTableInstructionSize = sizeof(IndexTable) + sizeof(uint32_t);
+        if (fallthroughOffset > codeSize
+            || codeSize - fallthroughOffset < IndexTableInstructionSize
+            || !Matches(code, codeSize, fallthroughOffset, IndexTable, sizeof(IndexTable))
             || !IsFalseReturnPath(code, codeSize, branchTarget))
         {
             continue;
         }
 
         ++matchCount;
+        matchedOpcodeOffset = candidateOpcodeOffset;
         alreadyPatched = branchOpcode == 0x83 || branchOpcode == 0x73;
     }
 

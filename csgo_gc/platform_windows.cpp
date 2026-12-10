@@ -308,6 +308,24 @@ bool GetModuleCodeSection(std::string_view moduleName, uint8_t **start, uint8_t 
     return GetCodeSection(module, start, end);
 }
 
+bool GetModuleCodeSectionFromAddress(void *address, uint8_t **start, uint8_t **end)
+{
+    if (!address || !start || !end)
+    {
+        return false;
+    }
+
+    HMODULE module = nullptr;
+    constexpr DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+        | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    if (!GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(address), &module))
+    {
+        return false;
+    }
+
+    return GetCodeSection(module, start, end);
+}
+
 int GetModuleBitness(std::string_view moduleName)
 {
     HMODULE module = GetLoadedModule(moduleName);
