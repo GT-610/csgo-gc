@@ -49,6 +49,11 @@ bool WriteToProtectedMemory(void *address, const void *data, size_t size, bool n
 // lazily after startup.
 bool GetModuleCodeSection(std::string_view moduleName, uint8_t **start, uint8_t **end);
 
+// Find the executable section containing an address from a loaded module.
+// Use this when a loader handle has already resolved a symbol and name-based
+// lookup could select a different image with a similar basename.
+bool GetModuleCodeSectionFromAddress(void *address, uint8_t **start, uint8_t **end);
+
 // Number of bits in an already loaded module (32 or 64), or 0 when the module is
 // not loaded or its format is not recognised. Callers that decode instructions need
 // this because the decode width must match the module, and guessing it would

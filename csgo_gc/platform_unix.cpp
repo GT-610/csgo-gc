@@ -465,6 +465,77 @@ static bool GetCodeSection(const char *name, uint8_t **pstart, uint8_t **pend)
 }
 #endif
 
+bool GetModuleCodeSectionFromAddress(void *address, uint8_t **start, uint8_t **end)
+{
+    if (!address || !start || !end)
+    {
+        return false;
+    }
+
+#if defined(__APPLE__)
+    Dl_info symbolInfo{};
+    if (!dladdr(address, &symbolInfo) || !symbolInfo.dli_fbase)
+    {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < _dyld_image_count(); ++i)
+    {
+        const mach_header *imageHeader = _dyld_get_image_header(i);
+        if (reinterpret_cast<const void *>(imageHeader) != symbolInfo.dli_fbase)
+        {
+            continue;
+        }
+
+        auto *header = reinterpret_cast<mach_header_64 *>(const_cast<mach_header *>(imageHeader));
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        return GetModuleCodeSection(header, slide, start, end);
+    }
+
+    return false;
+#else
+    struct AddressSection
+    {
+        uintptr_t address;
+        uint8_t *start;
+        uint8_t *end;
+    } section{ reinterpret_cast<uintptr_t>(address), nullptr, nullptr };
+
+    auto callback = [](dl_phdr_info *image, size_t, void *data)
+    {
+        auto *result = static_cast<AddressSection *>(data);
+        for (int i = 0; i < image->dlpi_phnum; ++i)
+        {
+            const ElfW(Phdr) &header = image->dlpi_phdr[i];
+            if (header.p_type != PT_LOAD || !(header.p_flags & PF_X))
+            {
+                continue;
+            }
+
+            uintptr_t segmentStart = static_cast<uintptr_t>(image->dlpi_addr + header.p_vaddr);
+            uintptr_t segmentEnd = segmentStart + header.p_memsz;
+            if (result->address >= segmentStart && result->address < segmentEnd)
+            {
+                result->start = reinterpret_cast<uint8_t *>(segmentStart);
+                result->end = reinterpret_cast<uint8_t *>(segmentEnd);
+                return 1;
+            }
+        }
+
+        return 0;
+    };
+
+    if (!dl_iterate_phdr(callback, &section) || !section.start || !section.end)
+    {
+        return false;
+    }
+
+    *start = section.start;
+    *end = section.end;
+    return true;
+#endif
+}
+
 static uint8_t *FindUint32FromCode(uint8_t *start, uint8_t *end, uint32_t value)
 {
     void *result = memmem(start, end - start, &value, sizeof(value));
