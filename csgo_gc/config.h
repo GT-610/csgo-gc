@@ -49,6 +49,7 @@ public:
     // Experimental Issue #192 NetworkingSockets probe. Off by default.
     bool m_networkingSocketsProbe{ false };
     uint32_t m_networkingSocketsProbePauseCallbacksMs{};
+    bool m_networkingSocketsProbeSingleClose{};
 
     // Optional Watch page passthrough to the Valve GC on AppID 730.
     // The local ClientGC uses the bundled tournament archive by default.

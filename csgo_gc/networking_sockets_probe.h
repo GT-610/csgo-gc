@@ -16,18 +16,20 @@ public:
     NetworkingSocketsProbe &operator=(const NetworkingSocketsProbe &) = delete;
 
     void Configure(ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-        bool enabled, uint32_t pauseCallbacksMs = 0);
+        bool enabled, uint32_t pauseCallbacksMs = 0, bool singleClose = false);
     bool Start();
     void Tick();
     void Stop();
     bool IsActive() const { return m_active.load(std::memory_order_acquire); }
     bool Enabled() const { return m_enabled; }
+    bool SingleCloseEnabled() const { return m_singleClose; }
     bool NormalCallbacksPaused() const;
     static bool ShouldPauseNormalCallbacks();
 
     // These queue work for the owning GC worker; they never call Steam on the caller thread.
     void ConnectToClient(uint64_t steamId);
     void DisconnectClient(uint64_t steamId);
+    void ArmSingleClose(uint64_t steamId);
     static void SetClientExpectedPeer(uint64_t steamId);
 
 private:
@@ -48,6 +50,8 @@ private:
     void HandleConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info);
     void ProcessCommands();
     void ProcessStatusChanges();
+    void ProcessSingleClose(std::chrono::steady_clock::time_point now);
+    void DialClient(uint64_t steamId);
     void AcceptIncoming(HSteamNetConnection connection, uint64_t peer);
     void ReceiveMessages();
     void SendPing(HSteamNetConnection connection);
@@ -72,8 +76,14 @@ private:
     std::mutex m_statusChangeMutex;
     std::vector<SteamNetConnectionStatusChangedCallback_t> m_statusChanges;
     std::atomic<bool> m_active{};
+    std::atomic<uint64_t> m_singleCloseArmedPeer{};
+    uint64_t m_singleRedialPeer{};
+    std::chrono::steady_clock::time_point m_singleCloseAt{};
+    std::chrono::steady_clock::time_point m_singleRedialAt{};
     uint64_t m_nextSequence{};
     bool m_enabled{};
+    bool m_singleClose{};
+    bool m_singleCloseFired{};
     bool m_started{};
     bool m_stopping{};
     bool m_pauseAnnounced{};

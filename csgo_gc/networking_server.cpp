@@ -22,13 +22,13 @@ static uint64_t NewInstanceId()
 
 NetworkingServer::NetworkingServer(ISteamNetworkingMessages *networkingMessages,
     ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-    bool probeEnabled, uint32_t pauseCallbacksMs)
+    bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose)
     : m_networkingMessages{ networkingMessages }
     , m_instance{ NewInstanceId() }
     , m_sessionRequest{ this, &NetworkingServer::OnSessionRequest }
     , m_sessionFailed{ this, &NetworkingServer::OnSessionFailed }
 {
-    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs);
+    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs, singleClose);
 }
 
 uint64_t NetworkingServer::TransportGeneration(uint64_t steamId) const
@@ -205,7 +205,13 @@ void NetworkingServer::SendStatus(uint64_t steamId, ClientSession &session,
     std::chrono::steady_clock::time_point now)
 {
     auto message = InventorySync::BuildStatus({ session.cacheSyncId, session.cacheRevision, session.cacheReady });
-    SendMessageToUser(m_networkingMessages, steamId, message.Data(), message.Size(), NetMessageHandshakeSendFlags);
+    const auto result = SendMessageToUser(m_networkingMessages, steamId, message.Data(), message.Size(), NetMessageHandshakeSendFlags);
+    if (m_socketsProbe.SingleCloseEnabled())
+    {
+        Platform::Print("NetworkingServer: Messages status for %llu (transport generation %llu, cache instance %llu, cache generation %llu, revision %llu, ready %d, recovery pending %d, send result %d)\n",
+            steamId, session.transportGeneration, session.cacheSyncId.instance, session.cacheSyncId.generation,
+            session.cacheRevision, int(session.cacheReady), int(session.transportRecoveryPending), static_cast<int>(result));
+    }
     session.nextStatus = now + ConnectRetryIdleDelay;
 }
 

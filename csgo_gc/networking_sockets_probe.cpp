@@ -9,6 +9,9 @@ constexpr uint8_t ProbePing = 1;
 constexpr uint8_t ProbePong = 2;
 constexpr auto PingInterval = std::chrono::seconds{ 2 };
 constexpr auto PingExpiry = std::chrono::seconds{ 30 };
+constexpr auto SingleCloseDelay = std::chrono::seconds{ 8 };
+constexpr auto SingleRedialDelay = std::chrono::seconds{ 2 };
+constexpr int SingleCloseReason = k_ESteamNetConnectionEnd_AppException_Min + 47;
 
 struct ProbeFrame
 {
@@ -42,12 +45,13 @@ NetworkingSocketsProbe::~NetworkingSocketsProbe()
 }
 
 void NetworkingSocketsProbe::Configure(ISteamNetworkingSockets *sockets,
-    ISteamNetworkingUtils *utils, bool enabled, uint32_t pauseCallbacksMs)
+    ISteamNetworkingUtils *utils, bool enabled, uint32_t pauseCallbacksMs, bool singleClose)
 {
     assert(!m_started);
     m_sockets = sockets;
     m_utils = utils;
     m_enabled = enabled;
+    m_singleClose = enabled && singleClose;
     m_pauseCallbacksMs = std::min(pauseCallbacksMs, 120000u);
 }
 
@@ -102,11 +106,12 @@ void NetworkingSocketsProbe::Tick()
     m_sockets->RunCallbacks();
     ProcessStatusChanges();
     ProcessCommands();
+    const auto now = std::chrono::steady_clock::now();
+    ProcessSingleClose(now);
     ReceiveMessages();
 
     if (m_role == Role::Server)
     {
-        const auto now = std::chrono::steady_clock::now();
         for (const auto &[peer, connection] : m_serverConnections)
         {
             auto lastPing = m_lastPingByPeer.find(peer);
@@ -193,9 +198,60 @@ void NetworkingSocketsProbe::DisconnectClient(uint64_t steamId)
     m_commands.push_back({ CommandType::Disconnect, steamId });
 }
 
+void NetworkingSocketsProbe::ArmSingleClose(uint64_t steamId)
+{
+    if (m_role != Role::Client || !m_singleClose || !steamId) return;
+    m_singleCloseArmedPeer.store(steamId, std::memory_order_release);
+}
+
 void NetworkingSocketsProbe::SetClientExpectedPeer(uint64_t steamId)
 {
     s_expectedClientPeer.store(steamId, std::memory_order_release);
+}
+
+void NetworkingSocketsProbe::ProcessSingleClose(std::chrono::steady_clock::time_point now)
+{
+    if (!m_singleClose) return;
+    if (m_role == Role::Server)
+    {
+        if (!m_singleRedialPeer || now < m_singleRedialAt) return;
+        const uint64_t peer = std::exchange(m_singleRedialPeer, 0);
+        if (!m_serverConnections.contains(peer))
+        {
+            Log("single-close redial attempt", peer);
+            DialClient(peer);
+        }
+        return;
+    }
+
+    const uint64_t peer = m_singleCloseArmedPeer.load(std::memory_order_acquire);
+    if (m_singleCloseFired || !peer || !m_clientConnection || !IsActive()
+        || m_clientPeer != peer || s_expectedClientPeer.load(std::memory_order_acquire) != peer)
+    {
+        m_singleCloseAt = {};
+        return;
+    }
+    if (m_singleCloseAt == std::chrono::steady_clock::time_point{})
+    {
+        m_singleCloseAt = now + SingleCloseDelay;
+        Log("single-close armed after Messages ACK", peer, m_clientConnection);
+        return;
+    }
+    if (now < m_singleCloseAt) return;
+
+    m_singleCloseFired = true;
+    const auto connection = m_clientConnection;
+    if (m_sockets->CloseConnection(connection, SingleCloseReason, "issue192 controlled probe close", false))
+    {
+        m_clientConnection = 0;
+        m_clientPeer = 0;
+        m_active.store(false, std::memory_order_release);
+        Log("single-close fired", peer, connection);
+    }
+    else
+    {
+        Log("single-close failed", peer, connection);
+    }
 }
 
 void NetworkingSocketsProbe::ProcessCommands()
@@ -208,6 +264,7 @@ void NetworkingSocketsProbe::ProcessCommands()
 
     for (const Command &command : commands)
     {
+        if (m_singleRedialPeer == command.steamId) m_singleRedialPeer = 0;
         if (command.type == CommandType::Disconnect)
         {
             ClosePeer(command.steamId, "game auth session ended");
@@ -216,23 +273,26 @@ void NetworkingSocketsProbe::ProcessCommands()
 
         if (m_serverConnections.contains(command.steamId))
             ClosePeer(command.steamId, "replacing probe connection for new auth session");
-
-        SteamNetworkingIdentity identity;
-        identity.SetSteamID64(command.steamId);
-        SteamNetworkingConfigValue_t option{};
-        option.SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged,
-            reinterpret_cast<void *>(&OnConnectionStatusChanged));
-        HSteamNetConnection connection = m_sockets->ConnectP2P(
-            identity, VirtualPort, 1, &option);
-        if (connection == k_HSteamNetConnection_Invalid)
-        {
-            Log("ConnectP2P failed", command.steamId);
-            continue;
-        }
-        m_serverConnections[command.steamId] = connection;
-        m_serverPeers[connection] = command.steamId;
-        Log("server initiated P2P connection", command.steamId, connection);
+        DialClient(command.steamId);
     }
+}
+
+void NetworkingSocketsProbe::DialClient(uint64_t steamId)
+{
+    SteamNetworkingIdentity identity;
+    identity.SetSteamID64(steamId);
+    SteamNetworkingConfigValue_t option{};
+    option.SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged,
+        reinterpret_cast<void *>(&OnConnectionStatusChanged));
+    const HSteamNetConnection connection = m_sockets->ConnectP2P(identity, VirtualPort, 1, &option);
+    if (connection == k_HSteamNetConnection_Invalid)
+    {
+        Log("ConnectP2P failed", steamId);
+        return;
+    }
+    m_serverConnections[steamId] = connection;
+    m_serverPeers[connection] = steamId;
+    Log("server initiated P2P connection", steamId, connection);
 }
 
 void NetworkingSocketsProbe::OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info)
@@ -361,6 +421,15 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(SteamNetConnectionSta
             auto peer = m_serverPeers.find(info->m_hConn);
             if (peer != m_serverPeers.end())
             {
+                if (m_singleClose && !m_singleCloseFired
+                    && state == k_ESteamNetworkingConnectionState_ClosedByPeer
+                    && info->m_info.m_eEndReason == SingleCloseReason)
+                {
+                    m_singleCloseFired = true;
+                    m_singleRedialPeer = peer->second;
+                    m_singleRedialAt = std::chrono::steady_clock::now() + SingleRedialDelay;
+                    Log("single-close ClosedByPeer; scheduling one redial", peer->second, info->m_hConn);
+                }
                 m_serverConnections.erase(peer->second);
                 m_lastPingByPeer.erase(peer->second);
                 m_serverPeers.erase(peer);
@@ -383,7 +452,19 @@ void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint
             peer, connection);
     }
 
+    const bool logAccept = m_singleClose && m_singleCloseFired;
+    SteamNetConnectionInfo_t before{};
+    const bool hadInfo = logAccept && m_sockets->GetConnectionInfo(connection, &before);
     const EResult accepted = m_sockets->AcceptConnection(connection);
+    if (logAccept)
+    {
+        SteamNetConnectionInfo_t after{};
+        const bool hasInfo = m_sockets->GetConnectionInfo(connection, &after);
+        Platform::Print("NetworkingSocketsProbe: redial AcceptConnection result=%d before=%d after=%d end_reason=%d (peer=%llu handle=%u)\n",
+            static_cast<int>(accepted), hadInfo ? static_cast<int>(before.m_eState) : -1,
+            hasInfo ? static_cast<int>(after.m_eState) : -1, hasInfo ? after.m_eEndReason : 0,
+            peer, connection);
+    }
     if (accepted != k_EResultOK)
     {
         Log("AcceptConnection failed", peer, connection);

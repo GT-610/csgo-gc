@@ -40,6 +40,8 @@ GCConfig::GCConfig()
     m_networkingSocketsProbe = config.GetNumber("networking_sockets_probe", m_networkingSocketsProbe);
     m_networkingSocketsProbePauseCallbacksMs = config.GetNumber(
         "networking_sockets_probe_pause_callbacks_ms", m_networkingSocketsProbePauseCallbacksMs);
+    m_networkingSocketsProbeSingleClose = config.GetNumber(
+        "networking_sockets_probe_single_close", m_networkingSocketsProbeSingleClose);
 
     if (const KeyValue *watch = config.GetSubkey("watch_passthrough"))
     {

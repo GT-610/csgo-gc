@@ -14,7 +14,7 @@ class NetworkingServer : public GCWorkerService
 public:
     NetworkingServer(ISteamNetworkingMessages *networkingMessages,
         ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-        bool probeEnabled, uint32_t pauseCallbacksMs);
+        bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false);
     explicit NetworkingServer(ISteamNetworkingMessages *networkingMessages)
         : NetworkingServer(networkingMessages, nullptr, nullptr, false, 0) {}
 
