@@ -52,6 +52,11 @@ protected:
         uint64_t generation = 0);
     uint64_t EventGeneration() const { return m_eventGeneration; }
 
+    // Worker-only timer. No periodic wakeups for servers or ordinary GC users.
+    using WorkerClock = std::chrono::steady_clock;
+    std::optional<WorkerClock::time_point> m_workerDeadline;
+    virtual void OnWorkerDeadline() {}
+
 private:
     uint64_t m_eventGeneration{}; // only accessed on the GC worker
     virtual void HandleEvent(GCEvent type, uint64_t id, const std::vector<uint8_t> &buffer) = 0;

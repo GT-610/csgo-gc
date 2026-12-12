@@ -556,9 +556,11 @@ const ClientGC::RconCommandDef *ClientGC::RconCommands(size_t &count)
         { "refresh_inventory", "refresh_inventory", &ClientGC::RconRefreshInventory },
         { "save_inventory", "save_inventory", &ClientGC::RconSaveInventory },
         { "gcmm_status", "gcmm_status", &ClientGC::RconGCMMStatus },
-        { "gcmm_reserve", "gcmm_reserve search_id=N reservationid=N match_id=N accounts=ids ip=a.b.c.d port=N serverid=N map=name game_type=N", &ClientGC::RconGCMMReserve },
-        { "gcmm_commit", "gcmm_commit search_id=N reservationid=N match_id=N", &ClientGC::RconGCMMCommit },
-        { "gcmm_cancel", "gcmm_cancel search_id=N", &ClientGC::RconGCMMCancel },
+        { "gcmm_claim", "gcmm_claim search_id=N nonce=N lease=N [ttl_ms=N]", &ClientGC::RconGCMMClaim },
+        { "gcmm_drop", "gcmm_drop search_id=N nonce=N lease=N", &ClientGC::RconGCMMDrop },
+        { "gcmm_reserve", "gcmm_reserve search_id=N reservationid=N match_id=N accounts=ids ip=a.b.c.d port=N serverid=N map=name game_type=N [nonce=N lease=N]", &ClientGC::RconGCMMReserve },
+        { "gcmm_commit", "gcmm_commit search_id=N reservationid=N match_id=N [nonce=N lease=N]", &ClientGC::RconGCMMCommit },
+        { "gcmm_cancel", "gcmm_cancel search_id=N [nonce=N lease=N]", &ClientGC::RconGCMMCancel },
         { "mm_update", "mm_update [matchmaking=N] [waiting=ids] [ongoing=ids] [error=text] ...",
             &ClientGC::RconMatchmakingUpdate },
         { "mm_reserve", "mm_reserve [server_address=ip:port] [ip=a.b.c.d] [port=N] [serverid=N] "
@@ -1173,6 +1175,7 @@ std::string ClientGC::RconMatchmakingAbandon(const RconRequest &request)
 
     m_probeOngoingMatch.reset();
     m_gcmmReservation.reset();
+    ClearGCMMLease();
     m_gcmmPhase = GCMMPhase::Idle;
     SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientAbandon, message);
     return "OK sent 9112 bytes=" + std::to_string(message.ByteSizeLong());

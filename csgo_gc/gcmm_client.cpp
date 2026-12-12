@@ -49,6 +49,30 @@ std::string SearchOwner(const Arguments &args, uint64_t current, uint64_t &searc
     return {};
 }
 
+uint64_t SearchNonce()
+{
+    try
+    {
+        std::random_device random;
+        return (uint64_t{random()} << 32) | random();
+    }
+    catch (const std::exception &)
+    {
+        // Do not terminate the GC worker or let a restarted client reuse a
+        // predictable owner. Legacy (non-leased) control still works.
+        Platform::Print("GCMM: cannot generate a search nonce, claims unavailable\n");
+        return 0;
+    }
+}
+
+bool LeaseMatches(const Arguments &args, uint64_t nonce, uint64_t lease)
+{
+    if (!lease) return !args.contains("nonce") && !args.contains("lease");
+    uint64_t suppliedNonce{}, suppliedLease{};
+    return nonce && args.contains("nonce") && Number(args.at("nonce"), suppliedNonce) && nonce == suppliedNonce
+        && args.contains("lease") && Number(args.at("lease"), suppliedLease) && lease == suppliedLease;
+}
+
 std::string Hex(uint64_t value)
 {
     std::ostringstream text;
@@ -79,6 +103,7 @@ std::string ClientGC::RconGCMMStatus(const RconRequest &request)
     switch (m_gcmmPhase)
     {
     case GCMMPhase::Searching: phase = "searching"; break;
+    case GCMMPhase::Claimed: phase = "claimed"; break;
     case GCMMPhase::Reserved: phase = "reserved"; break;
     case GCMMPhase::Committed: phase = "committed"; break;
     case GCMMPhase::Idle: break;
@@ -87,7 +112,8 @@ std::string ClientGC::RconGCMMStatus(const RconRequest &request)
     json << "OK {\"protocol\":\"gcmm/1\",\"role\":\"client\",\"enabled\":"
         << (GetConfig().m_gcmmEnabled ? "true" : "false") << ",\"steam_id\":\"" << m_steamId
         << "\",\"account_id\":" << AccountId() << ",\"search_id\":\"" << m_gcmmSearchId
-        << "\",\"phase\":\"" << phase << "\",\"request\":{\"account_ids\":[";
+        << "\",\"nonce\":\"" << m_gcmmSearchNonce << "\",\"leased\":" << (m_gcmmLease ? "true" : "false")
+        << ",\"phase\":\"" << phase << "\",\"request\":{\"account_ids\":[";
     for (int i = 0; i < m_gcmmRequest.account_ids_size(); ++i)
     {
         if (i) json << ',';
@@ -114,6 +140,63 @@ std::string ClientGC::RconGCMMStatus(const RconRequest &request)
     return json.str();
 }
 
+void ClientGC::ClearGCMMLease()
+{
+    m_gcmmLease = 0;
+    m_workerDeadline.reset();
+}
+
+void ClientGC::DropGCMMClaim()
+{
+    // No native offer was shown. Keep searching, but fence off late claims.
+    ClearGCMMLease();
+    m_gcmmSearchNonce = SearchNonce();
+    m_gcmmPhase = GCMMPhase::Searching;
+}
+
+void ClientGC::OnWorkerDeadline()
+{
+    if (m_gcmmPhase == GCMMPhase::Claimed) DropGCMMClaim();
+    else if (m_gcmmPhase == GCMMPhase::Reserved && m_gcmmLease) CancelGCMMSearch();
+}
+
+std::string ClientGC::RconGCMMClaim(const RconRequest &request)
+{
+    if (!GetConfig().m_gcmmEnabled) return "ERR disabled GCMM is disabled";
+    Arguments args;
+    if (auto error = ArgumentsFor(request.args, {"search_id", "nonce", "lease", "ttl_ms"}, args); !error.empty()) return error;
+    uint64_t search{}, lease{}, ttlMs{110000};
+    if (args.contains("ttl_ms") && (!Number(args.at("ttl_ms"), ttlMs) || ttlMs < 100 || ttlMs > 110000))
+        return "ERR invalid_argument ttl_ms must be 100..110000";
+    if (auto error = SearchOwner(args, m_gcmmSearchId, search); !error.empty()) return error;
+    if (!args.contains("lease") || !Number(args.at("lease"), lease) || !lease)
+        return "ERR invalid_argument nonzero lease required";
+    if (!LeaseMatches(args, m_gcmmSearchNonce, lease)) return "ERR stale_lease search nonce changed";
+    if (m_gcmmPhase == GCMMPhase::Claimed && m_gcmmLease == lease) return RconGCMMStatus({});
+    if (m_gcmmPhase != GCMMPhase::Searching) return "ERR conflict search unavailable";
+    m_gcmmLease = lease;
+    m_gcmmPhase = GCMMPhase::Claimed;
+    // A duplicate claim is not a renewal. The entire transaction also has a
+    // hard deadline in case the local controller exits after preparing.
+    const auto now = WorkerClock::now();
+    m_gcmmCommitDeadline = now + std::chrono::milliseconds(ttlMs);
+    m_workerDeadline = std::min(m_gcmmCommitDeadline, now + std::chrono::seconds{15});
+    return RconGCMMStatus({});
+}
+
+std::string ClientGC::RconGCMMDrop(const RconRequest &request)
+{
+    if (!GetConfig().m_gcmmEnabled) return "ERR disabled GCMM is disabled";
+    Arguments args;
+    if (auto error = ArgumentsFor(request.args, {"search_id", "nonce", "lease"}, args); !error.empty()) return error;
+    uint64_t search{};
+    if (auto error = SearchOwner(args, m_gcmmSearchId, search); !error.empty()) return error;
+    if (m_gcmmPhase != GCMMPhase::Claimed || !LeaseMatches(args, m_gcmmSearchNonce, m_gcmmLease))
+        return "ERR stale_lease no matching claim";
+    DropGCMMClaim();
+    return RconGCMMStatus({});
+}
+
 void ClientGC::PublishGCMMHello()
 {
     CMsgGCCStrike15_v2_MatchmakingGC2ClientHello hello;
@@ -135,6 +218,8 @@ void ClientGC::HandleMatchmakingStart(GCMessageRead &messageRead)
     if (!includesLocal || accounts.size() > 64 || m_gcmmSearchId == std::numeric_limits<uint64_t>::max()) return;
     const bool hadOngoing = m_gcmmPhase == GCMMPhase::Committed || m_probeOngoingMatch.has_value();
     ++m_gcmmSearchId;
+    ClearGCMMLease();
+    m_gcmmSearchNonce = SearchNonce();
     m_gcmmRequest = std::move(request);
     m_gcmmReservation.reset();
     m_probeOngoingMatch.reset();
@@ -150,18 +235,15 @@ void ClientGC::HandleMatchmakingStop(GCMessageRead &messageRead)
     if (!messageRead.ReadProtobuf(request) || !GetConfig().m_gcmmEnabled) return;
     // The native connect handoff can stop the search too. Explicit abandon
     // clears the match, while an ordinary stop preserves committed handoff.
+    if (request.abandon() == 0 && m_gcmmPhase == GCMMPhase::Committed) return;
+    const bool hadOngoing = m_gcmmReservation.has_value() || m_probeOngoingMatch.has_value();
+    ClearGCMMLease();
+    m_gcmmReservation.reset();
+    m_gcmmPhase = GCMMPhase::Idle;
     if (request.abandon() != 0)
     {
-        const bool hadOngoing = m_gcmmReservation.has_value() || m_probeOngoingMatch.has_value();
-        m_gcmmReservation.reset();
         m_probeOngoingMatch.reset();
-        m_gcmmPhase = GCMMPhase::Idle;
         if (hadOngoing) PublishGCMMHello();
-    }
-    else if (m_gcmmPhase != GCMMPhase::Committed)
-    {
-        m_gcmmReservation.reset();
-        m_gcmmPhase = GCMMPhase::Idle;
     }
 }
 
@@ -170,9 +252,10 @@ std::string ClientGC::RconGCMMReserve(const RconRequest &request)
     if (!GetConfig().m_gcmmEnabled) return "ERR disabled GCMM is disabled";
     Arguments args;
     if (auto error = ArgumentsFor(request.args, {"search_id", "reservationid", "match_id", "accounts", "ip", "port",
-        "serverid", "map", "game_type", "server_address", "server_version"}, args); !error.empty()) return error;
+        "serverid", "map", "game_type", "server_address", "server_version", "nonce", "lease"}, args); !error.empty()) return error;
     uint64_t search{};
     if (auto error = SearchOwner(args, m_gcmmSearchId, search); !error.empty()) return error;
+    if (!LeaseMatches(args, m_gcmmSearchNonce, m_gcmmLease)) return "ERR stale_lease claim no longer current";
     for (const char *required : {"reservationid", "match_id", "accounts", "ip", "port", "serverid", "map", "game_type"})
         if (!args.contains(required)) return "ERR invalid_argument missing key: " + std::string{required};
     GCMM::Reservation ids;
@@ -185,7 +268,8 @@ std::string ClientGC::RconGCMMReserve(const RconRequest &request)
         if (std::find(ids.accounts.begin(), ids.accounts.end(), partyAccount) == ids.accounts.end())
             return "ERR invalid_argument roster must include every party account";
     std::vector<std::string> fields;
-    for (const auto &[key, value] : args) if (key != "search_id") fields.push_back(key + '=' + value);
+    for (const auto &[key, value] : args)
+        if (key != "search_id" && key != "nonce" && key != "lease") fields.push_back(key + '=' + value);
     CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve reserve;
     if (auto error = MMProbe::BuildReserve(fields, AccountId(), reserve); !error.empty())
         return "ERR invalid_argument invalid reservation fields";
@@ -208,7 +292,9 @@ std::string ClientGC::RconGCMMReserve(const RconRequest &request)
         if (m_gcmmReservation->SerializeAsString() == reserve.SerializeAsString()) return RconGCMMStatus({});
         return "ERR conflict another reservation already owns this search";
     }
-    if (m_gcmmPhase != GCMMPhase::Searching) return "ERR not_searching no active native search";
+    if (m_gcmmPhase != (m_gcmmLease ? GCMMPhase::Claimed : GCMMPhase::Searching))
+        return "ERR not_searching no active native search";
+    if (m_gcmmLease) m_workerDeadline = m_gcmmCommitDeadline;
     m_gcmmReservation = std::move(reserve);
     m_gcmmPhase = GCMMPhase::Reserved;
     CMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate update;
@@ -231,9 +317,10 @@ std::string ClientGC::RconGCMMCommit(const RconRequest &request)
 {
     if (!GetConfig().m_gcmmEnabled) return "ERR disabled GCMM is disabled";
     Arguments args;
-    if (auto error = ArgumentsFor(request.args, {"search_id", "reservationid", "match_id"}, args); !error.empty()) return error;
+    if (auto error = ArgumentsFor(request.args, {"search_id", "reservationid", "match_id", "nonce", "lease"}, args); !error.empty()) return error;
     uint64_t search{}, cookie{}, match{};
     if (auto error = SearchOwner(args, m_gcmmSearchId, search); !error.empty()) return error;
+    if (!LeaseMatches(args, m_gcmmSearchNonce, m_gcmmLease)) return "ERR stale_lease claim no longer current";
     if (!args.contains("reservationid") || !args.contains("match_id")
         || !Number(args.at("reservationid"), cookie) || !cookie || !Number(args.at("match_id"), match) || !match)
         return "ERR invalid_argument nonzero reservationid and match_id required";
@@ -245,18 +332,14 @@ std::string ClientGC::RconGCMMCommit(const RconRequest &request)
     // Readiness is authoritative at the native server. A trusted coordinator
     // must verify the complete matching roster at stage >= 2 before this call.
     m_gcmmPhase = GCMMPhase::Committed;
+    m_workerDeadline.reset(); // Keep the owner for explicit rollback, not a timer.
     PublishGCMMHello();
     return RconGCMMStatus({});
 }
 
-std::string ClientGC::RconGCMMCancel(const RconRequest &request)
+void ClientGC::CancelGCMMSearch()
 {
-    if (!GetConfig().m_gcmmEnabled) return "ERR disabled GCMM is disabled";
-    Arguments args;
-    if (auto error = ArgumentsFor(request.args, {"search_id"}, args); !error.empty()) return error;
-    uint64_t search{};
-    if (auto error = SearchOwner(args, m_gcmmSearchId, search); !error.empty()) return error;
-    if (m_gcmmPhase == GCMMPhase::Idle && !m_gcmmReservation) return RconGCMMStatus({});
+    ClearGCMMLease();
     m_gcmmPhase = GCMMPhase::Idle;
     m_gcmmReservation.reset();
     m_probeOngoingMatch.reset();
@@ -264,5 +347,16 @@ std::string ClientGC::RconGCMMCancel(const RconRequest &request)
     update.set_matchmaking(0);
     SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientUpdate, update);
     PublishGCMMHello();
+}
+
+std::string ClientGC::RconGCMMCancel(const RconRequest &request)
+{
+    if (!GetConfig().m_gcmmEnabled) return "ERR disabled GCMM is disabled";
+    Arguments args;
+    if (auto error = ArgumentsFor(request.args, {"search_id", "nonce", "lease"}, args); !error.empty()) return error;
+    uint64_t search{};
+    if (auto error = SearchOwner(args, m_gcmmSearchId, search); !error.empty()) return error;
+    if (!LeaseMatches(args, m_gcmmSearchNonce, m_gcmmLease)) return "ERR stale_lease claim no longer current";
+    if (m_gcmmPhase != GCMMPhase::Idle) CancelGCMMSearch();
     return RconGCMMStatus({});
 }
