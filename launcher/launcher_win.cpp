@@ -89,13 +89,9 @@ static void ErrorMessageBox(const wchar_t *format, ...)
     MessageBoxW(nullptr, buffer, L"csgo_gc", MB_OK | MB_ICONERROR);
 }
 
-static const wchar_t *LastErrorString()
+static const wchar_t *ErrorString(DWORD error)
 {
     static wchar_t buffer[4096];
-
-    buffer[0] = '\0';
-
-    int error = GetLastError();
 
     int result = FormatMessageW(
         FORMAT_MESSAGE_FROM_SYSTEM
@@ -108,27 +104,35 @@ static const wchar_t *LastErrorString()
         std::size(buffer),
         nullptr);
 
-    if (!result)
-    {
-        _snwprintf_s(buffer, std::size(buffer), L"Unknown error (%d)", error);
-    }
-
-    return buffer;
+    return result ? buffer : L"Unknown error";
 }
 
-static void *LoadModuleAndFindSymbol(const wchar_t *abosoluteModulePath, const char *symbol)
+static void *LoadModuleAndFindSymbol(const wchar_t *absoluteModulePath, const char *symbol)
 {
-    HMODULE module = LoadLibraryExW(abosoluteModulePath, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    HMODULE module = LoadLibraryExW(absoluteModulePath, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!module)
     {
-        ErrorMessageBox(L"Could not load '%s':\n%s", abosoluteModulePath, LastErrorString());
+        const DWORD error = GetLastError();
+        const wchar_t *hint = L"";
+        if (error == ERROR_PROC_NOT_FOUND)
+        {
+            hint = L"\nA required function is missing from a dependency. Check Windows and DLL versions.";
+        }
+        else if (error == ERROR_MOD_NOT_FOUND)
+        {
+            hint = L"\nCheck that this DLL and its dependencies are installed.";
+        }
+        ErrorMessageBox(L"Could not load '%ls':\nWin32 error %lu: %ls%ls",
+            absoluteModulePath, error, ErrorString(error), hint);
         return nullptr;
     }
 
     void *function = GetProcAddress(module, symbol);
     if (!function)
     {
-        ErrorMessageBox(L"Could not find '%S' from '%s':\n%s", symbol, abosoluteModulePath, LastErrorString());
+        const DWORD error = GetLastError();
+        ErrorMessageBox(L"Could not find '%S' in '%ls':\nWin32 error %lu: %ls",
+            symbol, absoluteModulePath, error, ErrorString(error));
         return nullptr;
     }
 
@@ -143,7 +147,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     DWORD baseDirLength = GetModuleFileNameW(nullptr, baseDir, std::size(baseDir));
     if (!baseDirLength || baseDirLength == std::size(baseDir))
     {
-        ErrorMessageBox(L"GetModuleFileName failed:\n%ls", LastErrorString());
+        const DWORD error = GetLastError();
+        ErrorMessageBox(L"GetModuleFileName failed:\nWin32 error %lu: %ls", error, ErrorString(error));
         return 1;
     }
 
