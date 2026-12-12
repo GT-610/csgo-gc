@@ -10,8 +10,20 @@ constexpr uint8_t ProbePong = 2;
 constexpr auto PingInterval = std::chrono::seconds{ 2 };
 constexpr auto PingExpiry = std::chrono::seconds{ 30 };
 constexpr auto SingleCloseDelay = std::chrono::seconds{ 8 };
-constexpr auto SingleRedialDelay = std::chrono::seconds{ 2 };
 constexpr int SingleCloseReason = k_ESteamNetConnectionEnd_AppException_Min + 47;
+using ProbeClock = std::chrono::steady_clock;
+thread_local bool InProbeWorkerPump{};
+thread_local long long PrecedingPumpGapUs{ -1 };
+
+long long ProbeMicroseconds(ProbeClock::duration elapsed)
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+}
+
+long long ProbeTimestamp(ProbeClock::time_point at)
+{
+    return ProbeMicroseconds(at.time_since_epoch());
+}
 
 struct ProbeFrame
 {
@@ -45,13 +57,15 @@ NetworkingSocketsProbe::~NetworkingSocketsProbe()
 }
 
 void NetworkingSocketsProbe::Configure(ISteamNetworkingSockets *sockets,
-    ISteamNetworkingUtils *utils, bool enabled, uint32_t pauseCallbacksMs, bool singleClose)
+    ISteamNetworkingUtils *utils, bool enabled, uint32_t pauseCallbacksMs, bool singleClose,
+    uint32_t redialDelayMs)
 {
     assert(!m_started);
     m_sockets = sockets;
     m_utils = utils;
     m_enabled = enabled;
     m_singleClose = enabled && singleClose;
+    m_singleRedialDelay = std::chrono::milliseconds{ std::min(redialDelayMs, 30000u) };
     m_pauseCallbacksMs = std::min(pauseCallbacksMs, 120000u);
 }
 
@@ -102,8 +116,17 @@ void NetworkingSocketsProbe::Tick()
     if (!m_enabled || m_stopping) return;
     if (!m_started && !Start()) return;
 
-    // Only this thread dispatches Sockets callbacks or touches its handles.
+    // Only this thread dispatches the probe's manual callback pump or touches its handles.
+    if (m_singleClose)
+    {
+        const auto pumpAt = ProbeClock::now();
+        PrecedingPumpGapUs = m_previousPumpAt == ProbeClock::time_point{}
+            ? -1 : ProbeMicroseconds(pumpAt - m_previousPumpAt);
+        m_previousPumpAt = pumpAt;
+    }
+    InProbeWorkerPump = true;
     m_sockets->RunCallbacks();
+    InProbeWorkerPump = false;
     ProcessStatusChanges();
     ProcessCommands();
     const auto now = std::chrono::steady_clock::now();
@@ -218,7 +241,10 @@ void NetworkingSocketsProbe::ProcessSingleClose(std::chrono::steady_clock::time_
         const uint64_t peer = std::exchange(m_singleRedialPeer, 0);
         if (!m_serverConnections.contains(peer))
         {
-            Log("single-close redial attempt", peer);
+            const auto dialAt = ProbeClock::now();
+            Platform::Print("NetworkingSocketsProbe: single-close redial attempt peer=%llu configured_ms=%lld after_close_us=%lld dial_us=%lld\n",
+                peer, static_cast<long long>(m_singleRedialDelay.count()),
+                ProbeMicroseconds(dialAt - m_singleCloseObservedAt), ProbeTimestamp(dialAt));
             DialClient(peer);
         }
         return;
@@ -298,25 +324,27 @@ void NetworkingSocketsProbe::DialClient(uint64_t steamId)
 void NetworkingSocketsProbe::OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info)
 {
     if (!info) return;
+    const auto callbackAt = ProbeClock::now();
 
     std::lock_guard callbackLock{ s_callbackMutex };
     NetworkingSocketsProbe *instance = s_instance.load(std::memory_order_acquire);
     if (!instance) return;
 
     std::lock_guard statusLock{ instance->m_statusChangeMutex };
-    instance->m_statusChanges.push_back(*info);
+    instance->m_statusChanges.push_back({ *info, callbackAt, ProbeClock::now(),
+        InProbeWorkerPump ? PrecedingPumpGapUs : -1, InProbeWorkerPump });
 }
 
 void NetworkingSocketsProbe::ProcessStatusChanges()
 {
-    std::vector<SteamNetConnectionStatusChangedCallback_t> changes;
+    std::vector<StatusChange> changes;
     {
         std::lock_guard lock{ m_statusChangeMutex };
         changes.swap(m_statusChanges);
     }
 
-    for (SteamNetConnectionStatusChangedCallback_t &change : changes)
-        HandleConnectionStatusChanged(&change);
+    for (const StatusChange &change : changes)
+        HandleConnectionStatusChanged(change);
 
     if (m_role != Role::Client || m_pendingIncoming.empty()) return;
     const uint64_t expectedPeer = s_expectedClientPeer.load(std::memory_order_acquire);
@@ -327,7 +355,7 @@ void NetworkingSocketsProbe::ProcessStatusChanges()
         {
             const auto pending = *it;
             it = m_pendingIncoming.erase(it);
-            AcceptIncoming(pending.connection, pending.peer);
+            AcceptIncoming(pending.connection, pending.peer, pending.callbackAt);
         }
         else if ((expectedPeer && expectedPeer != it->peer)
             || now - it->started >= std::chrono::seconds{ 5 })
@@ -344,11 +372,27 @@ void NetworkingSocketsProbe::ProcessStatusChanges()
     }
 }
 
-void NetworkingSocketsProbe::HandleConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info)
+void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &change)
 {
+    const auto dispatchedAt = ProbeClock::now();
     if (m_stopping) return;
+    const auto *info = &change.info;
     const auto state = info->m_info.m_eState;
     const auto peerId = info->m_info.m_identityRemote.GetSteamID64();
+
+    if (m_singleClose)
+    {
+        SteamNetConnectionInfo_t live{};
+        const bool hasLive = m_sockets->GetConnectionInfo(info->m_hConn, &live);
+        Platform::Print("NetworkingSocketsProbe: callback timing role=%s peer=%llu handle=%u event_old=%d event_state=%d event_end=%d live_state=%d live_end=%d worker_pump=%d pump_gap_us=%lld callback_us=%lld queued_us=%lld dispatch_us=%lld entry_to_queue_us=%lld queue_to_dispatch_us=%lld\n",
+            m_role == Role::Client ? "client" : "server", peerId, info->m_hConn,
+            static_cast<int>(info->m_eOldState), static_cast<int>(state), info->m_info.m_eEndReason,
+            hasLive ? static_cast<int>(live.m_eState) : -1, hasLive ? live.m_eEndReason : 0,
+            int(change.viaWorkerPump), change.precedingPumpGapUs, ProbeTimestamp(change.callbackAt),
+            ProbeTimestamp(change.queuedAt),
+            ProbeTimestamp(dispatchedAt), ProbeMicroseconds(change.queuedAt - change.callbackAt),
+            ProbeMicroseconds(dispatchedAt - change.queuedAt));
+    }
 
     if (m_role == Role::Client && info->m_info.m_hListenSocket == m_listenSocket
         && state == k_ESteamNetworkingConnectionState_Connecting)
@@ -362,7 +406,7 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(SteamNetConnectionSta
         }
         if (!expectedPeer)
         {
-            m_pendingIncoming.push_back({ info->m_hConn, peerId, std::chrono::steady_clock::now() });
+            m_pendingIncoming.push_back({ info->m_hConn, peerId, ProbeClock::now(), change.callbackAt });
             Log("deferring incoming P2P until the GC handshake identifies the server", peerId, info->m_hConn);
             return;
         }
@@ -373,7 +417,7 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(SteamNetConnectionSta
             return;
         }
 
-        AcceptIncoming(info->m_hConn, peerId);
+        AcceptIncoming(info->m_hConn, peerId, change.callbackAt);
         return;
     }
 
@@ -427,7 +471,8 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(SteamNetConnectionSta
                 {
                     m_singleCloseFired = true;
                     m_singleRedialPeer = peer->second;
-                    m_singleRedialAt = std::chrono::steady_clock::now() + SingleRedialDelay;
+                    m_singleCloseObservedAt = ProbeClock::now();
+                    m_singleRedialAt = m_singleCloseObservedAt + m_singleRedialDelay;
                     Log("single-close ClosedByPeer; scheduling one redial", peer->second, info->m_hConn);
                 }
                 m_serverConnections.erase(peer->second);
@@ -440,7 +485,8 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(SteamNetConnectionSta
     }
 }
 
-void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint64_t peer)
+void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint64_t peer,
+    ProbeClock::time_point callbackAt)
 {
     if (m_pauseCallbacksMs)
     {
@@ -452,18 +498,22 @@ void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint
             peer, connection);
     }
 
-    const bool logAccept = m_singleClose && m_singleCloseFired;
+    const bool logAccept = m_singleClose;
     SteamNetConnectionInfo_t before{};
     const bool hadInfo = logAccept && m_sockets->GetConnectionInfo(connection, &before);
+    const auto acceptAt = logAccept ? ProbeClock::now() : ProbeClock::time_point{};
     const EResult accepted = m_sockets->AcceptConnection(connection);
     if (logAccept)
     {
+        const auto acceptDone = ProbeClock::now();
         SteamNetConnectionInfo_t after{};
         const bool hasInfo = m_sockets->GetConnectionInfo(connection, &after);
-        Platform::Print("NetworkingSocketsProbe: redial AcceptConnection result=%d before=%d after=%d end_reason=%d (peer=%llu handle=%u)\n",
-            static_cast<int>(accepted), hadInfo ? static_cast<int>(before.m_eState) : -1,
+        Platform::Print("NetworkingSocketsProbe: %s AcceptConnection result=%d before=%d before_end=%d after=%d end_reason=%d peer=%llu handle=%u accept_us=%lld callback_to_accept_us=%lld call_us=%lld\n",
+            m_singleCloseFired ? "redial" : "initial", static_cast<int>(accepted),
+            hadInfo ? static_cast<int>(before.m_eState) : -1, hadInfo ? before.m_eEndReason : 0,
             hasInfo ? static_cast<int>(after.m_eState) : -1, hasInfo ? after.m_eEndReason : 0,
-            peer, connection);
+            peer, connection, ProbeTimestamp(acceptAt), ProbeMicroseconds(acceptAt - callbackAt),
+            ProbeMicroseconds(acceptDone - acceptAt));
     }
     if (accepted != k_EResultOK)
     {

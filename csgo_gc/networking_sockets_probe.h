@@ -16,7 +16,7 @@ public:
     NetworkingSocketsProbe &operator=(const NetworkingSocketsProbe &) = delete;
 
     void Configure(ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-        bool enabled, uint32_t pauseCallbacksMs = 0, bool singleClose = false);
+        bool enabled, uint32_t pauseCallbacksMs = 0, bool singleClose = false, uint32_t redialDelayMs = 2000);
     bool Start();
     void Tick();
     void Stop();
@@ -44,15 +44,25 @@ private:
         HSteamNetConnection connection;
         uint64_t peer;
         std::chrono::steady_clock::time_point started;
+        std::chrono::steady_clock::time_point callbackAt;
+    };
+    struct StatusChange
+    {
+        SteamNetConnectionStatusChangedCallback_t info;
+        std::chrono::steady_clock::time_point callbackAt;
+        std::chrono::steady_clock::time_point queuedAt;
+        long long precedingPumpGapUs;
+        bool viaWorkerPump;
     };
 
     static void OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info);
-    void HandleConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info);
+    void HandleConnectionStatusChanged(const StatusChange &change);
     void ProcessCommands();
     void ProcessStatusChanges();
     void ProcessSingleClose(std::chrono::steady_clock::time_point now);
     void DialClient(uint64_t steamId);
-    void AcceptIncoming(HSteamNetConnection connection, uint64_t peer);
+    void AcceptIncoming(HSteamNetConnection connection, uint64_t peer,
+        std::chrono::steady_clock::time_point callbackAt);
     void ReceiveMessages();
     void SendPing(HSteamNetConnection connection);
     void SendPong(HSteamNetConnection connection, uint64_t sequence);
@@ -74,11 +84,14 @@ private:
     std::vector<Command> m_commands;
     std::vector<PendingIncoming> m_pendingIncoming;
     std::mutex m_statusChangeMutex;
-    std::vector<SteamNetConnectionStatusChangedCallback_t> m_statusChanges;
+    std::vector<StatusChange> m_statusChanges;
     std::atomic<bool> m_active{};
     std::atomic<uint64_t> m_singleCloseArmedPeer{};
     uint64_t m_singleRedialPeer{};
+    std::chrono::milliseconds m_singleRedialDelay{ 2000 };
+    std::chrono::steady_clock::time_point m_previousPumpAt{};
     std::chrono::steady_clock::time_point m_singleCloseAt{};
+    std::chrono::steady_clock::time_point m_singleCloseObservedAt{};
     std::chrono::steady_clock::time_point m_singleRedialAt{};
     uint64_t m_nextSequence{};
     bool m_enabled{};

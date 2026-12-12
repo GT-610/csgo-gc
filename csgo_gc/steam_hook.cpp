@@ -175,10 +175,10 @@ public:
     template<typename... Args>
     GCWrapper(ISteamNetworkingMessages *networkingMessages,
         ISteamNetworkingSockets *networkingSockets, ISteamNetworkingUtils *networkingUtils,
-        bool socketsProbeEnabled, uint32_t pauseCallbacksMs, bool singleClose,
+        bool socketsProbeEnabled, uint32_t pauseCallbacksMs, bool singleClose, uint32_t redialDelayMs,
         HSteamPipe steamPipe, HSteamUser steamUser, Args &&...args)
         : m_networking{ networkingMessages, networkingSockets, networkingUtils,
-            socketsProbeEnabled, pauseCallbacksMs, singleClose }
+            socketsProbeEnabled, pauseCallbacksMs, singleClose, redialDelayMs }
         , m_gc{ std::forward<Args>(args)..., &m_networking }
         , m_steamPipe{ steamPipe }
         , m_steamUser{ steamUser }
@@ -751,7 +751,8 @@ public:
             auto *serverGC = new GCWrapper<ServerGC, NetworkingServer>{
                 networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled,
                 GetConfig().m_networkingSocketsProbePauseCallbacksMs,
-                GetConfig().m_networkingSocketsProbeSingleClose, pipe, user };
+                GetConfig().m_networkingSocketsProbeSingleClose,
+                GetConfig().m_networkingSocketsProbeRedialDelayMs, pipe, user };
             {
                 std::lock_guard lifecycleLock{ s_serverGCLifecycleMutex };
                 // Publish the pointer only after the wrapper is fully constructed;
@@ -783,7 +784,7 @@ public:
             s_clientGC = new GCWrapper<ClientGC, NetworkingClient>{
                 networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled,
                 GetConfig().m_networkingSocketsProbePauseCallbacksMs,
-                GetConfig().m_networkingSocketsProbeSingleClose, pipe, user, steamId };
+                GetConfig().m_networkingSocketsProbeSingleClose, 0, pipe, user, steamId };
             s_rconServer.RegisterClient(&s_clientGC->m_gc);
         }
     }

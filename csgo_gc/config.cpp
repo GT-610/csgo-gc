@@ -42,6 +42,8 @@ GCConfig::GCConfig()
         "networking_sockets_probe_pause_callbacks_ms", m_networkingSocketsProbePauseCallbacksMs);
     m_networkingSocketsProbeSingleClose = config.GetNumber(
         "networking_sockets_probe_single_close", m_networkingSocketsProbeSingleClose);
+    m_networkingSocketsProbeRedialDelayMs = config.GetNumber(
+        "networking_sockets_probe_redial_delay_ms", m_networkingSocketsProbeRedialDelayMs);
 
     if (const KeyValue *watch = config.GetSubkey("watch_passthrough"))
     {

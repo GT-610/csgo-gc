@@ -50,6 +50,7 @@ public:
     bool m_networkingSocketsProbe{ false };
     uint32_t m_networkingSocketsProbePauseCallbacksMs{};
     bool m_networkingSocketsProbeSingleClose{};
+    uint32_t m_networkingSocketsProbeRedialDelayMs{ 2000 }; // Server-side; only used by single-close.
 
     // Optional Watch page passthrough to the Valve GC on AppID 730.
     // The local ClientGC uses the bundled tournament archive by default.
