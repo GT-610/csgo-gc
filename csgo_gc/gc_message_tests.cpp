@@ -5802,7 +5802,6 @@ int main(int argc, char **argv)
             StartSoloSearch(gc);
             RconServer server;
             server.RegisterClient(&gc);
-            server.Start();
             std::getchar(); // Parent closes stdin after verifying the handoff.
             server.UnregisterClient(&gc);
             server.Stop();

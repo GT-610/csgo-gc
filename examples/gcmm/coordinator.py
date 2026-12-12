@@ -54,6 +54,8 @@ class Endpoint(Protocol):
 
 def split_address(value: str) -> tuple[str, int]:
     """Parse a Source RCON endpoint; bracketed IPv6 is also accepted."""
+    if not isinstance(value, str):
+        raise ValueError("expected a host:port string")
     if value.startswith("["):
         match = re.fullmatch(r"\[([^\]]+)\]:(\d+)", value)
         if not match:
@@ -75,7 +77,7 @@ def identifier(value: object, field_name: str, *, hexadecimal: bool = False,
                allow_zero: bool = False) -> int:
     if not isinstance(value, str):
         raise GCMMError(f"{field_name} must be a JSON string")
-    pattern = r"(?:0[xX])?[0-9a-fA-F]+" if hexadecimal else r"[0-9]+"
+    pattern = r"(?:0[xX])?[0-9a-fA-F]{1,16}" if hexadecimal else r"[0-9]{1,20}"
     if not re.fullmatch(pattern, value):
         raise GCMMError(f"invalid {field_name}")
     number = int(value, 16 if hexadecimal else 10)
