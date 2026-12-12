@@ -382,7 +382,7 @@ class NativeMatch:
             if self.clock() - started >= self.prepare_timeout:
                 raise GCMMError("client prepare exceeded deadline; refusing a potentially expired native reservation")
             self._check_clients(tx)
-            LOG.info("All %d clients reserved; waiting for their native ACCEPT clicks", len(chosen))
+            LOG.info("All %d clients prepared; checking native server stages", len(chosen))
             deadline = self.clock() + self.accept_timeout
             previous = None
             while True:
@@ -393,10 +393,12 @@ class NativeMatch:
                 stages = [row.get("stage") for row in status["roster"]]
                 if any(type(stage) is not int or not 0 <= stage <= 0xFFFFFFFF for stage in stages):
                     raise GCMMError("server reported an invalid native stage")
+                checked_in = sum(stage >= 1 for stage in stages)
                 accepted = sum(stage >= 2 for stage in stages)
-                if accepted != previous:
-                    LOG.info("Native ACCEPT: %d/%d", accepted, len(chosen))
-                    previous = accepted
+                if (checked_in, accepted) != previous:
+                    LOG.info("Native stage >= 1: %d/%d; Native ACCEPT: %d/%d",
+                             checked_in, len(chosen), accepted, len(chosen))
+                    previous = (checked_in, accepted)
                 if accepted == len(chosen) and status.get("all_accepted") is True:
                     # Revalidate clients immediately before publication. gcmm_commit
                     # also rejects a stale search locally if cancellation races this.

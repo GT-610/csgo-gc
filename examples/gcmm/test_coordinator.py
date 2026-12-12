@@ -310,6 +310,20 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(len(self.server.releases), 1)
         self.assertTrue(all(not client.prepares and not client.cancels for client in self.clients))
 
+    def test_native_progress_distinguishes_check_in_from_accept(self):
+        def progress():
+            if self.server.roster:
+                self.server.roster[self.clients[0].account] = min(self.clock.sleeps // 2, 2)
+
+        self.server.before_status = progress
+        with self.assertLogs(gcmm.LOG, level="INFO") as logs:
+            self.coordinator(players=1).run_once(search_timeout=1)
+        self.assertEqual([r.getMessage() for r in logs.records if "Native ACCEPT:" in r.getMessage()], [
+            "Native stage >= 1: 0/1; Native ACCEPT: 0/1",
+            "Native stage >= 1: 1/1; Native ACCEPT: 0/1",
+            "Native stage >= 1: 1/1; Native ACCEPT: 1/1",
+        ])
+
     def test_timeout_never_auto_accepts_and_cleans_transaction(self):
         with self.assertRaisesRegex(gcmm.GCMMError, "native ACCEPT"):
             self.coordinator().run_once(search_timeout=1)
