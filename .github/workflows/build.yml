@@ -62,7 +62,7 @@ jobs:
       run: python3 -m unittest discover -s examples/gcmm -p test_coordinator.py -v
 
   build:
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner || matrix.os }}
 
     # Hard ceiling per platform. A job without this inherits the 360 minute
     # default, so a macOS leg that is queued and then silently stuck can hold
@@ -109,7 +109,10 @@ jobs:
           # A shorter ceiling keeps that cost bounded.
           - os: macos-15
             timeout: 60
+          # Keep the published windows-latest name, but use VS 2022 17.14.
+          # Newer static STLs require Windows 8 even with WINVER set to 6.1.
           - os: windows-latest
+            runner: windows-2022
             timeout: 75
 
     steps:
@@ -347,19 +350,32 @@ jobs:
     - if: matrix.os == 'windows-latest'
       name: Build Windows
       shell: pwsh
+      env:
+        BACKFILL_SHA: ${{ inputs.sha }}
       run: |
         New-Item -ItemType Directory -Force -Path "${{ github.workspace }}/release"
+        $triplet = 'x86-windows-static-win7'
+        $overlay = "${{ github.workspace }}/triplets"
+        # A manual backfill may check out a commit predating the overlay.
+        if ($env:BACKFILL_SHA -and !(Test-Path "$overlay/$triplet.cmake")) {
+          $triplet = 'x86-windows-static'
+          $overlay = ''
+        }
+        "WINDOWS_TRIPLET=$triplet" >> $env:GITHUB_ENV
         cmake `
-          -A Win32 `
+          -G "Visual Studio 17 2022" -A Win32 -T v143 `
           -S "${{ github.workspace }}" `
           -B "${{ github.workspace }}/build" `
           -DOUTDIR="${{ github.workspace }}/release" `
           -DCMAKE_TOOLCHAIN_FILE="${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake" `
-          -DVCPKG_TARGET_TRIPLET=x86-windows-static `
+          "-DVCPKG_OVERLAY_TRIPLETS=$overlay" `
+          "-DVCPKG_TARGET_TRIPLET=$triplet" `
           -DBUILD_TESTING=ON
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
         cmake `
           --build "${{ github.workspace }}/build" `
           --config ${{ matrix.build_type }}
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
         ctest `
           --test-dir "${{ github.workspace }}/build" `
           --build-config ${{ matrix.build_type }} `
@@ -430,7 +446,7 @@ jobs:
             VCPKG_SHARES=("$GITHUB_WORKSPACE/build/vcpkg_installed/x64-osx/share")
             ;;
           windows-latest)
-            VCPKG_SHARES=("$GITHUB_WORKSPACE/build/vcpkg_installed/x86-windows-static/share")
+            VCPKG_SHARES=("$GITHUB_WORKSPACE/build/vcpkg_installed/$WINDOWS_TRIPLET/share")
             ;;
         esac
 
