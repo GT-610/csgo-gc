@@ -125,6 +125,7 @@ class Offer:
     channel: Channel
     game: wire.Game
     game_type: int
+    received: float
     expires: float
 
     @classmethod
@@ -137,7 +138,8 @@ class Offer:
         kind = wire.competitive(body["game_type"])
         ttl = wire.integer(body["ttl_ms"], "ttl_ms", 1, wire.OFFER_MS)
         channel.offer = wire.token(body["offer"])
-        return cls(source, channel, game, kind, time.monotonic() + ttl / 1000)
+        received = time.monotonic()
+        return cls(source, channel, game, kind, received, received + ttl / 1000)
 
 
 async def wait_for_offer(source: Source, search: Search, delay: float = 0) -> Offer:
@@ -235,19 +237,21 @@ class Player:
             while True:
                 ready, _ = await asyncio.wait(jobs, timeout=POLL_INTERVAL, return_when=asyncio.FIRST_COMPLETED)
                 if ready:
-                    await asyncio.sleep(SELECTION_WINDOW)
+                    # Offers can arrive during a slow local status read. Neither
+                    # that read nor event-loop latency extends the priority window.
+                    cutoff = min(job.result().received for job in ready) + SELECTION_WINDOW
+                    await asyncio.sleep(max(0, cutoff - time.monotonic()))
                 if Search.read(await self.status()) != search:
                     return None
                 if ready:
-                    selected = choose([job.result() for job in jobs if job.done()], time.monotonic())
+                    eligible = [i for i, job in enumerate(jobs) if job.done() and job.result().received <= cutoff]
+                    selected = choose([jobs[i].result() for i in eligible], time.monotonic())
                     if selected is not None:
                         return selected
-                    # An expired offer must not withdraw other, still-queued
-                    # searches. Retry just that source, in configuration order.
-                    for index, job in enumerate(jobs):
-                        if job.done():
-                            job.result().channel.close()
-                            jobs[index] = asyncio.create_task(wait_for_offer(self.sources[index], search, 1))
+                    # Leave late offers and pending searches for the next window.
+                    for index in eligible:
+                        jobs[index].result().channel.close()
+                        jobs[index] = asyncio.create_task(wait_for_offer(self.sources[index], search, 1))
         finally:
             for job in jobs:
                 job.cancel()

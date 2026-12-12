@@ -159,6 +159,31 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(player.choose([one, replace(one)], 10), one)
         self.assertIsNone(player.choose([one, two], 20))
 
+    async def test_late_offer_cannot_win_during_local_status_check(self):
+        second = replace(self.source, name="late", priority=20)
+        broker = player.Player(self.client, [self.source, second])
+        first = replace(self.offer(), received=time.monotonic() - 0.2)
+        late = replace(self.offer(), source=second)
+        checking = asyncio.Event()
+        delivered = asyncio.Event()
+
+        async def respond(source, search, delay=0):
+            if source is second:
+                await checking.wait()
+                delivered.set()
+                return late
+            return first
+
+        async def status():
+            checking.set()
+            await delivered.wait()
+            return self.client.command("gcmm_status")
+
+        with patch.object(player, "wait_for_offer", respond), patch.object(broker, "status", status):
+            self.assertIs(await asyncio.wait_for(broker.select(self.search), 2), first)
+        self.assertTrue(late.channel.closed)
+        self.assertFalse(first.channel.closed)
+
     async def test_expired_offer_does_not_restart_other_queues(self):
         second = replace(self.source, name="other")
         broker = player.Player(self.client, [self.source, second])
