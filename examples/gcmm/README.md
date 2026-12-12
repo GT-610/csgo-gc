@@ -40,6 +40,40 @@ ACCEPT nor sends a console connection command.
   without transport encryption; expose it only on the trusted network used by
   the coordinator.
 
+## Independent providers (experimental)
+
+Choose this instead of direct coordination to search several communities without
+exposing client RCON. There is no federation, shared rank/ban service or required
+directory. One provider must gather the whole roster. **Never run the direct
+coordinator and the companion against the same client.**
+
+1. Keep GC RCON on `127.0.0.1` with separate passwords. Use Python 3.10+ with
+   `ssl.VERIFY_X509_PARTIAL_CHAIN`. Follow the [two-source configuration
+   example](../../docs/docs/user/gcmm.md#search-independent-communities-experimental)
+   for the JSON files and certificate setup. Paths are relative to the JSON file.
+2. Operator: verify each account out of band and register its public client
+   certificate. Set `GCMM_SERVER_PASSWORD` on the SRCDS host, then run
+   `python examples/gcmm/provider.py provider.json`. Configure 1–32 distinct
+   preconfigured servers. Each `rcon_port` can specify its own `password_env`.
+   Verify the server is empty before restarting a retired slot, even after an
+   uncertain commit. An inactive cookie is not evidence that a match ended.
+3. Player: set `GCMM_CLIENT_PASSWORD` locally. Run
+   `python examples/gcmm/player.py player.json --once`, then start a solo
+   competitive search. Each of 1–16 enabled providers sees your account ID,
+   requested mode, version, desired player count and its allowed games. Only
+   enable operators you trust to check the native server's real ACCEPT stages.
+   Keep private keys local. Neither side shares RCON credentials.
+4. The first valid offer opens a 150 ms selection window. Higher local `priority`
+   wins; ties use configuration order. Only listed IPv4:port/map pairs qualify.
+   A provisional claim is silent. If it fails, the search can continue. After
+   native reservation, cancellation ends the search; start a new one in-game.
+   Only the selected offer reaches native ACCEPT. `--once` waits for a confirmed
+   handoff, not for match end.
+
+The [protocol contract](../../docs/docs/developer/gcmm-protocol.md) specifies
+`gcmm_claim`, `gcmm_drop`, lease deadlines and the mutual-TLS `gcmm-provider/1`
+frames. The commands below describe the original direct coordinator.
+
 ## Explicit one-real-account smoke run
 
 Set the two secrets in the coordinator's environment. In PowerShell 7, for example:
@@ -150,6 +184,21 @@ waiting for the last native ACCEPT even if an aggregate boolean is wrong,
 no fabricated or duplicate accounts, unsupported parties/modes, cancellation,
 stale owners, lost replies, partial preparation, timeouts, interruption, framing,
 authentication, and password handling.
+
+## Provider and loopback tests
+
+From the repository root, with the C++ test target built (PowerShell):
+
+```powershell
+$env:GCMM_OPENSSL = (Get-Command openssl).Source
+$env:GCMM_TEST_DRIVER = (Resolve-Path build/csgo_gc/gc_message_tests.exe).Path
+python -B -m unittest discover -s examples/gcmm -p 'test_*.py' -v
+```
+
+Without the OpenSSL CLI, TLS tests skip. Without the driver, only the real
+ClientGC integration test skips when OpenSSL is available. Tests use temporary
+certificates, loopback listeners and a simulated SRCDS roster. The driver checks
+the native GC message sequence; it does not launch a game or click ACCEPT.
 
 Multi-client simulation verifies the coordinator's rules. Ten real clients and
 production distributed matchmaking still require separate runtime validation.
