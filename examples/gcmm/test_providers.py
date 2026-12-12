@@ -184,6 +184,38 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(late.channel.closed)
         self.assertFalse(first.channel.closed)
 
+    async def test_transient_local_status_failure_retries_without_losing_search(self):
+        status = self.client.command("gcmm_status")
+        replies = [gcmm.ReplyError("no", "client gc"), gcmm.RconTransportError("timeout"), status]
+        with patch.object(self.player, "status", side_effect=replies), \
+                patch.object(self.player, "select", return_value=self.offer()) as select, \
+                patch.object(self.player, "play", return_value=True), \
+                patch.object(player, "POLL_INTERVAL", 0), self.assertLogs("gcmm.player", "WARNING"):
+            await self.player.run(once=True)
+        select.assert_awaited_once_with(self.search)
+
+    async def test_permanent_status_errors_are_fatal(self):
+        for error in (gcmm.ReplyError("authentication_failed", "client"), gcmm.ReplyError("disabled", ""),
+                      gcmm.ReplyError("no", "other"), gcmm.GCMMError("invalid GCMM JSON response")):
+            with self.subTest(error=error), patch.object(self.player, "status", side_effect=error):
+                with self.assertRaises(gcmm.GCMMError) as caught:
+                    await self.player.read_search()
+                self.assertIs(caught.exception, error)
+
+    async def test_select_closes_offers_after_transient_status_failure(self):
+        first = self.offer()
+        second = replace(self.offer(), source=replace(self.source, name="second"))
+        broker = player.Player(self.client, [first.source, second.source])
+
+        async def respond(source, search, delay=0):
+            return first if source is first.source else second
+
+        with patch.object(player, "wait_for_offer", respond), \
+                patch.object(broker, "status", side_effect=gcmm.ReplyError("timeout", "")):
+            self.assertIsNone(await broker.select(self.search))
+        self.assertTrue(first.channel.closed)
+        self.assertTrue(second.channel.closed)
+
     async def test_expired_offer_does_not_restart_other_queues(self):
         second = replace(self.source, name="other")
         broker = player.Player(self.client, [self.source, second])

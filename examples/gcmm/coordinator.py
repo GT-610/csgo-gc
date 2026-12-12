@@ -34,9 +34,14 @@ class GCMMError(RuntimeError):
     """A failed transaction; cleanup must not replace the original error."""
 
 
+class RconTransportError(GCMMError):
+    """The connection failed before a complete reply was received."""
+
+
 class ReplyError(GCMMError):
     def __init__(self, code: str, message: str):
         self.code = code
+        self.message = message
         super().__init__(f"{code}: {message}")
 
 
@@ -137,7 +142,7 @@ class SourceRconEndpoint:
             cls._remaining(connection, deadline)
             block = connection.recv(length - len(result))
             if not block:
-                raise GCMMError("RCON connection closed before a full packet arrived")
+                raise RconTransportError("RCON connection closed before a full packet arrived")
             result.extend(block)
         return bytes(result)
 
@@ -195,7 +200,7 @@ class SourceRconEndpoint:
                         raise GCMMError("RCON command response id/type mismatch")
                     return decode_reply(body, self.role)
             except (OSError, TimeoutError) as error:
-                raise GCMMError(f"{self.label}: RCON transport failed ({type(error).__name__})") from error
+                raise RconTransportError(f"{self.label}: RCON transport failed ({type(error).__name__})") from error
 
 
 class Participant(Protocol):

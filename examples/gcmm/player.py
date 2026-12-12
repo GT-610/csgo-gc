@@ -229,6 +229,19 @@ class Player:
     async def status(self) -> dict:
         return await asyncio.to_thread(gcmm.NativeMatch._status, self.client)
 
+    async def read_search(self) -> Search | None:
+        # Treat an outage as no selectable search. select() withdraws all
+        # offers before run() waits for the next poll. Never replay a mutation.
+        try:
+            status = await self.status()
+        except (gcmm.RconTransportError, gcmm.ReplyError) as error:
+            if isinstance(error, gcmm.ReplyError) and not (
+                    error.code == "timeout" or (error.code, error.message) == ("no", "client gc")):
+                raise
+            LOG.warning("Local ClientGC status unavailable (%s); retrying next poll", error)
+            return None
+        return Search.read(status)
+
     async def select(self, search: Search) -> Offer | None:
         jobs = [asyncio.create_task(wait_for_offer(source, search, max(
             0, self.retry_after.get(source.name, 0) - time.monotonic()))) for source in self.sources]
@@ -241,7 +254,7 @@ class Player:
                     # that read nor event-loop latency extends the priority window.
                     cutoff = min(job.result().received for job in ready) + SELECTION_WINDOW
                     await asyncio.sleep(max(0, cutoff - time.monotonic()))
-                if Search.read(await self.status()) != search:
+                if await self.read_search() != search:
                     return None
                 if ready:
                     eligible = [i for i, job in enumerate(jobs) if job.done() and job.result().received <= cutoff]
@@ -340,7 +353,7 @@ class Player:
 
     async def run(self, once: bool = False) -> None:
         while True:
-            search = Search.read(await self.status())
+            search = await self.read_search()
             if search is not None:
                 offer = await self.select(search)
                 if offer is not None:
