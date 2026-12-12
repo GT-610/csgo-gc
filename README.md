@@ -53,7 +53,7 @@ I'm still looking for the **full** CS:GO Item Schema. If you have a relatively r
 
 The Matchmaking screens are a separate matter. The client still ships the full frontend for them and only the menu entry was disabled, so the screens can be brought back. See [Matchmaking UI](https://csgo-gc.gt610.dpdns.org/user/matchmaking-ui).
 
-Community matchmaking is opt-in. The [GCMM examples](examples/gcmm/README.md) support a direct coordinator or an experimental local companion that searches independent communities in parallel. Only one offer can hold the client's lease; the player still clicks the game's native ACCEPT button. Providers do not pool players or need access to client RCON. This does not restore Valve's queue. See [GC Matchmaking](https://csgo-gc.gt610.dpdns.org/user/gcmm). The direct coordinator was validated with one real account; multi-provider tests use loopback and simulated server readiness, not ten live players.
+Community matchmaking is opt-in. The [GCMM examples](examples/gcmm/README.md) support a direct coordinator or an experimental local companion that searches independent communities in parallel. Only one offer can hold the client's lease; the player still clicks the game's native ACCEPT button. Providers do not pool players or need access to client RCON. This does not restore Valve's queue. See [GC Matchmaking](https://csgo-gc.gt610.dpdns.org/user/gcmm). Both paths have been tested with one real player. The companion test used two providers sharing one dedicated server, not two independent servers or ten live players.
 
 ## Installation
 See [User Guide](https://csgo-gc.gt610.dpdns.org/user/).

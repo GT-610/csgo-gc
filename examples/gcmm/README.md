@@ -200,5 +200,16 @@ ClientGC integration test skips when OpenSSL is available. Tests use temporary
 certificates, loopback listeners and a simulated SRCDS roster. The driver checks
 the native GC message sequence; it does not launch a game or click ACCEPT.
 
-Multi-client simulation verifies the coordinator's rules. Ten real clients and
-production distributed matchmaking still require separate runtime validation.
+## Live validation scope
+
+On December 12, 2026, one real build 1575 player searched two local mTLS
+providers sharing one SRCDS. Only the higher-priority provider reserved the
+server. The server reported stages 0 → 1 → 2, the player clicked native ACCEPT,
+and the client automatically entered `de_dust2`. This did not test two independent
+game servers or ten live players. In deployment, give each server a single
+provider: retiring a slot does not stop another process from offering it.
+
+For a same-host test, keep Steam running, launch the client with `-steam` and
+keep GC RCON on loopback. Two attempts with a loopback **game** address expired
+without a dialog after about 21 seconds. Using the host's LAN IPv4 and game UDP
+port in both the provider and player configurations worked on that machine.
