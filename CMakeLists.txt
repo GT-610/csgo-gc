@@ -15,6 +15,14 @@ if (CMAKE_SIZEOF_VOID_P EQUAL 4)
     set(IS_32BIT ON)
 endif()
 
+# vcpkg's toolset selection only applies to ports. Check the application's
+# compiler too: the static STL after VS 2022 dropped Windows 7 support.
+if (VCPKG_TARGET_TRIPLET STREQUAL "x86-windows-static-win7")
+    if (NOT IS_32BIT OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" OR NOT MSVC_VERSION EQUAL 1944)
+        message(FATAL_ERROR "The Windows 7 release requires x86 MSVC 14.44 (VS 2022 17.14, v143)")
+    endif()
+endif()
+
 if (CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     if (IS_32BIT)
         set(GC_LIB_DIR ".")
@@ -91,3 +99,14 @@ endif()
 add_subdirectory(csgo_gc)
 add_subdirectory(launcher)
 add_subdirectory(steamworks)
+
+if (WIN32)
+    foreach(target IN ITEMS csgo_gc csgo srcds)
+        target_compile_definitions(${target} PRIVATE WINVER=0x0601 _WIN32_WINNT=0x0601)
+        if (BUILD_TESTING AND VCPKG_TARGET_TRIPLET STREQUAL "x86-windows-static-win7")
+            add_test(NAME win7_imports_${target} COMMAND "${CMAKE_COMMAND}"
+                "-DLINKER=${CMAKE_LINKER}" "-DIMAGE=$<TARGET_FILE:${target}>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_win7_imports.cmake")
+        endif()
+    endforeach()
+endif()
