@@ -5550,7 +5550,7 @@ static bool GCMMClientLifecycle(bool expectedEnabled)
     });
     bool routing = RconServerTestAccess::Execute(endpoint, "gcmm_status") == "OK server-role";
     endpoint.RegisterClient(&gc);
-    for (const char *command : {"gcmm_status", "gcmm_reserve", "gcmm_commit", "gcmm_cancel"})
+    for (const char *command : {"gcmm_status", "gcmm_claim", "gcmm_drop", "gcmm_reserve", "gcmm_commit", "gcmm_cancel"})
         routing &= RconServerTestAccess::Execute(endpoint, command) == gc.RunRconCommand(command);
     routing &= serverCalls == 1;
     endpoint.UnregisterClient(&gc);
@@ -5577,7 +5577,8 @@ static bool GCMMClientLifecycle(bool expectedEnabled)
     if (!GetConfig().m_gcmmEnabled)
     {
         valid &= contains(start(), "\"search_id\":\"0\"") && contains(status(), "\"enabled\":false");
-        for (const auto &command : {reserve, commit, std::string{"gcmm_cancel search_id=1"}})
+        for (const auto &command : {reserve, commit, std::string{"gcmm_cancel search_id=1"},
+            std::string{"gcmm_claim search_id=1 nonce=1 lease=2"}, std::string{"gcmm_drop search_id=1 nonce=1 lease=2"}})
             valid &= gc.RunRconCommand(command).rfind("ERR disabled", 0) == 0;
         return valid && drain().empty();
     }
@@ -5693,6 +5694,93 @@ static bool GCMMClientLifecycle(bool expectedEnabled)
     return valid;
 }
 
+static void StartSoloSearch(ClientGC &gc)
+{
+    CMsgGCCStrike15_v2_MatchmakingStart request;
+    request.add_account_ids(1);
+    request.set_game_type(462552584);
+    request.set_client_version(13881);
+    SendGCProtobuf(gc, k_EMsgGCCStrike15_v2_MatchmakingStart, request);
+}
+
+static bool GCMMClientClaims()
+{
+    ClientGC gc{ 76561197960265729ull };
+    auto run = [&](std::string command) { return gc.RunRconCommand(std::move(command)); };
+    auto drain = [&] { std::vector<EventData> events; gc.GetHostEvents(events); return events; };
+    auto phase = [](const std::string &reply, std::string_view expected) {
+        return reply.starts_with("OK ") && reply.find("\"phase\":\"" + std::string{expected} + "\"") != std::string::npos;
+    };
+    auto owner = [&](int search) {
+        const auto status = run("gcmm_status");
+        const std::string key = "\"nonce\":\"";
+        const auto pos = status.find(key);
+        if (pos == std::string::npos) return std::string{};
+        const auto begin = pos + key.size();
+        return " search_id=" + std::to_string(search) + " nonce=" + status.substr(begin, status.find('"', begin) - begin);
+    };
+    const std::string ids = " reservationid=0x123 match_id=0x456";
+    const std::string payload = ids + " accounts=1 ip=203.0.113.1 port=27015 serverid=1001 map=de_dust2 game_type=4104";
+    StartSoloSearch(gc);
+    const std::string first = owner(1);
+    if (first.empty() || first.ends_with("nonce=0")) return false;
+    for (const auto &suffix : {"", " lease=0", " lease=1 lease=2", " lease=1 ttl_ms=0", " lease=1 ttl_ms=110001"})
+        if (!run("gcmm_claim" + first + suffix).starts_with("ERR")) return false;
+    // Two simultaneous offers reach the worker. Only the winner can mutate;
+    // neither a losing peer nor a legacy controller may clear this claim.
+    auto a = std::async(std::launch::async, run, "gcmm_claim" + first + " lease=11");
+    auto b = std::async(std::launch::async, run, "gcmm_claim" + first + " lease=22");
+    const bool aWon = phase(a.get(), "claimed");
+    if (aWon == phase(b.get(), "claimed")) return false;
+    const auto winner = first + (aWon ? " lease=11" : " lease=22");
+    const auto loser = first + (aWon ? " lease=22" : " lease=11");
+    if (!phase(run("gcmm_claim" + winner), "claimed")
+        || !run("gcmm_drop" + loser).starts_with("ERR stale_lease")
+        || !run("gcmm_reserve" + loser + payload).starts_with("ERR stale_lease")
+        || !run("gcmm_cancel search_id=1").starts_with("ERR stale_lease")
+        || !run("gcmm_reserve search_id=1" + payload).starts_with("ERR stale_lease")
+        || !phase(run("gcmm_drop" + winner), "searching") || !drain().empty()) return false;
+    const auto next = owner(1) + " lease=33";
+    if (!run("gcmm_claim" + winner).starts_with("ERR stale_lease")
+        || !phase(run("gcmm_claim" + next + " ttl_ms=300"), "claimed")
+        || !phase(run("gcmm_claim" + next), "claimed")) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds{400});
+    if (!phase(run("gcmm_status"), "searching") || !run("gcmm_reserve" + next + payload).starts_with("ERR")
+        || !drain().empty()) return false;
+    const auto held = owner(1) + " lease=44";
+    if (!phase(run("gcmm_claim" + held), "claimed")
+        || !phase(run("gcmm_reserve" + held + payload), "reserved") || drain().size() != 3
+        || !run("gcmm_drop" + held).starts_with("ERR")
+        || !run("gcmm_commit" + next + ids).starts_with("ERR stale_lease")
+        || !run("gcmm_commit search_id=1" + ids).starts_with("ERR stale_lease")
+        || !run("gcmm_cancel" + next).starts_with("ERR stale_lease") || !drain().empty()
+        || !phase(run("gcmm_commit" + held + ids), "committed") || drain().size() != 1
+        || !phase(run("gcmm_commit" + held + ids), "committed") || !drain().empty()) return false;
+    CMsgGCCStrike15_v2_MatchmakingStop stop;
+    SendGCProtobuf(gc, k_EMsgGCCStrike15_v2_MatchmakingStop, stop);
+    if (!phase(run("gcmm_status"), "committed") || !run("gcmm_cancel search_id=1").starts_with("ERR")
+        || !phase(run("gcmm_cancel" + held), "idle") || drain().size() != 2) return false;
+    StartSoloSearch(gc);
+    const auto stopped = owner(2) + " lease=55";
+    if (!phase(run("gcmm_claim" + stopped), "claimed")) return false;
+    SendGCProtobuf(gc, k_EMsgGCCStrike15_v2_MatchmakingStop, stop);
+    if (!phase(run("gcmm_status"), "idle") || !run("gcmm_reserve" + stopped + payload).starts_with("ERR")) return false;
+    StartSoloSearch(gc);
+    const auto expired = owner(3) + " lease=66";
+    if (!phase(run("gcmm_claim" + expired + " ttl_ms=500"), "claimed")
+        || !phase(run("gcmm_reserve" + expired + payload), "reserved") || drain().size() != 3) return false;
+    // No RCON traffic or game messages to wake the worker: the timer itself
+    // must dismiss the native offer if its local controller disappears.
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds{3};
+    size_t events = 0;
+    while (events < 2 && std::chrono::steady_clock::now() < end)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        events += drain().size();
+    }
+    return events == 2 && phase(run("gcmm_status"), "idle") && run("gcmm_commit" + expired + ids).starts_with("ERR");
+}
+
 #include "inventory_sync_tests.h"
 
 bool OverwatchAssignmentIsSentOnHelloAndPoll();
@@ -5703,6 +5791,27 @@ int main(int argc, char **argv)
     if (argc == 2)
     {
         const std::string_view mode{ argv[1] };
+        // Optional Python integration fixture. A private working directory and
+        // a temporary authenticated loopback endpoint, never a game install.
+        if (mode == "--gcmm-loopback")
+        {
+            const auto &config = GetConfig();
+            if (!config.m_gcmmEnabled || !config.m_rconEnabled || config.m_rconBindAddress != "127.0.0.1"
+                || config.m_rconPassword.empty()) return 2;
+            ClientGC gc{ 76561197960265729ull };
+            StartSoloSearch(gc);
+            RconServer server;
+            server.RegisterClient(&gc);
+            std::getchar(); // Parent closes stdin after verifying the handoff.
+            server.UnregisterClient(&gc);
+            server.Stop();
+            std::vector<EventData> events;
+            gc.GetHostEvents(events);
+            CMsgGCCStrike15_v2_MatchmakingGC2ClientHello hello;
+            return events.size() == 4
+                && (events[2].id & ~ProtobufMask) == k_EMsgGCCStrike15_v2_MatchmakingGC2ClientReserve
+                && ParseHostProtobuf(events[3], hello) && hello.has_ongoingmatch() ? 0 : 1;
+        }
         if (mode == "--overwatch")
         {
             const bool valid = OverwatchAssignmentIsSentOnHelloAndPoll();
@@ -5726,7 +5835,10 @@ int main(int argc, char **argv)
         }
         const bool valid = GCMMClientLifecycle(mode == "enabled");
         std::printf("GCMMClientLifecycle(%s): %s\n", argv[2], valid ? "PASS" : "FAIL");
-        return valid ? 0 : 1;
+        if (!valid || mode == "disabled") return valid ? 0 : 1;
+        const bool claims = GCMMClientClaims();
+        std::printf("GCMMClientClaims: %s\n", claims ? "PASS" : "FAIL");
+        return claims ? 0 : 1;
     }
     if (argc > 1 && std::string_view{ argv[1] } == "--souvenir-output")
     {

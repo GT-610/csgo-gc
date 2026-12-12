@@ -26,9 +26,11 @@ void SharedGC::WorkerThread()
         {
             std::unique_lock lock{ m_gcEventMutex };
 
-            // sleep until we get an event, or are shutting down
-            m_cv.wait(lock, [this]
-                { return !m_gcEvents.empty() || m_stopping; });
+            const auto ready = [this] { return !m_gcEvents.empty() || m_stopping; };
+            if (m_workerDeadline)
+                m_cv.wait_until(lock, *m_workerDeadline, ready);
+            else
+                m_cv.wait(lock, ready);
 
             if (m_gcEvents.empty() && m_stopping)
             {
@@ -38,9 +40,18 @@ void SharedGC::WorkerThread()
             std::swap(events, m_gcEvents);
         }
 
-
+        // A queued command must not beat a deadline that passed while waiting.
+        auto expire = [this] {
+            if (m_workerDeadline && WorkerClock::now() >= *m_workerDeadline)
+            {
+                m_workerDeadline.reset();
+                OnWorkerDeadline();
+            }
+        };
+        if (events.empty()) expire();
         for (EventData &event : events)
         {
+            expire();
             m_eventGeneration = event.generation;
             HandleEvent(static_cast<GCEvent>(event.type), event.id, event.buffer);
         }

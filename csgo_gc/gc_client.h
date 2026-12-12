@@ -70,6 +70,12 @@ private:
     std::string RconMatchmakingOngoing(const RconRequest &request);
     std::string RconMatchmakingAbandon(const RconRequest &request);
     std::string RconGCMMStatus(const RconRequest &request);
+    std::string RconGCMMClaim(const RconRequest &request);
+    std::string RconGCMMDrop(const RconRequest &request);
+    void OnWorkerDeadline() override;
+    void ClearGCMMLease();
+    void DropGCMMClaim();
+    void CancelGCMMSearch();
     std::string RconGCMMReserve(const RconRequest &request);
     std::string RconGCMMCommit(const RconRequest &request);
     std::string RconGCMMCancel(const RconRequest &request);
@@ -153,7 +159,11 @@ private:
     // Opt-in probe state only; retained across Hello refreshes until explicit clear or abandon.
     std::optional<CMsgGCCStrike15_v2_MatchmakingGC2ClientReserve> m_probeOngoingMatch;
 
-    enum class GCMMPhase { Idle, Searching, Reserved, Committed };
+    enum class GCMMPhase { Idle, Searching, Claimed, Reserved, Committed };
+    // Local control only. Neither identifier is part of the native GC messages.
+    uint64_t m_gcmmLease{};
+    uint64_t m_gcmmSearchNonce{};
+    WorkerClock::time_point m_gcmmCommitDeadline{};
     GCMMPhase m_gcmmPhase{ GCMMPhase::Idle };
     uint64_t m_gcmmSearchId{};
     CMsgGCCStrike15_v2_MatchmakingStart m_gcmmRequest;

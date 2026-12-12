@@ -34,9 +34,14 @@ class GCMMError(RuntimeError):
     """A failed transaction; cleanup must not replace the original error."""
 
 
+class RconTransportError(GCMMError):
+    """The connection failed before a complete reply was received."""
+
+
 class ReplyError(GCMMError):
     def __init__(self, code: str, message: str):
         self.code = code
+        self.message = message
         super().__init__(f"{code}: {message}")
 
 
@@ -54,6 +59,8 @@ class Endpoint(Protocol):
 
 def split_address(value: str) -> tuple[str, int]:
     """Parse a Source RCON endpoint; bracketed IPv6 is also accepted."""
+    if not isinstance(value, str):
+        raise ValueError("expected a host:port string")
     if value.startswith("["):
         match = re.fullmatch(r"\[([^\]]+)\]:(\d+)", value)
         if not match:
@@ -75,7 +82,7 @@ def identifier(value: object, field_name: str, *, hexadecimal: bool = False,
                allow_zero: bool = False) -> int:
     if not isinstance(value, str):
         raise GCMMError(f"{field_name} must be a JSON string")
-    pattern = r"(?:0[xX])?[0-9a-fA-F]+" if hexadecimal else r"[0-9]+"
+    pattern = r"(?:0[xX])?[0-9a-fA-F]{1,16}" if hexadecimal else r"[0-9]{1,20}"
     if not re.fullmatch(pattern, value):
         raise GCMMError(f"invalid {field_name}")
     number = int(value, 16 if hexadecimal else 10)
@@ -135,7 +142,7 @@ class SourceRconEndpoint:
             cls._remaining(connection, deadline)
             block = connection.recv(length - len(result))
             if not block:
-                raise GCMMError("RCON connection closed before a full packet arrived")
+                raise RconTransportError("RCON connection closed before a full packet arrived")
             result.extend(block)
         return bytes(result)
 
@@ -193,41 +200,53 @@ class SourceRconEndpoint:
                         raise GCMMError("RCON command response id/type mismatch")
                     return decode_reply(body, self.role)
             except (OSError, TimeoutError) as error:
-                raise GCMMError(f"{self.label}: RCON transport failed ({type(error).__name__})") from error
+                raise RconTransportError(f"{self.label}: RCON transport failed ({type(error).__name__})") from error
 
 
-@dataclass(frozen=True)
-class Candidate:
-    endpoint: Endpoint
+class Participant(Protocol):
+    """One selected search. Neither transport decides native server readiness."""
     account: int
-    search: int
+    label: str
+
+    def prepare(self, tx: Transaction, game: NativeMatch, server_id: int) -> None: ...
+    def check(self, tx: Transaction, phase: str) -> None: ...
+    def commit(self, tx: Transaction) -> None: ...
+    def cancel(self, tx: Transaction) -> None: ...
 
 
 @dataclass
 class Transaction:
-    clients: list[Candidate]
+    clients: list[Participant]
     cookie: int
     match: int
     request: int | None = None
-    attempted: list[Candidate] = field(default_factory=list)
+    attempted: list[Participant] = field(default_factory=list)
     native_requested: bool = False
 
     @property
     def owner_arguments(self) -> str:
         return f"reservationid=0x{self.cookie:016x} match_id=0x{self.match:016x}"
 
+    @property
+    def accounts(self) -> list[int]:
+        return [client.account for client in self.clients]
 
-class Coordinator:
-    def __init__(self, server: Endpoint, clients: list[Endpoint], *,
+    @property
+    def roster(self) -> str:
+        return ",".join(map(str, self.accounts))
+
+
+class NativeMatch:
+    """Shared SRCDS transaction, independent of how participants were queued."""
+
+    def __init__(self, server: Endpoint, *,
                  game_address: tuple[str, int], map_name: str, players: int = 10,
                  game_type: int = 4104, server_version: int = 13881,
                  poll_interval: float = 0.25, prepare_timeout: float = 12.0,
                  accept_timeout: float = 90.0, clock: Callable = time.monotonic,
                  sleep: Callable = time.sleep, id_factory: Callable = lambda: secrets.randbits(64)):
-        if not 1 <= players <= 64 or len(clients) < players:
-            raise ValueError("provide at least --players distinct client endpoints (1..64)")
-        if len({endpoint.label for endpoint in clients}) != len(clients):
-            raise ValueError("duplicate client RCON endpoint")
+        if type(players) is not int or not 1 <= players <= 64:
+            raise ValueError("players must be in 1..64")
         if type(game_type) is not int or not 0 <= game_type <= 0xFFFFFFFF or game_type & 15 != 8:
             raise ValueError("GCMM native ACCEPT profile requires competitive game_type (low nibble 8)")
         ip = ipaddress.IPv4Address(game_address[0])
@@ -242,7 +261,7 @@ class Coordinator:
             raise ValueError("poll and timeout values must be finite and positive")
         if type(server_version) is not int or not 1 <= server_version <= 0xFFFFFFFF:
             raise ValueError("server version must be a nonzero uint32")
-        self.server, self.clients = server, clients
+        self.server = server
         self.game_address, self.map_name, self.players = (str(ip), game_address[1]), map_name, players
         self.game_type, self.server_version = game_type, server_version
         self.poll_interval, self.prepare_timeout, self.accept_timeout = poll_interval, prepare_timeout, accept_timeout
@@ -295,34 +314,6 @@ class Coordinator:
                 LOG.debug("Retrying %s read; snapshot sampling is paused", endpoint.label)
                 self.sleep(self.poll_interval)
 
-    def discover(self) -> list[Candidate]:
-        server = self._status(self.server)
-        if server.get("active") is True:
-            return []
-        statuses = self._parallel(self.clients, self._status)
-        result, seen = [], set()
-        for endpoint, status in zip(self.clients, statuses):
-            if status.get("phase") != "searching":
-                continue
-            account = account_id(status.get("account_id"))
-            steam = identifier(status.get("steam_id"), "steam_id")
-            if steam & 0xFFFFFFFF != account:
-                raise GCMMError(f"{endpoint.label}: Steam/account identity mismatch")
-            search = identifier(status.get("search_id"), "search_id")
-            request = status.get("request")
-            if not isinstance(request, dict) or request.get("account_ids") != [account]:
-                raise GCMMError(f"{endpoint.label}: solo-party reference supports exactly one local account per request; split the party first")
-            requested_type = request.get("game_type")
-            if type(requested_type) is not int or requested_type & 15 != 8:
-                raise GCMMError(f"{endpoint.label}: request competitive matchmaking for native ACCEPT")
-            if request.get("client_version") != self.server_version:
-                raise GCMMError(f"{endpoint.label}: client version differs from --server-version")
-            if account in seen:
-                raise GCMMError("multiple client endpoints report the same real account")
-            seen.add(account)
-            result.append(Candidate(endpoint, account, search))
-        return result[:self.players] if len(result) >= self.players else []
-
     def _server_owner(self, tx: Transaction, status: dict) -> bool:
         request = identifier(status.get("request_id"), "request_id", allow_zero=True)
         cookie = identifier(status.get("cookie"), "cookie", hexadecimal=True, allow_zero=True)
@@ -362,27 +353,8 @@ class Coordinator:
                 and status.get("last_result") is False
                 and status.get("active") is not True)
 
-    @staticmethod
-    def _same_reservation(tx: Transaction, status: dict) -> bool:
-        reserve = status.get("reservation")
-        return isinstance(reserve, dict) and (
-            identifier(reserve.get("reservationid"), "reservationid", hexadecimal=True) == tx.cookie
-            and identifier(reserve.get("match_id"), "match_id", hexadecimal=True) == tx.match)
-
     def _check_clients(self, tx: Transaction, phase: str = "reserved") -> None:
-        statuses = self._parallel(tx.clients, lambda client: self._status(client.endpoint))
-        expected = {client.account for client in tx.clients}
-        for client, status in zip(tx.clients, statuses):
-            if identifier(status.get("search_id"), "search_id", allow_zero=True) != client.search:
-                raise StaleOwner(f"{client.endpoint.label}: search owner changed")
-            if status.get("phase") != phase or not self._same_reservation(tx, status):
-                raise StaleOwner(f"{client.endpoint.label}: search cancelled or reservation changed")
-            accounts = status["reservation"].get("accounts")
-            if not isinstance(accounts, list):
-                raise GCMMError(f"{client.endpoint.label}: held roster is missing")
-            accounts = [account_id(value) for value in accounts]
-            if len(accounts) != len(expected) or set(accounts) != expected:
-                raise GCMMError(f"{client.endpoint.label}: held roster differs from server transaction")
+        self._parallel(tx.clients, lambda client: client.check(tx, phase))
 
     def _fresh_id(self) -> int:
         for _ in range(32):
@@ -391,15 +363,14 @@ class Coordinator:
                 return result
         raise GCMMError("could not generate a nonzero uint64 transaction id")
 
-    def run_match(self, chosen: list[Candidate]) -> Transaction:
+    def run_match(self, chosen: list[Participant]) -> Transaction:
         if len(chosen) != self.players or len({c.account for c in chosen}) != self.players:
             raise GCMMError("transaction requires exactly players distinct real accounts")
         tx = Transaction(chosen, self._fresh_id(), self._fresh_id())
-        roster = ",".join(str(client.account) for client in chosen)
         LOG.info("Reserving server for %d real account(s), match=0x%016x", len(chosen), tx.match)
         try:
             tx.native_requested = True
-            response = self.server.command(f"gcmm_reserve {tx.owner_arguments} accounts={roster}")
+            response = self.server.command(f"gcmm_reserve {tx.owner_arguments} accounts={tx.roster}")
             tx.request = identifier(response.get("request_id"), "request_id")
             deadline = self.clock() + self.prepare_timeout
             while True:
@@ -410,18 +381,13 @@ class Coordinator:
                     raise GCMMError("native server reservation did not become active before prepare timeout")
                 self.sleep(self.poll_interval)
             server_id = identifier(status.get("server_steamid"), "server_steamid")
-            ip, port = self.game_address
-            common = (f"{tx.owner_arguments} accounts={roster} ip={ip} port={port} "
-                      f"serverid={server_id} map={self.map_name} game_type={self.game_type} "
-                      f"server_address={ip}:{port} server_version={self.server_version}")
             tx.attempted = list(chosen)
             started = self.clock()
-            self._parallel(chosen, lambda client: client.endpoint.command(
-                f"gcmm_reserve search_id={client.search} {common}"))
+            self._parallel(chosen, lambda client: client.prepare(tx, self, server_id))
             if self.clock() - started >= self.prepare_timeout:
                 raise GCMMError("client prepare exceeded deadline; refusing a potentially expired native reservation")
             self._check_clients(tx)
-            LOG.info("All %d clients reserved; waiting for their native ACCEPT clicks", len(chosen))
+            LOG.info("All %d clients prepared; checking native server stages", len(chosen))
             deadline = self.clock() + self.accept_timeout
             previous = None
             while True:
@@ -432,10 +398,12 @@ class Coordinator:
                 stages = [row.get("stage") for row in status["roster"]]
                 if any(type(stage) is not int or not 0 <= stage <= 0xFFFFFFFF for stage in stages):
                     raise GCMMError("server reported an invalid native stage")
+                checked_in = sum(stage >= 1 for stage in stages)
                 accepted = sum(stage >= 2 for stage in stages)
-                if accepted != previous:
-                    LOG.info("Native ACCEPT: %d/%d", accepted, len(chosen))
-                    previous = accepted
+                if (checked_in, accepted) != previous:
+                    LOG.info("Native stage >= 1: %d/%d; Native ACCEPT: %d/%d",
+                             checked_in, len(chosen), accepted, len(chosen))
+                    previous = (checked_in, accepted)
                 if accepted == len(chosen) and status.get("all_accepted") is True:
                     # Revalidate clients immediately before publication. gcmm_commit
                     # also rejects a stale search locally if cancellation races this.
@@ -452,8 +420,7 @@ class Coordinator:
                 if self.clock() >= deadline:
                     raise GCMMError("timed out waiting for real native ACCEPT; transaction aborted")
                 self.sleep(self.poll_interval)
-            self._parallel(chosen, lambda client: client.endpoint.command(
-                f"gcmm_commit search_id={client.search} {tx.owner_arguments}"))
+            self._parallel(chosen, lambda client: client.commit(tx))
             self._check_clients(tx, "committed")
             self._check_post_commit_owner(tx)
             LOG.info("Committed match=0x%016x for %d real client(s); native clients now own connection", tx.match, len(chosen))
@@ -484,27 +451,11 @@ class Coordinator:
     def cleanup(self, tx: Transaction) -> None:
         LOG.warning("Aborting owned match=0x%016x; cancelling prepared searches and releasing its server owner", tx.match)
 
-        def cancel_client(client: Candidate) -> None:
+        def cancel_client(client: Participant) -> None:
             try:
-                try:
-                    status = self._status(client.endpoint)
-                except Exception as error:
-                    # The API itself rejects a stale search; an unavailable read
-                    # must not prevent an owner-guarded cancellation attempt.
-                    LOG.warning("Cannot read %s during cleanup: %s", client.endpoint.label, error)
-                    status = None
-                if status is not None:
-                    if identifier(status.get("search_id"), "search_id", allow_zero=True) != client.search:
-                        LOG.warning("Skip stale client owner: %s", client.endpoint.label)
-                        return
-                    if status.get("phase") in ("reserved", "committed") and not self._same_reservation(tx, status):
-                        LOG.warning("Skip different client reservation: %s", client.endpoint.label)
-                        return
-                    if status.get("phase") == "idle":
-                        return
-                client.endpoint.command(f"gcmm_cancel search_id={client.search}")
+                client.cancel(tx)
             except Exception as error:
-                LOG.warning("Client cleanup incomplete for %s: %s", client.endpoint.label, error)
+                LOG.warning("Client cleanup incomplete for %s: %s", client.label, error)
 
         if tx.attempted:
             self._parallel(tx.attempted, cancel_client)
@@ -555,6 +506,102 @@ class Coordinator:
                     self.sleep(self.poll_interval)
             except Exception as error:
                 LOG.warning("Server cleanup incomplete: %s", error)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A native search controlled directly over trusted Source RCON."""
+    endpoint: Endpoint
+    account: int
+    search: int
+
+    @property
+    def label(self) -> str:
+        return self.endpoint.label
+
+    def prepare(self, tx: Transaction, game: NativeMatch, server_id: int) -> None:
+        ip, port = game.game_address
+        self.endpoint.command(
+            f"gcmm_reserve search_id={self.search} {tx.owner_arguments} accounts={tx.roster} ip={ip} port={port} "
+            f"serverid={server_id} map={game.map_name} game_type={game.game_type} "
+            f"server_address={ip}:{port} server_version={game.server_version}")
+
+    @staticmethod
+    def _same_reservation(tx: Transaction, status: dict) -> bool:
+        reserve = status.get("reservation")
+        return isinstance(reserve, dict) and (
+            identifier(reserve.get("reservationid"), "reservationid", hexadecimal=True) == tx.cookie
+            and identifier(reserve.get("match_id"), "match_id", hexadecimal=True) == tx.match)
+
+    def check(self, tx: Transaction, phase: str) -> None:
+        status = NativeMatch._status(self.endpoint)
+        if identifier(status.get("search_id"), "search_id", allow_zero=True) != self.search:
+            raise StaleOwner(f"{self.label}: search owner changed")
+        if status.get("phase") != phase or not self._same_reservation(tx, status):
+            raise StaleOwner(f"{self.label}: search cancelled or reservation changed")
+        accounts = status["reservation"].get("accounts")
+        if not isinstance(accounts, list):
+            raise GCMMError(f"{self.label}: held roster is missing")
+        if len(accounts) != len(tx.clients) or set(map(account_id, accounts)) != set(tx.accounts):
+            raise GCMMError(f"{self.label}: held roster differs from server transaction")
+
+    def commit(self, tx: Transaction) -> None:
+        self.endpoint.command(f"gcmm_commit search_id={self.search} {tx.owner_arguments}")
+
+    def cancel(self, tx: Transaction) -> None:
+        try:
+            status = NativeMatch._status(self.endpoint)
+        except Exception as error:
+            # The endpoint itself rejects a stale search even if this read failed.
+            LOG.warning("Cannot read %s during cleanup: %s", self.label, error)
+        else:
+            if identifier(status.get("search_id"), "search_id", allow_zero=True) != self.search:
+                LOG.warning("Skip stale client owner: %s", self.label)
+                return
+            if status.get("phase") in ("reserved", "committed") and not self._same_reservation(tx, status):
+                LOG.warning("Skip different client reservation: %s", self.label)
+                return
+            if status.get("phase") == "idle":
+                return
+        self.endpoint.command(f"gcmm_cancel search_id={self.search}")
+
+
+class Coordinator(NativeMatch):
+    def __init__(self, server: Endpoint, clients: list[Endpoint], **options):
+        super().__init__(server, **options)
+        if len(clients) < self.players:
+            raise ValueError("provide at least --players distinct client endpoints (1..64)")
+        if len({endpoint.label for endpoint in clients}) != len(clients):
+            raise ValueError("duplicate client RCON endpoint")
+        self.clients = clients
+
+    def discover(self) -> list[Candidate]:
+        server = self._status(self.server)
+        if server.get("active") is True:
+            return []
+        statuses = self._parallel(self.clients, self._status)
+        result, seen = [], set()
+        for endpoint, status in zip(self.clients, statuses):
+            if status.get("phase") != "searching":
+                continue
+            account = account_id(status.get("account_id"))
+            steam = identifier(status.get("steam_id"), "steam_id")
+            if steam & 0xFFFFFFFF != account:
+                raise GCMMError(f"{endpoint.label}: Steam/account identity mismatch")
+            search = identifier(status.get("search_id"), "search_id")
+            request = status.get("request")
+            if not isinstance(request, dict) or request.get("account_ids") != [account]:
+                raise GCMMError(f"{endpoint.label}: solo-party reference supports exactly one local account per request; split the party first")
+            requested_type = request.get("game_type")
+            if type(requested_type) is not int or requested_type & 15 != 8:
+                raise GCMMError(f"{endpoint.label}: request competitive matchmaking for native ACCEPT")
+            if request.get("client_version") != self.server_version:
+                raise GCMMError(f"{endpoint.label}: client version differs from --server-version")
+            if account in seen:
+                raise GCMMError("multiple client endpoints report the same real account")
+            seen.add(account)
+            result.append(Candidate(endpoint, account, search))
+        return result[:self.players] if len(result) >= self.players else []
 
     def run_once(self, search_timeout: float = 0.0) -> Transaction:
         deadline = self.clock() + search_timeout if search_timeout else None
