@@ -178,7 +178,8 @@ public:
         bool socketsProbeEnabled, uint32_t pauseCallbacksMs, bool singleClose, uint32_t redialDelayMs,
         HSteamPipe steamPipe, HSteamUser steamUser, Args &&...args)
         : m_networking{ networkingMessages, networkingSockets, networkingUtils,
-            socketsProbeEnabled, pauseCallbacksMs, singleClose, redialDelayMs }
+            socketsProbeEnabled, pauseCallbacksMs, singleClose, redialDelayMs,
+            GetConfig().m_networkingSocketsProbeSync }
         , m_gc{ std::forward<Args>(args)..., &m_networking }
         , m_steamPipe{ steamPipe }
         , m_steamUser{ steamUser }
@@ -923,7 +924,8 @@ public:
             return k_EGCResultNoMessage;
         }
 
-        if (m_server && GetConfig().m_networkingSocketsProbe && GetConfig().m_networkingSocketsProbeSingleClose
+        if (m_server && GetConfig().m_networkingSocketsProbe
+            && (GetConfig().m_networkingSocketsProbeSingleClose || GetConfig().m_networkingSocketsProbeSync)
             && *punMsgType == (k_ESOMsg_CacheSubscribed | ProtobufMask))
         {
             Platform::Print("NetworkingServer: game retrieved SOCache subscription (%u bytes)\n", *pcubMsgSize);
@@ -2388,6 +2390,7 @@ static void Hk_SteamGameServer_RunCallbacks()
             GetCallbackHooks().RunCallback(true, GCMessageAvailable_t::k_iCallback, &param);
         }
 
+        s_serverGC->m_networking.DrainSockets(s_serverGC->m_gc);
         SteamNetworkingMessage_t *message;
         while (s_serverGC->m_networking.ReceiveMessage(message))
         {

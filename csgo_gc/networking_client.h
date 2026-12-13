@@ -17,7 +17,8 @@ class NetworkingClient : public GCWorkerService
 public:
     NetworkingClient(ISteamNetworkingMessages *networkingMessages,
         ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-        bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000);
+        bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000,
+        bool sync = false);
     explicit NetworkingClient(ISteamNetworkingMessages *networkingMessages)
         : NetworkingClient(networkingMessages, nullptr, nullptr, false, 0) {}
 
@@ -32,11 +33,14 @@ public:
     void SetAuthTicket(uint32_t handle, const void *data, uint32_t size);
     void ClearAuthTicket(uint32_t handle);
     bool NeedsTicks() const override { return m_socketsProbe.Enabled(); }
-    void Tick() override { m_socketsProbe.Tick(); }
+    void Tick(SharedGC &gc) override;
+    bool RouteNetMessage(const EventData &event) override;
     void Stop() override { m_socketsProbe.Stop(); }
 
 private:
-    bool HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message,
+    void ApplyTicketChanges();
+    void RemoveTicket(uint32_t handle);
+    bool HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRead &message,
         std::chrono::steady_clock::time_point now);
     EResult SendRaw(const void *data, uint32_t size);
     void ClearPending();
@@ -61,6 +65,8 @@ private:
     bool m_clearGCContext{};
     bool m_refreshMusicKitState{};
     std::unordered_map<uint32_t, AuthTicket> m_tickets;
+    std::mutex m_ticketMutex;
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> m_ticketChanges;
 
     STEAM_CALLBACK(NetworkingClient, OnSessionRequest,
         SteamNetworkingMessagesSessionRequest_t, m_sessionRequest);

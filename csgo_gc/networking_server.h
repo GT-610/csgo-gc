@@ -14,7 +14,8 @@ class NetworkingServer : public GCWorkerService
 public:
     NetworkingServer(ISteamNetworkingMessages *networkingMessages,
         ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-        bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000);
+        bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000,
+        bool sync = false);
     explicit NetworkingServer(ISteamNetworkingMessages *networkingMessages)
         : NetworkingServer(networkingMessages, nullptr, nullptr, false, 0) {}
 
@@ -41,10 +42,12 @@ public:
     void SendMessage(uint64_t steamId, const void *data, uint32_t size);
     void SendHostEvent(const EventData &event);
     bool NeedsTicks() const override { return m_socketsProbe.Enabled(); }
-    void Tick() override { m_socketsProbe.Tick(); }
+    void Tick(SharedGC &) override { m_socketsProbe.Tick(); }
+    void DrainSockets(SharedGC &gc);
     void Stop() override { m_socketsProbe.Stop(); }
 
 private:
+    friend struct SyncTests::SocketRecovery;
     enum class Protocol { Unknown, Legacy, Versioned };
     struct ClientSession
     {
@@ -54,6 +57,8 @@ private:
         std::chrono::steady_clock::time_point nextStatus{};
         std::chrono::steady_clock::time_point nextResync{};
         uint64_t transportGeneration{};
+        uint64_t authEpoch{};
+        HSteamNetConnection socket{};
         InventorySync::SyncId cacheSyncId;
         uint64_t cacheRevision{};
         Protocol protocol{};
@@ -62,6 +67,8 @@ private:
         bool legacySnapshotReceived{};
     };
 
+    EResult SendControl(uint64_t steamId, const ClientSession &session, const GCMessageWrite &message);
+    bool m_droppedSnapshot{};
     void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason);
     void SendStatus(uint64_t steamId, ClientSession &session,
         std::chrono::steady_clock::time_point now);

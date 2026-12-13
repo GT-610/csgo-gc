@@ -48,6 +48,8 @@ public:
 
     // Experimental Issue #192 NetworkingSockets probe. Off by default.
     bool m_networkingSocketsProbe{ false };
+    bool m_networkingSocketsProbeSync{}; // Both peers must opt in. No Messages fallback.
+    bool m_networkingSocketsProbeDropFirstSnapshot{}; // Server fault injection before validation.
     uint32_t m_networkingSocketsProbePauseCallbacksMs{};
     bool m_networkingSocketsProbeSingleClose{};
     uint32_t m_networkingSocketsProbeRedialDelayMs{ 2000 }; // Server-side; only used by single-close.

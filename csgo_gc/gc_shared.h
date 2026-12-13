@@ -34,12 +34,15 @@ struct EventData
     uint64_t generation{}; // local routing generation, never inferred from SteamID alone
 };
 
+class SharedGC;
+
 class GCWorkerService
 {
 public:
     virtual ~GCWorkerService() = default;
     virtual bool NeedsTicks() const = 0;
-    virtual void Tick() = 0;
+    virtual void Tick(SharedGC &gc) = 0;
+    virtual bool RouteNetMessage(const EventData &) { return false; }
     virtual void Stop() = 0;
 };
 

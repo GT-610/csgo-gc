@@ -108,6 +108,143 @@ struct Fixture
     }
 };
 
+static bool SocketsModeNeverFallsBackToMessages()
+{
+    TestSteamNetworkingMessages wire;
+    NetworkingServer server{ &wire, nullptr, nullptr, true, 0, false, 2000, true };
+    NetworkingClient client{ &wire, nullptr, nullptr, true, 0, false, 2000, true };
+    server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+    const auto id = server.CacheSyncId(ClientId);
+    const auto transport = server.TransportGeneration(ClientId);
+    server.HandleSessionRequest(ClientId);
+    server.HandleSessionFailed(ClientId);
+    server.Update(std::chrono::steady_clock::now() + std::chrono::minutes{ 5 });
+    SteamNetworkingMessage_t *message{};
+    if (server.ReceiveMessage(message) || server.CacheSyncId(ClientId) != id
+        || server.TransportGeneration(ClientId) != transport) return false;
+    const auto raw = BuildServerSocacheMessage(ClientId);
+    if (server.HandleIncomingMessage(ClientId, raw.data(), static_cast<uint32_t>(raw.size()))) return false;
+    server.SendMessage(ClientId, raw.data(), static_cast<uint32_t>(raw.size()));
+    server.ClientDisconnected(ClientId);
+    client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+    client.Update(nullptr);
+    client.ClearAuthTicket(1);
+    return !wire.receiveCalls && wire.sentPayloads.empty() && wire.acceptedSteamIds.empty()
+        && wire.closedSteamIds.empty() && wire.closedChannelSteamIds.empty();
+}
+
+// No socket worker is running here: supply its lifecycle events and inspect the
+// actual host -> worker command queue without opening a Steam connection.
+struct SocketRecovery
+{
+    static bool Run()
+    {
+        using Probe = NetworkingSocketsProbe;
+        using namespace std::chrono_literals;
+        TestSteamNetworkingMessages unused;
+        NetworkingServer server{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        ServerGC gc;
+        server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+        auto &probe = server.m_socketsProbe;
+        if (probe.m_commands.size() != 1 || probe.m_commands.front().type != Probe::CommandType::Connect) return false;
+        const auto epoch = probe.m_commands.front().epoch;
+        const auto id = server.CacheSyncId(ClientId);
+        auto clear = [&] { probe.m_commands.clear(); probe.m_commandBytes = 0; };
+        auto connect = [&](HSteamNetConnection handle)
+        {
+            clear();
+            probe.m_events.push_back({ Probe::EventType::Closed, ClientId, epoch, handle - 1 });
+            probe.m_events.push_back({ Probe::EventType::Connected, ClientId, epoch, handle });
+            server.DrainSockets(gc);
+        };
+        auto pair = [&](HSteamNetConnection handle)
+        {
+            if (probe.m_commands.size() != 2) return false;
+            for (const auto &command : probe.m_commands)
+                if (command.type != Probe::CommandType::Send || command.handle != handle || command.steamId != ClientId)
+                    return false;
+            const auto &raw = probe.m_commands.back().payload;
+            GCMessageRead reader{ 0, raw.data(), static_cast<uint32_t>(raw.size()) };
+            InventorySync::Status status;
+            return ConnectId(probe.m_commands.front().payload) == id
+                && InventorySync::ReadStatus(reader, status) && status.ready && status.id == id && status.revision == 1;
+        };
+
+        clear();
+        probe.m_events.push_back({ Probe::EventType::Connected, ClientId, epoch, 1 });
+        server.DrainSockets(gc);
+        if (probe.m_commands.size() != 1 || ConnectId(probe.m_commands.front().payload) != id) return false;
+        InventorySync::Batch batch;
+        batch.id = id;
+        batch.full = true;
+        batch.revision = 1;
+        batch.messages = { BuildServerSocacheMessage(ClientId) };
+        const auto full = Bytes(InventorySync::BuildBatch(batch));
+        const auto size = static_cast<uint32_t>(full.size());
+        if (!server.HandleIncomingMessage(ClientId, full.data(), size)) return false;
+        const auto events = ValidateServerPayload(gc, ClientId, id.generation, full.data(), size);
+        if (!events) return false;
+        int deliveries = 0;
+        for (const auto &event : *events)
+            if (event.type == static_cast<int>(HostEvent::ValidatedNetMessage))
+                server.DeliverValidatedEvent(event, [&](uint32_t, std::vector<uint8_t> &&) { ++deliveries; });
+        if (deliveries != 1 || server.CacheRevision(ClientId) != 1) return false;
+
+        connect(2);
+        if (!pair(2)) return false;
+        clear(); // lose the entire first pair
+        const auto now = std::chrono::steady_clock::now();
+        server.Update(now + 1s);
+        if (!probe.m_commands.empty()) return false;
+        server.Update(now + 3s);
+        if (!pair(2)) return false;
+        clear();
+        server.Update(now + 7s);
+        if (!pair(2)) return false;
+        clear();
+        server.Update(now + 30s);
+        if (!probe.m_commands.empty()) return false; // no unbounded retry loop on an idle client
+
+        connect(3);
+        if (!pair(3)) return false;
+        // A replay proves the transport recovered. ACK it, but do not deliver it again.
+        clear();
+        if (server.HandleIncomingMessage(ClientId, full.data(), size) || probe.m_commands.size() != 1) return false;
+        clear();
+        server.Update(std::chrono::steady_clock::now() + 3s);
+        return probe.m_commands.empty() && unused.sentPayloads.empty() && server.CacheSyncId(ClientId) == id
+            && server.CacheRevision(ClientId) == 1;
+    }
+};
+
+static bool WorkerRoutesSnapshotWithoutHostPump()
+{
+    struct Worker final : GCWorkerService
+    {
+        bool NeedsTicks() const override { return false; }
+        void Tick(SharedGC &) override {}
+        void Stop() override {}
+        bool RouteNetMessage(const EventData &event) override
+        {
+            routed.push_back(event);
+            return true;
+        }
+        std::vector<EventData> routed;
+    } worker;
+    ClientGC gc{ ClientId, &worker };
+    gc.PostToGC(GCEvent::SOCacheRequest, ServerId, nullptr, 0, 37);
+    gc.RunRconCommand("ping"); // worker barrier, no host callback pass
+    if (worker.routed.empty()) return false;
+    const auto &event = worker.routed.front();
+    GCMessageRead message{ 0, event.buffer.data(), static_cast<uint32_t>(event.buffer.size()) };
+    if (event.id != ServerId || event.generation != 37 || !message.IsValid()
+        || message.TypeMasked() != (k_ESOMsg_CacheSubscribed | ProtobufMask)) return false;
+    std::vector<EventData> events;
+    gc.GetHostEvents(events);
+    return std::none_of(events.begin(), events.end(), [](const auto &e)
+        { return e.type == static_cast<int>(HostEvent::NetMessage); });
+}
+
 static bool CodecRejectsMalformedFrames()
 {
     InventorySync::Batch batch;

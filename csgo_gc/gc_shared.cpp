@@ -48,7 +48,7 @@ void SharedGC::WorkerThread()
             std::swap(events, m_gcEvents);
         }
 
-        if (m_workerService) m_workerService->Tick();
+        if (m_workerService) m_workerService->Tick(*this);
 
         for (EventData &event : events)
         {
@@ -107,6 +107,9 @@ void SharedGC::PostToHost(HostEvent type, uint64_t id, const void *data, uint32_
         const auto *bytes = static_cast<const uint8_t *>(data);
         event.buffer.assign(bytes, bytes + dataSize);
     }
+
+    // Worker-owned transports must not wait for the game's callback pump.
+    if (type == HostEvent::NetMessage && m_workerService && m_workerService->RouteNetMessage(event)) return;
 
     {
         std::lock_guard lock{ m_hostEventMutex };

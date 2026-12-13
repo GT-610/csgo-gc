@@ -3,6 +3,8 @@
 #include <steam/isteamnetworkingsockets.h>
 #include <steam/isteamnetworkingutils.h>
 
+namespace SyncTests { struct SocketRecovery; }
+
 class NetworkingSocketsProbe
 {
 public:
@@ -16,28 +18,55 @@ public:
     NetworkingSocketsProbe &operator=(const NetworkingSocketsProbe &) = delete;
 
     void Configure(ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-        bool enabled, uint32_t pauseCallbacksMs = 0, bool singleClose = false, uint32_t redialDelayMs = 2000);
+        bool enabled, uint32_t pauseCallbacksMs = 0, bool singleClose = false, uint32_t redialDelayMs = 2000,
+        bool sync = false);
     bool Start();
     void Tick();
     void Stop();
     bool IsActive() const { return m_active.load(std::memory_order_acquire); }
     bool Enabled() const { return m_enabled; }
+    bool SyncEnabled() const { return m_sync; }
     bool SingleCloseEnabled() const { return m_singleClose; }
     bool NormalCallbacksPaused() const;
     static bool ShouldPauseNormalCallbacks();
 
     // These queue work for the owning GC worker; they never call Steam on the caller thread.
-    void ConnectToClient(uint64_t steamId);
+    void ConnectToClient(uint64_t steamId, uint64_t epoch = 0);
     void DisconnectClient(uint64_t steamId);
     void ArmSingleClose(uint64_t steamId);
     static void SetClientExpectedPeer(uint64_t steamId);
 
+    // Server host <-> worker. Epoch is the auth session, not the cache revision.
+    enum class EventType { Connected, Closed, Payload };
+    struct SocketEvent
+    {
+        EventType type;
+        uint64_t peer;
+        uint64_t epoch;
+        HSteamNetConnection handle;
+        std::vector<uint8_t> payload{};
+    };
+    std::vector<SocketEvent> Drain();
+    EResult QueueSend(uint64_t peer, HSteamNetConnection handle, const void *data, uint32_t size);
+    void Interrupt(uint64_t peer, HSteamNetConnection handle);
+
+    // Client worker only. A connected socket is provisional until ticket validation.
+    void AllowIncoming(bool allow);
+    bool Bound() const { return m_bound; }
+    void BindClient(uint64_t peer);
+    void CloseClient();
+    EResult SendClient(uint64_t peer, const void *data, uint32_t size);
+
 private:
-    enum class CommandType { Connect, Disconnect };
+    friend struct SyncTests::SocketRecovery;
+    enum class CommandType { Connect, Disconnect, Send, Interrupt };
     struct Command
     {
         CommandType type;
         uint64_t steamId;
+        uint64_t epoch{};
+        HSteamNetConnection handle{};
+        std::vector<uint8_t> payload{};
     };
     struct PendingIncoming
     {
@@ -64,6 +93,10 @@ private:
     void AcceptIncoming(HSteamNetConnection connection, uint64_t peer,
         std::chrono::steady_clock::time_point callbackAt);
     void ReceiveMessages();
+    void Publish(EventType type, uint64_t peer, HSteamNetConnection handle,
+        const void *data = nullptr, uint32_t size = 0);
+    void Retry(uint64_t peer);
+    void ServiceSync(std::chrono::steady_clock::time_point now);
     void SendPing(HSteamNetConnection connection);
     void SendPong(HSteamNetConnection connection, uint64_t sequence);
     void ClosePeer(uint64_t steamId, const char *reason);
@@ -82,6 +115,22 @@ private:
     std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_sentPings;
     std::mutex m_commandMutex;
     std::vector<Command> m_commands;
+    size_t m_commandBytes{};
+    std::mutex m_eventMutex;
+    std::vector<SocketEvent> m_events;
+    size_t m_eventBytes{};
+    struct DialState
+    {
+        uint64_t epoch;
+        unsigned failures{};
+        std::chrono::steady_clock::time_point retryAt{};
+    };
+    std::unordered_map<uint64_t, DialState> m_dials;
+    bool m_sync{};
+    bool m_allowIncoming{};
+    bool m_bound{};
+    bool m_pauseStarted{};
+    std::chrono::steady_clock::time_point m_bindDeadline{};
     std::vector<PendingIncoming> m_pendingIncoming;
     std::mutex m_statusChangeMutex;
     std::vector<StatusChange> m_statusChanges;

@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "networking_sockets_probe.h"
 #include "platform.h"
+#include "inventory_sync.h"
 
 namespace
 {
@@ -58,12 +59,13 @@ NetworkingSocketsProbe::~NetworkingSocketsProbe()
 
 void NetworkingSocketsProbe::Configure(ISteamNetworkingSockets *sockets,
     ISteamNetworkingUtils *utils, bool enabled, uint32_t pauseCallbacksMs, bool singleClose,
-    uint32_t redialDelayMs)
+    uint32_t redialDelayMs, bool sync)
 {
     assert(!m_started);
     m_sockets = sockets;
     m_utils = utils;
     m_enabled = enabled;
+    m_sync = enabled && sync;
     m_singleClose = enabled && singleClose;
     m_singleRedialDelay = std::chrono::milliseconds{ std::min(redialDelayMs, 30000u) };
     m_pauseCallbacksMs = std::min(pauseCallbacksMs, 120000u);
@@ -130,6 +132,7 @@ void NetworkingSocketsProbe::Tick()
     ProcessStatusChanges();
     ProcessCommands();
     const auto now = std::chrono::steady_clock::now();
+    if (m_sync) ServiceSync(now);
     ProcessSingleClose(now);
     ReceiveMessages();
 
@@ -137,6 +140,7 @@ void NetworkingSocketsProbe::Tick()
     {
         for (const auto &[peer, connection] : m_serverConnections)
         {
+            if (m_sync) continue;
             auto lastPing = m_lastPingByPeer.find(peer);
             if (lastPing == m_lastPingByPeer.end() || now - lastPing->second >= PingInterval)
                 SendPing(connection);
@@ -171,6 +175,7 @@ void NetworkingSocketsProbe::Stop()
         m_sockets->CloseConnection(connection, 0, "probe stopped", false);
     m_serverConnections.clear();
     m_serverPeers.clear();
+    m_dials.clear();
     m_pendingIncoming.clear();
     m_lastPingByPeer.clear();
     m_sentPings.clear();
@@ -207,11 +212,11 @@ bool NetworkingSocketsProbe::ShouldPauseNormalCallbacks()
     return until && SteadyClockNanoseconds() < until;
 }
 
-void NetworkingSocketsProbe::ConnectToClient(uint64_t steamId)
+void NetworkingSocketsProbe::ConnectToClient(uint64_t steamId, uint64_t epoch)
 {
     if (m_role != Role::Server || !steamId || !m_enabled) return;
     std::lock_guard lock{ m_commandMutex };
-    m_commands.push_back({ CommandType::Connect, steamId });
+    m_commands.push_back({ CommandType::Connect, steamId, epoch });
 }
 
 void NetworkingSocketsProbe::DisconnectClient(uint64_t steamId)
@@ -237,7 +242,7 @@ void NetworkingSocketsProbe::ProcessSingleClose(std::chrono::steady_clock::time_
     if (!m_singleClose) return;
     if (m_role == Role::Server)
     {
-        if (!m_singleRedialPeer || now < m_singleRedialAt) return;
+        if (m_sync || !m_singleRedialPeer || now < m_singleRedialAt) return;
         const uint64_t peer = std::exchange(m_singleRedialPeer, 0);
         if (!m_serverConnections.contains(peer))
         {
@@ -252,7 +257,7 @@ void NetworkingSocketsProbe::ProcessSingleClose(std::chrono::steady_clock::time_
 
     const uint64_t peer = m_singleCloseArmedPeer.load(std::memory_order_acquire);
     if (m_singleCloseFired || !peer || !m_clientConnection || !IsActive()
-        || m_clientPeer != peer || s_expectedClientPeer.load(std::memory_order_acquire) != peer)
+        || m_clientPeer != peer || (m_sync ? !m_bound : s_expectedClientPeer.load(std::memory_order_acquire) != peer))
     {
         m_singleCloseAt = {};
         return;
@@ -260,7 +265,7 @@ void NetworkingSocketsProbe::ProcessSingleClose(std::chrono::steady_clock::time_
     if (m_singleCloseAt == std::chrono::steady_clock::time_point{})
     {
         m_singleCloseAt = now + SingleCloseDelay;
-        Log("single-close armed after Messages ACK", peer, m_clientConnection);
+        Log(m_sync ? "single-close armed after Sockets ACK" : "single-close armed after Messages ACK", peer, m_clientConnection);
         return;
     }
     if (now < m_singleCloseAt) return;
@@ -272,6 +277,7 @@ void NetworkingSocketsProbe::ProcessSingleClose(std::chrono::steady_clock::time_
         m_clientConnection = 0;
         m_clientPeer = 0;
         m_active.store(false, std::memory_order_release);
+        m_bound = false;
         Log("single-close fired", peer, connection);
     }
     else
@@ -286,19 +292,37 @@ void NetworkingSocketsProbe::ProcessCommands()
     {
         std::lock_guard lock{ m_commandMutex };
         commands.swap(m_commands);
+        m_commandBytes = 0;
     }
 
     for (const Command &command : commands)
     {
+        if (command.type == CommandType::Send || command.type == CommandType::Interrupt)
+        {
+            const auto it = m_serverConnections.find(command.steamId);
+            if (it == m_serverConnections.end() || it->second != command.handle) continue;
+            if (command.type == CommandType::Interrupt)
+            {
+                ClosePeer(command.steamId, "issue192 interrupted before snapshot validation");
+                Retry(command.steamId);
+                continue;
+            }
+            auto result = m_sockets->SendMessageToConnection(command.handle, command.payload.data(),
+                static_cast<uint32_t>(command.payload.size()), k_nSteamNetworkingSend_Reliable, nullptr);
+            if (result != k_EResultOK) Log("Sockets send failed", command.steamId, command.handle);
+            continue;
+        }
         if (m_singleRedialPeer == command.steamId) m_singleRedialPeer = 0;
         if (command.type == CommandType::Disconnect)
         {
+            m_dials.erase(command.steamId);
             ClosePeer(command.steamId, "game auth session ended");
             continue;
         }
 
         if (m_serverConnections.contains(command.steamId))
             ClosePeer(command.steamId, "replacing probe connection for new auth session");
+        if (m_sync) m_dials[command.steamId] = { command.epoch };
         DialClient(command.steamId);
     }
 }
@@ -314,6 +338,7 @@ void NetworkingSocketsProbe::DialClient(uint64_t steamId)
     if (connection == k_HSteamNetConnection_Invalid)
     {
         Log("ConnectP2P failed", steamId);
+        if (m_sync) Retry(steamId);
         return;
     }
     m_serverConnections[steamId] = connection;
@@ -404,6 +429,16 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
             m_sockets->CloseConnection(info->m_hConn, 0, "unexpected GC probe peer", false);
             return;
         }
+        if (m_sync)
+        {
+            // No Messages bootstrap. Let the peer present a current game ticket,
+            // but never release inventory merely because Steam accepted a socket.
+            if (!m_allowIncoming || m_clientConnection)
+                m_sockets->CloseConnection(info->m_hConn, 0, "no available game join", false);
+            else
+                AcceptIncoming(info->m_hConn, peerId, change.callbackAt);
+            return;
+        }
         if (!expectedPeer)
         {
             m_pendingIncoming.push_back({ info->m_hConn, peerId, ProbeClock::now(), change.callbackAt });
@@ -425,10 +460,10 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
     {
         if (m_role == Role::Client)
         {
-            if (m_clientConnection && m_clientConnection != info->m_hConn) return;
+            if (m_clientConnection != info->m_hConn) return;
             const uint64_t expectedPeer = s_expectedClientPeer.load(std::memory_order_acquire);
             if (!info->m_info.m_identityRemote.GetSteamID().BGameServerAccount()
-                || (expectedPeer && peerId != expectedPeer))
+                || (!m_sync && expectedPeer && peerId != expectedPeer))
             {
                 Log("closed connected probe with unexpected Steam identity", peerId, info->m_hConn);
                 m_sockets->CloseConnection(info->m_hConn, 0, "unexpected GC probe peer", false);
@@ -438,6 +473,7 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
             m_clientPeer = peerId;
             m_active.store(true, std::memory_order_release);
             Log("client P2P probe connected", peerId, info->m_hConn);
+            if (m_sync) m_bindDeadline = ProbeClock::now() + std::chrono::seconds{ 10 };
         }
         else
         {
@@ -445,6 +481,11 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
             if (it == m_serverPeers.end()) return;
             m_active.store(true, std::memory_order_release);
             Log("server P2P probe connected", it->second, info->m_hConn);
+            if (m_sync)
+            {
+                m_dials.at(it->second).failures = 0;
+                Publish(EventType::Connected, it->second, info->m_hConn);
+            }
             SendPing(info->m_hConn);
         }
         return;
@@ -456,6 +497,7 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
         Log(info->m_info.m_szEndDebug, peerId, info->m_hConn);
         if (m_role == Role::Client && m_clientConnection == info->m_hConn)
         {
+            m_bound = false;
             m_clientConnection = 0;
             m_clientPeer = 0;
             m_active.store(false, std::memory_order_release);
@@ -465,7 +507,12 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
             auto peer = m_serverPeers.find(info->m_hConn);
             if (peer != m_serverPeers.end())
             {
-                if (m_singleClose && !m_singleCloseFired
+                if (m_sync)
+                {
+                    Publish(EventType::Closed, peer->second, info->m_hConn);
+                    Retry(peer->second);
+                }
+                else if (m_singleClose && !m_singleCloseFired
                     && state == k_ESteamNetworkingConnectionState_ClosedByPeer
                     && info->m_info.m_eEndReason == SingleCloseReason)
                 {
@@ -488,12 +535,13 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
 void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint64_t peer,
     ProbeClock::time_point callbackAt)
 {
-    if (m_pauseCallbacksMs)
+    if (m_pauseCallbacksMs && (!m_sync || !m_pauseStarted))
     {
         const int64_t until = SteadyClockNanoseconds()
             + static_cast<int64_t>(m_pauseCallbacksMs) * 1000000;
         s_pauseUntilTicks.store(until, std::memory_order_release);
         m_pauseAnnounced = true;
+        m_pauseStarted = true;
         Log("pausing normal SteamAPI_RunCallbacks while the GC worker services Sockets",
             peer, connection);
     }
@@ -524,7 +572,8 @@ void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint
 
     m_clientConnection = connection;
     m_clientPeer = peer;
-    Log("accepted authenticated game-server P2P probe", peer, connection);
+    Log(m_sync ? "accepted provisional game-server socket; awaiting ticket"
+               : "accepted authenticated game-server P2P probe", peer, connection);
 }
 
 void NetworkingSocketsProbe::ReceiveMessages()
@@ -533,7 +582,7 @@ void NetworkingSocketsProbe::ReceiveMessages()
     {
         SteamNetworkingMessage_t *messages[8]{};
         int count = 0;
-        while ((count = m_sockets->ReceiveMessagesOnConnection(connection, messages, 8)) > 0)
+        for (int round = 0; round < 4 && (count = m_sockets->ReceiveMessagesOnConnection(connection, messages, 8)) > 0; ++round)
         {
             for (int i = 0; i < count; ++i)
             {
@@ -563,6 +612,10 @@ void NetworkingSocketsProbe::ReceiveMessages()
                         }
                     }
                 }
+                else if (m_sync && message->GetSize() >= 18 && message->GetSize() <= InventorySync::MaxPacketBytes)
+                {
+                    Publish(EventType::Payload, peer, connection, message->GetData(), message->GetSize());
+                }
                 message->Release();
             }
         }
@@ -570,13 +623,105 @@ void NetworkingSocketsProbe::ReceiveMessages()
 
     if (m_role == Role::Client)
     {
-        if (m_clientConnection) receive(m_clientConnection, m_clientPeer);
+        if (m_clientConnection && (!m_sync || IsActive())) receive(m_clientConnection, m_clientPeer);
     }
     else
     {
         for (const auto &[peer, connection] : m_serverConnections)
             receive(connection, peer);
     }
+}
+
+void NetworkingSocketsProbe::Publish(EventType type, uint64_t peer, HSteamNetConnection handle,
+    const void *data, uint32_t size)
+{
+    std::lock_guard lock{ m_eventMutex };
+    // Never drop lifecycle events behind a burst of payloads. Unacknowledged
+    // batches and handshakes can be retried if the game thread stalls.
+    if (type == EventType::Payload && (m_events.size() >= 256 || m_eventBytes + size > InventorySync::MaxPendingBytes)) return;
+    auto &event = m_events.emplace_back(SocketEvent{ type, peer,
+        m_role == Role::Server ? m_dials.at(peer).epoch : 0, handle });
+    if (size)
+    {
+        const auto *bytes = static_cast<const uint8_t *>(data);
+        event.payload.assign(bytes, bytes + size);
+        m_eventBytes += size;
+    }
+}
+
+std::vector<NetworkingSocketsProbe::SocketEvent> NetworkingSocketsProbe::Drain()
+{
+    std::vector<SocketEvent> events;
+    std::lock_guard lock{ m_eventMutex };
+    events.swap(m_events);
+    m_eventBytes = 0;
+    return events;
+}
+
+EResult NetworkingSocketsProbe::QueueSend(uint64_t peer, HSteamNetConnection handle, const void *data, uint32_t size)
+{
+    if (!handle) return k_EResultNoConnection;
+    std::lock_guard lock{ m_commandMutex };
+    if (size > InventorySync::MaxPacketBytes || m_commandBytes + size > InventorySync::MaxPendingBytes)
+        return k_EResultLimitExceeded;
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    m_commands.push_back({ CommandType::Send, peer, 0, handle, { bytes, bytes + size } });
+    m_commandBytes += size;
+    return k_EResultOK;
+}
+
+void NetworkingSocketsProbe::Interrupt(uint64_t peer, HSteamNetConnection handle)
+{
+    std::lock_guard lock{ m_commandMutex };
+    m_commands.push_back({ CommandType::Interrupt, peer, 0, handle });
+}
+
+void NetworkingSocketsProbe::Retry(uint64_t peer)
+{
+    auto &dial = m_dials.at(peer);
+    auto delay = dial.failures ? std::chrono::milliseconds{ 2000 << std::min(dial.failures, 4u) } : m_singleRedialDelay;
+    ++dial.failures;
+    dial.retryAt = ProbeClock::now() + delay;
+    Platform::Print("NetworkingSocketsProbe: retry peer=%llu attempt=%u delay_ms=%lld\n",
+        peer, dial.failures, static_cast<long long>(delay.count()));
+}
+
+void NetworkingSocketsProbe::ServiceSync(ProbeClock::time_point now)
+{
+    if (m_role == Role::Client)
+    {
+        if (IsActive() && !m_bound && now >= m_bindDeadline) CloseClient();
+        return;
+    }
+    for (auto &[peer, dial] : m_dials)
+        if (!m_serverConnections.contains(peer) && now >= dial.retryAt) DialClient(peer);
+}
+
+void NetworkingSocketsProbe::AllowIncoming(bool allow)
+{
+    m_allowIncoming = allow;
+    if (!allow) CloseClient();
+}
+
+void NetworkingSocketsProbe::BindClient(uint64_t peer)
+{
+    m_bound = IsActive() && peer == m_clientPeer;
+    if (m_bound) Log("bound Sockets session to game ticket", peer, m_clientConnection);
+}
+
+void NetworkingSocketsProbe::CloseClient()
+{
+    if (m_clientConnection) m_sockets->CloseConnection(m_clientConnection, 0, "game ticket unavailable", false);
+    m_clientConnection = 0;
+    m_clientPeer = 0;
+    m_bound = false;
+    m_active.store(false, std::memory_order_release);
+}
+
+EResult NetworkingSocketsProbe::SendClient(uint64_t peer, const void *data, uint32_t size)
+{
+    if (!m_bound || !IsActive() || m_clientPeer != peer) return k_EResultNoConnection;
+    return m_sockets->SendMessageToConnection(m_clientConnection, data, size, k_nSteamNetworkingSend_Reliable, nullptr);
 }
 
 void NetworkingSocketsProbe::SendPing(HSteamNetConnection connection)
