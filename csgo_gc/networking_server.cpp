@@ -57,16 +57,23 @@ bool NetworkingServer::CacheReady(uint64_t steamId) const
     return it != m_clients.end() && it->second.cacheReady;
 }
 
-bool NetworkingServer::ReceiveMessage(SteamNetworkingMessage_t *&message)
+void NetworkingServer::ReceiveMessages(SharedGC &gc)
 {
-    // A dropped/internal message must not stop polling other peers on the channel.
-    while (m_networkingMessages->ReceiveMessagesOnChannel(NetMessageChannel, &message, 1))
+    if (m_clients.empty()) return;
+
+    // Poll Steam once per callback, even when the channel stays busy. Leave
+    // excess messages queued in Steam rather than holding them across frames.
+    SteamNetworkingMessage_t *messages[32];
+    const int count = m_networkingMessages->ReceiveMessagesOnChannel(NetMessageChannel, messages, std::size(messages));
+    for (int i = 0; i < count; ++i)
     {
-        if (message->GetSize() >= 0 && HandleIncomingMessage(message->m_identityPeer.GetSteamID64(),
-            message->GetData(), static_cast<uint32_t>(message->GetSize()))) return true;
+        auto *message = messages[i];
+        const auto peer = message->m_identityPeer.GetSteamID64();
+        const int size = message->m_cbSize;
+        if (size >= 0 && HandleIncomingMessage(peer, message->GetData(), static_cast<uint32_t>(size)))
+            gc.PostToGC(GCEvent::NetMessage, peer, message->GetData(), static_cast<uint32_t>(size), CacheGeneration(peer));
         message->Release();
     }
-    return false;
 }
 
 bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data, uint32_t size)
@@ -104,6 +111,7 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
         {
             // A replay for the retained cache shows the peer can send inventory again.
             session.transportRecoveryPending = false;
+            session.failureBurstUsed = false;
             SendStatus(steamId, session, std::chrono::steady_clock::now());
             return false;
         }
@@ -117,6 +125,7 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
         // A batch for the current baseline shows that the peer can send again.
         // The worker still validates the bodies before any revision is committed.
         session.transportRecoveryPending = false;
+        session.failureBurstUsed = false;
         return true;
     }
     if (message.IsProtobuf() && InventorySync::IsSOCacheMessage(message.TypeUnmasked()))
@@ -142,7 +151,8 @@ static EResult SendMessageToUser(ISteamNetworkingMessages *networkingMessages, u
     return result;
 }
 
-void NetworkingServer::InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason)
+void NetworkingServer::InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason,
+    bool restartProbes)
 {
     const auto previous = session.cacheSyncId.generation;
     const auto revision = session.cacheRevision;
@@ -151,8 +161,11 @@ void NetworkingServer::InvalidateCache(uint64_t steamId, ClientSession &session,
     session.transportRecoveryPending = false;
     session.legacySnapshotReceived = false;
     session.cacheRevision = 0;
-    session.connectAttempts = 0;
-    session.nextConnect = std::chrono::steady_clock::now();
+    if (restartProbes)
+    {
+        session.connectAttempts = 0;
+        session.nextConnect = std::chrono::steady_clock::now();
+    }
     Platform::Print("NetworkingServer: %s for %llu (transport generation %llu, cache generation %llu -> %llu, previous revision %llu)\n",
         reason, steamId, session.transportGeneration, previous, session.cacheSyncId.generation, revision);
     // Preserve a negotiated protocol until EndAuthSession; never silently downgrade.
@@ -174,6 +187,7 @@ void NetworkingServer::SendConnectMessage(uint64_t steamId, ClientSession &sessi
         identity.SetSteamID64(steamId);
         m_networkingMessages->CloseSessionWithUser(identity);
     }
+    if (result == k_EResultOK) session.ordinaryRetryFailed = false;
     if (session.transportRecoveryPending && result == k_EResultOK)
     {
         // Steam accepted the send, but the peer may never receive the handshake.
@@ -208,12 +222,25 @@ void NetworkingServer::SendStatus(uint64_t steamId, ClientSession &session,
 
 void NetworkingServer::Update(std::chrono::steady_clock::time_point now)
 {
+    // Steam can deliver failures for many peers in one callback. Restart only
+    // the oldest due recovery here; fresh logins still send their first hello immediately.
+    ClientSession *recovery = nullptr;
+    uint64_t recoveryPeer = 0;
     for (auto &[steamId, session] : m_clients)
     {
-        if ((!session.cacheReady || session.transportRecoveryPending) && now >= session.nextConnect) SendConnectMessage(steamId, session, now);
+        if ((!session.cacheReady || session.transportRecoveryPending) && now >= session.nextConnect)
+        {
+            if (!session.failureBurstUsed) SendConnectMessage(steamId, session, now);
+            else if (!recovery || session.nextConnect < recovery->nextConnect)
+            {
+                recovery = &session;
+                recoveryPeer = steamId;
+            }
+        }
         else if (session.cacheReady && session.protocol == Protocol::Versioned && now >= session.nextStatus)
             SendStatus(steamId, session, now);
     }
+    if (recovery) SendConnectMessage(recoveryPeer, *recovery, now);
 }
 
 void NetworkingServer::ClientConnected(uint64_t steamId, const void *ticket, uint32_t ticketSize)
@@ -231,7 +258,8 @@ void NetworkingServer::ClientConnected(uint64_t steamId, const void *ticket, uin
     }
     session.protocol = Protocol::Unknown;
     session.transportGeneration = ++m_nextTransportGeneration;
-    session.transportRecoveryPending = false;
+    session.failureBurstUsed = false;
+    session.ordinaryRetryFailed = false;
     InvalidateCache(steamId, session, "auth session started");
     SendConnectMessage(steamId, session, std::chrono::steady_clock::now());
 }
@@ -306,6 +334,7 @@ bool NetworkingServer::DeliverValidatedEvent(const EventData &event,
         if (message.TypeUnmasked() == k_ESOMsg_CacheSubscribed)
         {
             session.protocol = Protocol::Legacy;
+            session.failureBurstUsed = false;
             session.cacheReady = true;
         }
         else if (!session.cacheReady) return false;
@@ -317,14 +346,21 @@ bool NetworkingServer::DeliverValidatedEvent(const EventData &event,
 
 void NetworkingServer::SendMessage(uint64_t steamId, const void *data, uint32_t size)
 {
-    if (!m_clients.contains(steamId)) return;
-    if (SendMessageToUser(m_networkingMessages, steamId, data, size, NetMessageSendFlags)
-        != k_EResultNoConnection) return;
+    auto it = m_clients.find(steamId);
+    if (it == m_clients.end()) return;
+    auto &session = it->second;
+    const auto result = SendMessageToUser(m_networkingMessages, steamId, data, size, NetMessageSendFlags);
+    if (result == k_EResultOK) session.ordinaryRetryFailed = false;
+    if (result != k_EResultNoConnection || session.ordinaryRetryFailed) return;
+
+    // Retry a broken send once. If even that fails, leave session restarts
+    // to the scheduled probes instead of closing again on every kill event.
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(steamId);
     m_networkingMessages->CloseSessionWithUser(identity);
     HandleSessionFailed(steamId);
-    SendMessageToUser(m_networkingMessages, steamId, data, size, NetMessageSendFlags);
+    session.ordinaryRetryFailed = SendMessageToUser(m_networkingMessages, steamId, data, size,
+        NetMessageSendFlags) != k_EResultOK;
 }
 
 void NetworkingServer::SendHostEvent(const EventData &event)
@@ -351,10 +387,17 @@ void NetworkingServer::HandleSessionRequest(uint64_t steamId)
     if (it == m_clients.end()) return;
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(steamId);
-    m_networkingMessages->AcceptSessionWithUser(identity);
+    if (!m_networkingMessages->AcceptSessionWithUser(identity)) return;
     auto &session = it->second;
     const auto now = std::chrono::steady_clock::now();
-    if (!session.cacheReady || (session.transportRecoveryPending && now >= session.nextConnect))
+    if (session.failureBurstUsed)
+    {
+        // A live request can shorten the idle delay, but still shares the
+        // recovery budget with the other peers in Update.
+        if (!session.cacheReady)
+            session.nextConnect = std::min(session.nextConnect, now + std::chrono::seconds{ 2 });
+    }
+    else if (!session.cacheReady)
         SendConnectMessage(steamId, session, now);
 }
 
@@ -364,11 +407,17 @@ void NetworkingServer::HandleSessionFailed(uint64_t steamId)
     if (it == m_clients.end()) return;
     auto &session = it->second;
     session.transportGeneration = ++m_nextTransportGeneration;
+    // Steam can report a failure for each queued probe. Only the first failure
+    // before inventory traffic resumes gets a fresh fast burst.
+    const bool restartProbes = !session.failureBurstUsed;
+    session.failureBurstUsed = true;
     if (session.protocol != Protocol::Versioned || !session.cacheReady)
     {
-        InvalidateCache(steamId, session, "transport failed without a versioned baseline");
+        InvalidateCache(steamId, session, "transport failed without a versioned baseline", restartProbes);
         return;
     }
+    if (!restartProbes) return;
+
     session.transportRecoveryPending = true;
     session.connectAttempts = 0;
     session.nextConnect = std::chrono::steady_clock::now();

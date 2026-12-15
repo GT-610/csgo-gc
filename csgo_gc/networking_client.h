@@ -45,6 +45,7 @@ private:
     std::vector<uint8_t> m_inFlight;
     std::chrono::steady_clock::time_point m_nextSend{};
     uint32_t m_sendAttempts{};
+    bool m_failureBurstUsed{};
     bool m_waitingSnapshot{};
     bool m_resync{};
     bool m_clearGCContext{};

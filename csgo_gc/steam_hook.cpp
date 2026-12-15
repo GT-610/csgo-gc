@@ -2354,14 +2354,9 @@ static void Hk_SteamGameServer_RunCallbacks()
             GetCallbackHooks().RunCallback(true, GCMessageAvailable_t::k_iCallback, &param);
         }
 
-        SteamNetworkingMessage_t *message;
-        while (s_serverGC->m_networking.ReceiveMessage(message))
-        {
-            const uint64_t peer = message->m_identityPeer.GetSteamID64();
-            s_serverGC->m_gc.PostToGC(GCEvent::NetMessage, peer, message->GetData(), message->GetSize(),
-                s_serverGC->m_networking.CacheGeneration(peer));
-            message->Release();
-        }
+        // The game callback above may have released the server interfaces.
+        if (!s_serverGC) return;
+        s_serverGC->m_networking.ReceiveMessages(s_serverGC->m_gc);
 
         // Drive snapshot requests, transport recovery, and versioned cache status.
         s_serverGC->m_networking.Update();
@@ -2467,38 +2462,8 @@ static void ShutdownSteamAPI(void *steamApi, bool dedicated)
     }
 }
 
-void SteamHookInstall(bool dedicated)
+static void InstallSteamClientProxy(const void *steamClientPath)
 {
-    AppId::Init();
-
-    // no need to write steam_appid.txt, the env var takes precedence
-    Platform::SetEnvVar("SteamAppId", std::to_string(AppId::GetOverride()).c_str());
-
-    // load steam api and don't free it so our hooks persist
-    void *steamApi = Platform::LoadDynamicLibrary(STEAM_API_LIB);
-    if (!steamApi)
-    {
-        Platform::Error("Could not load steam_api");
-    }
-
-    if (!InitializeSteamAPI(steamApi, dedicated))
-    {
-        Platform::Error("Steam initialization failed. Please try the following steps:\n"
-                        "- Ensure that Steam is running.\n"
-                        "- Restart Steam and try again.\n"
-                        "- Verify that you have launched app %u through Steam at least once.",
-            AppId::GetOverride());
-    }
-
-    uint8_t steamClientPath[4096]; // NOTE: text encoding stored depends on the platform (wchar_t on windows)
-    if (!Platform::SteamClientPath(steamClientPath, sizeof(steamClientPath)))
-    {
-        Platform::Error("Could not get steamclient module path");
-    }
-
-    // decrement reference count
-    ShutdownSteamAPI(steamApi, dedicated);
-
     // load steamclient and don't free it so our hooks persist
     void *steamClient = Platform::LoadDynamicLibrary(steamClientPath);
     if (!steamClient)
@@ -2522,6 +2487,41 @@ void SteamHookInstall(bool dedicated)
             STEAMCLIENT_INTERFACE_VERSION);
     }
 
+    INLINE_HOOK(CreateInterface);
+}
+
+#if defined(__linux__)
+static decltype(SteamInternal_GameServer_Init) *Og_SteamInternal_GameServer_Init;
+
+static bool Hk_SteamInternal_GameServer_Init(uint32 ip, uint16 steamPort, uint16 gamePort,
+    uint16 queryPort, EServerMode mode, const char *version)
+{
+    // Do not pin steamclient across the engine's preliminary Steam shutdown.
+    // Its file writer must still be alive when the server creates its pipe.
+    static std::once_flag installed;
+    std::call_once(installed, []
+    {
+        char path[4096];
+        InstallSteamClientProxy(Platform::SteamClientPath(path, sizeof(path)) ? path : "steamclient.so");
+    });
+    return Og_SteamInternal_GameServer_Init(ip, steamPort, gamePort, queryPort, mode, version);
+}
+#endif
+
+void SteamHookInstall(bool dedicated)
+{
+    AppId::Init();
+
+    // no need to write steam_appid.txt, the env var takes precedence
+    Platform::SetEnvVar("SteamAppId", std::to_string(AppId::GetOverride()).c_str());
+
+    // load steam api and don't free it so our hooks persist
+    void *steamApi = Platform::LoadDynamicLibrary(STEAM_API_LIB);
+    if (!steamApi)
+    {
+        Platform::Error("Could not load steam_api");
+    }
+
     // see if we should write funchook logs to file
     if (GetConfig().m_logOutput == LogOutputFile)
     {
@@ -2529,8 +2529,32 @@ void SteamHookInstall(bool dedicated)
         funchook_set_debug_file("gc_log.txt");
     }
 
-    // hook for steamclient proxy
-    INLINE_HOOK(CreateInterface);
+#if defined(__linux__)
+    auto pSteamInternal_GameServer_Init = Platform::GetSymbol(steamApi, "SteamInternal_GameServer_Init");
+    if (dedicated && pSteamInternal_GameServer_Init)
+    {
+        INLINE_HOOK(SteamInternal_GameServer_Init);
+    }
+    else
+#endif
+    {
+        if (!InitializeSteamAPI(steamApi, dedicated))
+        {
+            Platform::Error("Steam initialization failed. Please try the following steps:\n"
+                            "- Ensure that Steam is running.\n"
+                            "- Restart Steam and try again.\n"
+                            "- Verify that you have launched app %u through Steam at least once.",
+                AppId::GetOverride());
+        }
+
+        uint8_t steamClientPath[4096]; // wchar_t on Windows
+        if (!Platform::SteamClientPath(steamClientPath, sizeof(steamClientPath)))
+        {
+            Platform::Error("Could not get steamclient module path");
+        }
+        ShutdownSteamAPI(steamApi, dedicated);
+        InstallSteamClientProxy(steamClientPath);
+    }
 
 #define GET_STEAM_API_FUNC_CHECKED(name) \
     void *p##name = Platform::GetSymbol(steamApi, #name); \

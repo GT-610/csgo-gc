@@ -32,9 +32,9 @@ void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_poin
     SteamNetworkingMessage_t *message;
     while (m_networkingMessages->ReceiveMessagesOnChannel(NetMessageChannel, &message, 1))
     {
-        if (message->GetSize() >= 0)
+        if (message->m_cbSize >= 0)
             HandleIncomingMessage(gc, message->m_identityPeer.GetSteamID64(), message->GetData(),
-                static_cast<uint32_t>(message->GetSize()), now);
+                message->GetSize(), now);
         message->Release();
     }
     if (gc && std::exchange(m_refreshMusicKitState, false))
@@ -124,6 +124,7 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
             if (m_cacheRevision) RequestResync("server reported a missing baseline");
             return true;
         }
+        if (status.revision == m_cacheRevision) m_failureBurstUsed = false;
         if (status.revision <= m_cacheRevision) return true; // delayed status is not a rollback
         if (m_inFlight.empty() || status.revision != m_cacheRevision + 1)
         {
@@ -132,6 +133,7 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         }
         m_cacheRevision = status.revision;
         m_inFlight.clear();
+        m_failureBurstUsed = false;
         m_sendAttempts = 0;
         m_nextSend = {};
         Pump(now);
@@ -148,6 +150,7 @@ void NetworkingClient::ClearPending()
     m_pendingBytes = 0;
     m_inFlight.clear();
     m_cacheRevision = 0;
+    m_failureBurstUsed = false;
     m_sendAttempts = 0;
     m_nextSend = {};
     m_waitingSnapshot = false;
@@ -306,9 +309,14 @@ void NetworkingClient::HandleSessionFailed(uint64_t steamId)
     if (!steamId || steamId != m_serverSteamId) return;
 
     ++m_transportGeneration;
-    m_sendAttempts = 0;
-    m_nextSend = {};
-    m_refreshMusicKitState = true;
+    // Another timeout for the same outstanding batch must not restart the
+    // retry timer or queue another copy of the music kit state.
+    if (!m_cacheSyncId.IsValid() || !std::exchange(m_failureBurstUsed, true))
+    {
+        m_sendAttempts = 0;
+        m_nextSend = {};
+        m_refreshMusicKitState = true;
+    }
     Platform::Print("NetworkingClient: transport failed for %llu (transport generation %llu, cache generation %llu, revision %llu); retaining pending sync state\n",
         steamId, m_transportGeneration, m_cacheSyncId.generation, m_cacheRevision);
 }

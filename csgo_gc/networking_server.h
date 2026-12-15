@@ -11,7 +11,7 @@ class NetworkingServer
 {
 public:
     NetworkingServer(ISteamNetworkingMessages *networkingMessages);
-    bool ReceiveMessage(SteamNetworkingMessage_t *&message);
+    void ReceiveMessages(SharedGC &gc);
     // Worker results and the game queue belong to a cache baseline.
     uint64_t CacheGeneration(uint64_t steamId) const;
     uint64_t TransportGeneration(uint64_t steamId) const;
@@ -49,10 +49,13 @@ private:
         Protocol protocol{};
         bool cacheReady{};
         bool transportRecoveryPending{};
+        bool failureBurstUsed{};
+        bool ordinaryRetryFailed{};
         bool legacySnapshotReceived{};
     };
 
-    void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason);
+    void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason,
+        bool restartProbes = true);
     void SendStatus(uint64_t steamId, ClientSession &session,
         std::chrono::steady_clock::time_point now);
     void SendConnectMessage(uint64_t steamId, ClientSession &session,
