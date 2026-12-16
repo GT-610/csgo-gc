@@ -2,12 +2,6 @@
 #include "networking_client.h"
 #include "gc_client.h"
 
-namespace
-{
-constexpr auto FastRetryDelay = std::chrono::seconds{ 2 };
-constexpr auto IdleRetryDelay = std::chrono::seconds{ 60 };
-}
-
 NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages)
     : m_networkingMessages{ networkingMessages }
     , m_sessionRequest{ this, &NetworkingClient::OnSessionRequest }
@@ -39,7 +33,9 @@ void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_poin
     }
     if (gc && std::exchange(m_refreshMusicKitState, false))
         gc->PostToGC(GCEvent::RefreshMusicKitState, m_serverSteamId, nullptr, 0, m_gcEventGeneration);
+    m_backoff.Refill(now);
     Pump(now);
+    FlushOrdinary(now);
 }
 
 void NetworkingClient::HandleIncomingMessage(ClientGC *gc, uint64_t steamId, const void *data, uint32_t size,
@@ -88,9 +84,8 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
                 if (m_cacheRevision)
                     Platform::Print("NetworkingClient: same-cache handshake from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
                         steamId, m_transportGeneration, m_cacheSyncId.generation, m_cacheRevision);
-                // The server may be the only peer that observed the transport failure.
-                // Shorten slow backoff without sending on every repeated handshake.
-                m_nextSend = std::min(m_nextSend, now + FastRetryDelay);
+                // A repeated handshake proves the server is alive, but it is not a
+                // successful sync and must not hand out fresh fast probes.
                 Pump(now);
                 return true;
             }
@@ -98,6 +93,11 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         }
         else m_retiredInstances.clear();
         ClearPending();
+        // A new cache generation on the same transport is not a new login.
+        if (steamId != m_serverSteamId || id.instance != m_cacheSyncId.instance) m_backoff = {};
+        m_backoff.Interrupted();
+        m_ordinary = {};
+        m_failureRecorded = false;
         m_cacheSyncId = id;
         if (m_serverSteamId != steamId) ++m_transportGeneration;
         m_serverSteamId = steamId;
@@ -124,8 +124,17 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
             if (m_cacheRevision) RequestResync("server reported a missing baseline");
             return true;
         }
-        if (status.revision == m_cacheRevision) m_failureBurstUsed = false;
-        if (status.revision <= m_cacheRevision) return true; // delayed status is not a rollback
+        if (status.revision == m_cacheRevision)
+        {
+            // An old status does not acknowledge an outstanding delta.
+            if (m_inFlight.empty() && !m_retryPending)
+            {
+                m_backoff.Healthy(now);
+                m_failureRecorded = false;
+            }
+            return true;
+        }
+        if (status.revision < m_cacheRevision) return true; // delayed status is not a rollback
         if (m_inFlight.empty() || status.revision != m_cacheRevision + 1)
         {
             RequestResync("server revision did not match the in-flight batch");
@@ -133,9 +142,10 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         }
         m_cacheRevision = status.revision;
         m_inFlight.clear();
-        m_failureBurstUsed = false;
-        m_sendAttempts = 0;
-        m_nextSend = {};
+        m_retryPending = false;
+        m_backoff.Healthy(now);
+        m_failureRecorded = false;
+        m_nextSend = now;
         Pump(now);
         return true;
     }
@@ -150,10 +160,9 @@ void NetworkingClient::ClearPending()
     m_pendingBytes = 0;
     m_inFlight.clear();
     m_cacheRevision = 0;
-    m_failureBurstUsed = false;
-    m_sendAttempts = 0;
-    m_nextSend = {};
     m_waitingSnapshot = false;
+    m_retryPending = false;
+    m_nextSend = {};
 }
 
 void NetworkingClient::RequestResync(const char *reason)
@@ -164,6 +173,7 @@ void NetworkingClient::RequestResync(const char *reason)
     ++m_gcEventGeneration; // invalidate work already queued to or from ClientGC
     m_clearGCContext = true;
     m_resync = true;
+    m_backoff.Interrupted();
     Platform::Print("NetworkingClient: requesting SOCache resync with %llu (transport generation %llu, cache generation %llu, previous revision %llu): %s\n",
         m_serverSteamId, m_transportGeneration, m_cacheSyncId.generation, previousRevision, reason);
 }
@@ -171,17 +181,22 @@ void NetworkingClient::RequestResync(const char *reason)
 void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId || !m_cacheSyncId.IsValid() || now < m_nextSend) return;
-    auto scheduleRetry = [&]
+    auto send = [&](const void *data, uint32_t size)
     {
-        ++m_sendAttempts;
-        m_nextSend = now + (m_sendAttempts < 6 ? FastRetryDelay : IdleRetryDelay);
+        if (m_retryPending) m_backoff.Retried();
+        const bool sent = SendRaw(data, size) == k_EResultOK;
+        if (!sent) m_backoff.Interrupted();
+        m_retryPending = true;
+        m_nextSend = now + m_backoff.Delay(RetrySeed());
+        return sent;
     };
     if (m_resync)
     {
         auto request = InventorySync::BuildResyncRequest(m_cacheSyncId);
-        SendRaw(request.Data(), request.Size());
+        send(request.Data(), request.Size());
+        return;
     }
-    else
+    if (m_inFlight.empty())
     {
         while (m_inFlight.empty())
         {
@@ -191,14 +206,11 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
             if (!inner.IsProtobuf() && inner.TypeUnmasked() == k_EMsgNetworkMusicKitMVPState)
             {
                 // Keep the legacy private frame, but send it only after earlier SO batches commit.
-                if (SendRaw(payload.data(), static_cast<uint32_t>(payload.size())) != k_EResultOK)
-                {
-                    scheduleRetry();
-                    return;
-                }
+                if (!send(payload.data(), static_cast<uint32_t>(payload.size()))) return;
                 m_pendingBytes -= payload.size();
                 m_pending.pop();
-                m_sendAttempts = 0;
+                m_retryPending = false; // Direct state has no ACK.
+                m_nextSend = now;
                 continue;
             }
             InventorySync::Batch batch;
@@ -213,9 +225,8 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
             const auto *bytes = static_cast<const uint8_t *>(message.Data());
             m_inFlight.assign(bytes, bytes + message.Size());
         }
-        SendRaw(m_inFlight.data(), static_cast<uint32_t>(m_inFlight.size()));
     }
-    scheduleRetry();
+    send(m_inFlight.data(), static_cast<uint32_t>(m_inFlight.size()));
 }
 
 void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady_clock::time_point now)
@@ -227,7 +238,7 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
     const bool isMusicKitState = !message.IsProtobuf() && message.TypeUnmasked() == k_EMsgNetworkMusicKitMVPState;
     if (!m_cacheSyncId.IsValid() || (!isSOCache && !isMusicKitState))
     {
-        SendMessage(event.buffer.data(), static_cast<uint32_t>(event.buffer.size()));
+        SendMessage(event.buffer.data(), static_cast<uint32_t>(event.buffer.size()), now);
         return;
     }
     if (m_resync) return;
@@ -251,22 +262,35 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
     Pump(now);
 }
 
-EResult NetworkingClient::SendRaw(const void *data, uint32_t size)
+EResult NetworkingClient::SendRaw(const void *data, uint32_t size, int flags)
 {
     if (!m_serverSteamId) return k_EResultNoConnection;
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(m_serverSteamId);
     EResult result = m_networkingMessages->SendMessageToUser(identity, data, size,
-        NetMessageHandshakeSendFlags, NetMessageChannel);
-    if (result == k_EResultNoConnection) m_networkingMessages->CloseSessionWithUser(identity);
+        flags, NetMessageChannel);
     if (result != k_EResultOK)
         Platform::Print("NetworkingClient: send to %llu failed: %d\n", m_serverSteamId, static_cast<int>(result));
     return result;
 }
 
-void NetworkingClient::SendMessage(const void *data, uint32_t size)
+void NetworkingClient::FlushOrdinary(std::chrono::steady_clock::time_point now)
 {
-    SendRaw(data, size);
+    if (m_ordinary.Flush(RetrySeed(), now, [&](const void *data, uint32_t size)
+    {
+        return SendRaw(data, size, NetMessageSendFlags) == k_EResultOK;
+    })) return;
+    SteamNetworkingIdentity identity;
+    identity.SetSteamID64(m_serverSteamId);
+    m_networkingMessages->CloseSessionWithUser(identity);
+    HandleSessionFailed(m_serverSteamId);
+}
+
+void NetworkingClient::SendMessage(const void *data, uint32_t size, std::chrono::steady_clock::time_point now)
+{
+    if (!m_serverSteamId) return;
+    m_ordinary.Push(data, size);
+    FlushOrdinary(now);
 }
 
 void NetworkingClient::SetAuthTicket(uint32_t handle, const void *data, uint32_t size)
@@ -295,6 +319,8 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
             m_cacheSyncId = {};
             m_retiredInstances.clear();
             ClearPending();
+            m_backoff = {};
+            m_ordinary = {};
             ++m_gcEventGeneration;
             m_clearGCContext = true;
             m_refreshMusicKitState = false;
@@ -309,12 +335,12 @@ void NetworkingClient::HandleSessionFailed(uint64_t steamId)
     if (!steamId || steamId != m_serverSteamId) return;
 
     ++m_transportGeneration;
-    // Another timeout for the same outstanding batch must not restart the
-    // retry timer or queue another copy of the music kit state.
-    if (!m_cacheSyncId.IsValid() || !std::exchange(m_failureBurstUsed, true))
+    // A failure never refills the retry budget or moves the next probe earlier.
+    // It only ends the stability window that was earning credits back.
+    m_backoff.Interrupted();
+    if (!m_failureRecorded)
     {
-        m_sendAttempts = 0;
-        m_nextSend = {};
+        m_failureRecorded = true;
         m_refreshMusicKitState = true;
     }
     Platform::Print("NetworkingClient: transport failed for %llu (transport generation %llu, cache generation %llu, revision %llu); retaining pending sync state\n",

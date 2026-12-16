@@ -1,6 +1,7 @@
 #pragma once
 
 #include "inventory_sync.h"
+#include "networking_retry.h"
 
 struct EventData;
 class SharedGC;
@@ -18,14 +19,16 @@ public:
     InventorySync::SyncId CacheSyncId(uint64_t steamId) const;
     uint64_t CacheRevision(uint64_t steamId) const;
     bool CacheReady(uint64_t steamId) const;
-    void ClientConnected(uint64_t steamId, const void *ticket, uint32_t ticketSize);
+    void ClientConnected(uint64_t steamId, const void *ticket, uint32_t ticketSize,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void ClientDisconnected(uint64_t steamId);
     void Update(std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
     // Returns false for internal/dropped messages; true means send to ServerGC.
     bool HandleIncomingMessage(uint64_t steamId, const void *data, uint32_t size);
     void HandleSessionRequest(uint64_t steamId);
-    void HandleSessionFailed(uint64_t steamId);
+    void HandleSessionFailed(uint64_t steamId,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void ResetSOCache(uint64_t steamId = 0);
     void RejectSync(const EventData &event);
     bool DeliverValidatedEvent(const EventData &event,
@@ -39,32 +42,39 @@ private:
     struct ClientSession
     {
         std::vector<uint8_t> ticket;
-        uint32_t connectAttempts{};
+        NetRetry::Backoff backoff;
+        bool sentProbe{};
         std::chrono::steady_clock::time_point nextConnect{};
         std::chrono::steady_clock::time_point nextStatus{};
         std::chrono::steady_clock::time_point nextResync{};
+        NetRetry::TidalBudget::Lane lane{ NetRetry::TidalBudget::Lane::FirstConnect };
         uint64_t transportGeneration{};
         InventorySync::SyncId cacheSyncId;
         uint64_t cacheRevision{};
         Protocol protocol{};
         bool cacheReady{};
         bool transportRecoveryPending{};
-        bool failureBurstUsed{};
-        bool ordinaryRetryFailed{};
         bool legacySnapshotReceived{};
+
+        NetRetry::OrdinaryQueue ordinary;
     };
 
-    void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason,
-        bool restartProbes = true);
+    void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason);
     void SendStatus(uint64_t steamId, ClientSession &session,
         std::chrono::steady_clock::time_point now);
     void SendConnectMessage(uint64_t steamId, ClientSession &session,
+        std::chrono::steady_clock::time_point now);
+    void MarkHealthy(ClientSession &session, std::chrono::steady_clock::time_point now);
+    bool TrySendProbe(uint64_t steamId, ClientSession &session,
+        std::chrono::steady_clock::time_point now);
+    void FlushOrdinary(uint64_t steamId, ClientSession &session,
         std::chrono::steady_clock::time_point now);
 
     ISteamNetworkingMessages *const m_networkingMessages;
     const uint64_t m_instance;
     uint64_t m_nextTransportGeneration{};
     uint64_t m_nextCacheGeneration{};
+    NetRetry::TidalBudget m_budget;
     std::unordered_map<uint64_t, ClientSession> m_clients;
 
     STEAM_GAMESERVER_CALLBACK(NetworkingServer, OnSessionRequest,
