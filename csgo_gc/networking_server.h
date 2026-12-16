@@ -44,6 +44,7 @@ private:
         std::vector<uint8_t> ticket;
         NetRetry::Backoff backoff;
         bool sentProbe{};
+        bool expeditedProbe{};
         std::chrono::steady_clock::time_point nextConnect{};
         std::chrono::steady_clock::time_point nextStatus{};
         std::chrono::steady_clock::time_point nextResync{};

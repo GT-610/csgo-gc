@@ -666,6 +666,79 @@ static bool ClientRetriesSpreadAcrossSameServer()
     return fixture.clientWire.sentPayloads.size() == 2;
 }
 
+static bool TenClientsRecoverAndCommitOnce()
+{
+    using namespace std::chrono_literals;
+    struct Peer
+    {
+        TestSteamNetworkingMessages wire;
+        NetworkingClient client{ &wire };
+        unsigned commits{};
+    };
+    Peer peers[10];
+    ServerGC gc;
+    TestSteamNetworkingMessages wire;
+    NetworkingServer server{ &wire };
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < std::size(peers); ++i)
+    {
+        peers[i].client.SetAuthTicket(11, Ticket, sizeof(Ticket));
+        server.ClientConnected(ClientId + i, Ticket, sizeof(Ticket), start);
+    }
+    server.Update(start + 1250ms);
+    if (wire.sentPayloads.size() != std::size(peers)) return false;
+    // Lose the whole first wave and notify all ten failures at once.
+    for (auto id : wire.sentSteamIds) server.HandleSessionFailed(id, start + 1250ms);
+    server.Update(start + 4s);
+    const auto recovered = start + 5s;
+    server.Update(recovered);
+    const auto end = wire.sentPayloads.size();
+    if (end != 2 * std::size(peers)) return false;
+
+    for (size_t index = std::size(peers); index < end; ++index)
+    {
+        const auto id = wire.sentSteamIds[index];
+        if (id < ClientId || id >= ClientId + std::size(peers)) return false;
+        auto &peer = peers[id - ClientId];
+        const auto &connect = wire.sentPayloads[index];
+        peer.client.HandleIncomingMessage(nullptr, ServerId, connect.data(), static_cast<uint32_t>(connect.size()), recovered);
+        EventData snapshot;
+        snapshot.id = ServerId;
+        snapshot.generation = 1;
+        snapshot.buffer = BuildServerSocacheMessage(id);
+        peer.client.SendHostEvent(snapshot, recovered);
+        if (peer.wire.sentPayloads.size() != 1) return false;
+        const auto &packet = peer.wire.sentPayloads.front();
+        const auto size = static_cast<uint32_t>(packet.size());
+        if (!server.HandleIncomingMessage(id, packet.data(), size)) return false;
+        auto events = ValidateServerPayload(gc, id, server.CacheGeneration(id), packet.data(), size);
+        if (!events) return false;
+        for (const auto &event : *events)
+            if (event.type == static_cast<int>(HostEvent::ValidatedNetMessage))
+                server.DeliverValidatedEvent(event, [&](uint32_t, std::vector<uint8_t> &&payload)
+                    { if (payload == snapshot.buffer) ++peer.commits; });
+        if (peer.commits != 1 || server.CacheRevision(id) != 1) return false;
+    }
+
+    // Drop every initial ACK. A replay must return a fresh ACK without a
+    // second worker submission, and that ACK must stop this client's retries.
+    for (size_t i = 0; i < std::size(peers); ++i)
+    {
+        auto &peer = peers[i];
+        peer.client.Update(nullptr, recovered + 3s);
+        if (peer.wire.sentPayloads.size() != 2 || peer.wire.sentPayloads[0] != peer.wire.sentPayloads[1]) return false;
+        const auto &replay = peer.wire.sentPayloads.back();
+        const auto before = wire.sentPayloads.size();
+        if (server.HandleIncomingMessage(ClientId + i, replay.data(), static_cast<uint32_t>(replay.size()))
+            || wire.sentPayloads.size() != before + 1 || wire.sentSteamIds.back() != ClientId + i) return false;
+        const auto &ack = wire.sentPayloads.back();
+        peer.client.HandleIncomingMessage(nullptr, ServerId, ack.data(), static_cast<uint32_t>(ack.size()), recovered + 3s);
+        peer.client.Update(nullptr, recovered + 60s);
+        if (peer.wire.sentPayloads.size() != 2) return false;
+    }
+    return true;
+}
+
 static bool ClientOrdinaryRetries()
 {
     using namespace std::chrono_literals;

@@ -556,9 +556,18 @@ static bool NetworkingServerRetriesHandshakeOnSessionRequest()
         && messages.acceptedSteamIds.size() == 1
         && messages.acceptedSteamIds.back() == SteamId;
 
+    // Accept the transport each time, but only the first live request may
+    // expedite a probe until we actually get a healthy inventory baseline.
+    for (int i = 0; i < 10; ++i)
+    {
+        networking.HandleSessionFailed(SteamId);
+        networking.HandleSessionRequest(SteamId);
+    }
+    valid &= messages.sentPayloads.size() == 2 && messages.acceptedSteamIds.size() == 11;
+
     // Peers we have no session with are not accepted and get nothing.
     networking.HandleSessionRequest(0x1234);
-    valid &= messages.sentPayloads.size() == 2 && messages.acceptedSteamIds.size() == 1;
+    valid &= messages.sentPayloads.size() == 2 && messages.acceptedSteamIds.size() == 11;
 
     return valid;
 }
@@ -765,6 +774,31 @@ static bool NetworkingServerBoundsRepeatedSessionFailures()
     if (messages.sentPayloads.size() != sent) return false;
     networking.Update(due + 49800ms);
     return messages.sentPayloads.size() == sent + 1;
+}
+
+static bool SilentPeersLeaveRoomForNewLogins()
+{
+    using namespace std::chrono_literals;
+    TestSteamNetworkingMessages messages;
+    NetworkingServer networking{ &messages };
+    constexpr uint64_t First = 76561198083722517ull;
+    constexpr uint8_t Ticket = 1;
+    const auto now = std::chrono::steady_clock::now();
+    for (uint64_t peer = First; peer < First + 10; ++peer)
+        networking.ClientConnected(peer, &Ticket, sizeof(Ticket), now);
+    networking.Update(now + 1250ms);
+    if (messages.sentSteamIds.size() != 10) return false;
+
+    // All sends returned OK, but no SOCache or failure callback arrived.
+    // Every retry is due. Only recovery and shared capacity may be spent.
+    networking.Update(now + 4s);
+    if (messages.sentSteamIds.size() != 16) return false;
+    for (uint64_t peer = First + 10; peer < First + 14; ++peer)
+    {
+        networking.ClientConnected(peer, &Ticket, sizeof(Ticket), now + 4s);
+        if (messages.sentSteamIds.back() != peer) return false;
+    }
+    return messages.sentSteamIds.size() == 20;
 }
 
 static bool NetworkingServerSpreadsSimultaneousFailures()
@@ -6033,6 +6067,7 @@ int main(int argc, char **argv)
         { "SyncServerReconnectPreservesClientBackoff", SyncTests::ServerReconnectPreservesClientBackoff },
         { "SyncClientOrdinaryRetries", SyncTests::ClientOrdinaryRetries },
         { "SyncClientRetriesSpreadAcrossSameServer", SyncTests::ClientRetriesSpreadAcrossSameServer },
+        { "SyncTenClientsRecoverAndCommitOnce", SyncTests::TenClientsRecoverAndCommitOnce },
         { "SyncClientBoundsRepeatedSessionFailures", SyncTests::ClientBoundsRepeatedSessionFailures },
         { "SyncTransportRecoveryProbesAreBounded", SyncTests::TransportRecoveryProbesAreBounded },
         { "SyncCacheResetRequiresFullBaseline", SyncTests::CacheResetRequiresNewFullBaseline },
@@ -6068,6 +6103,7 @@ int main(int argc, char **argv)
         { "RetryJitterAndIdleCap", RetryJitterAndIdleCap },
         { "TidalBudgetReservesAndLending", TidalBudgetReservesAndLending },
         { "OrdinaryQueueBoundsPendingWork", OrdinaryQueueBoundsPendingWork },
+        { "SilentPeersLeaveRoomForNewLogins", SilentPeersLeaveRoomForNewLogins },
         { "NetworkingServerSpreadsSimultaneousFailures", NetworkingServerSpreadsSimultaneousFailures },
         { "NetworkingServerRetriesOrdinaryBeforeClosingSession",
             NetworkingServerRetriesOrdinaryBeforeClosingSession },

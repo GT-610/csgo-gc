@@ -164,6 +164,7 @@ void NetworkingServer::InvalidateCache(uint64_t steamId, ClientSession &session,
 void NetworkingServer::MarkHealthy(ClientSession &session, std::chrono::steady_clock::time_point now)
 {
     session.transportRecoveryPending = false;
+    session.expeditedProbe = false;
     session.backoff.Healthy(now);
 }
 
@@ -195,6 +196,10 @@ void NetworkingServer::SendConnectMessage(uint64_t steamId, ClientSession &sessi
             steamId, session.transportGeneration, session.cacheSyncId.generation, session.cacheRevision);
     else session.backoff.Retried();
     session.sentProbe = true;
+    // Steam can accept a handshake without ever reporting delivery or failure.
+    // Only the first actual send may spend a new login's reserved capacity.
+    if (session.lane == NetRetry::TidalBudget::Lane::FirstConnect)
+        session.lane = NetRetry::TidalBudget::Lane::Recovery;
     session.nextConnect = now + session.backoff.Delay(steamId);
 }
 
@@ -254,6 +259,7 @@ void NetworkingServer::ClientConnected(uint64_t steamId, const void *ticket, uin
     session.transportGeneration = ++m_nextTransportGeneration;
     session.backoff = {};
     session.sentProbe = false;
+    session.expeditedProbe = false;
     session.nextConnect = now;
     session.nextStatus = {};
     session.nextResync = {};
@@ -402,9 +408,13 @@ void NetworkingServer::HandleSessionRequest(uint64_t steamId)
     auto &session = it->second;
     if (session.cacheReady) return;
     const auto now = std::chrono::steady_clock::now();
-    // A live request proves the path is up right now, so the next probe is due
-    // immediately; it still shares the same time-based budget as everyone else.
-    session.nextConnect = std::min(session.nextConnect, now);
+    // Give a newly reachable peer one early handshake. Alternating requests
+    // and failures must not repeatedly bypass the peer's own backoff.
+    if (session.sentProbe && !session.expeditedProbe && now < session.nextConnect)
+    {
+        session.expeditedProbe = true;
+        session.nextConnect = now;
+    }
     TrySendProbe(steamId, session, now);
 }
 
@@ -419,13 +429,13 @@ void NetworkingServer::HandleSessionFailed(uint64_t steamId, std::chrono::steady
     {
         const bool lostCache = session.cacheReady;
         InvalidateCache(steamId, session, "transport failed without a versioned baseline");
-        // Failed first handshakes must not consume the reserve for new logins.
-        // A peer still waiting for its very first send keeps its original lane.
-        if (lostCache || (session.sentProbe && session.lane == NetRetry::TidalBudget::Lane::FirstConnect))
-            session.lane = NetRetry::TidalBudget::Lane::Recovery;
         // An unanswered probe already has a deadline. Repeated callbacks must
         // neither accelerate it nor postpone it past a busy callback loop.
-        if (lostCache) session.nextConnect = now + session.backoff.Delay(steamId);
+        if (lostCache)
+        {
+            session.lane = NetRetry::TidalBudget::Lane::Recovery;
+            session.nextConnect = now + session.backoff.Delay(steamId);
+        }
         return;
     }
     if (session.transportRecoveryPending) return;
