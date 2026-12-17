@@ -2,6 +2,7 @@
 
 #include "inventory_sync.h"
 #include "networking_retry.h"
+#include "server_steam_trace.h"
 
 struct EventData;
 class SharedGC;
@@ -38,6 +39,7 @@ public:
     void SendHostEvent(const EventData &event);
 
 private:
+    using Op = ServerSteamTrace::Op;
     enum class Protocol { Unknown, Legacy, Versioned };
     struct ClientSession
     {
@@ -45,6 +47,9 @@ private:
         NetRetry::Backoff backoff;
         bool sentProbe{};
         bool expeditedProbe{};
+        bool deferProbe{};
+        bool repeatConnect{};
+        bool allowOrdinary{};
         std::chrono::steady_clock::time_point nextConnect{};
         std::chrono::steady_clock::time_point nextStatus{};
         std::chrono::steady_clock::time_point nextResync{};
@@ -61,13 +66,13 @@ private:
     };
 
     void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason);
+    EResult SendToUser(Op op, uint64_t steamId, const void *data, uint32_t size, int flags);
+    void CloseSession(uint64_t steamId);
     void SendStatus(uint64_t steamId, ClientSession &session,
         std::chrono::steady_clock::time_point now);
     void SendConnectMessage(uint64_t steamId, ClientSession &session,
         std::chrono::steady_clock::time_point now);
     void MarkHealthy(ClientSession &session, std::chrono::steady_clock::time_point now);
-    bool TrySendProbe(uint64_t steamId, ClientSession &session,
-        std::chrono::steady_clock::time_point now);
     void FlushOrdinary(uint64_t steamId, ClientSession &session,
         std::chrono::steady_clock::time_point now);
 
@@ -76,6 +81,7 @@ private:
     uint64_t m_nextTransportGeneration{};
     uint64_t m_nextCacheGeneration{};
     NetRetry::TidalBudget m_budget;
+    ServerSteamTrace m_steamTrace;
     std::unordered_map<uint64_t, ClientSession> m_clients;
 
     STEAM_GAMESERVER_CALLBACK(NetworkingServer, OnSessionRequest,

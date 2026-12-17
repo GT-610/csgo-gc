@@ -52,6 +52,7 @@ struct Fixture
     {
         client.SetAuthTicket(11, Ticket, sizeof(Ticket));
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+        AdvanceServerPasses(server);
     }
 
     void Connect(const std::vector<uint8_t> &payload,
@@ -436,6 +437,7 @@ static bool SessionGenerationsRejectStaleWork()
     if (oldEvent == validated->end()) return false;
     fixture.server.ClientDisconnected(ClientId);
     fixture.server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+    AdvanceServerPasses(fixture.server);
     auto newConnect = fixture.serverWire.sentPayloads.back();
     if (ConnectId(oldConnect) == ConnectId(newConnect)) return false;
     bool deliveredOld = false;
@@ -469,7 +471,13 @@ static bool ResyncRebuildsSnapshotAndBoundsPendingWork()
     GCMessageRead reader{ 0, request.data(), static_cast<uint32_t>(request.size()) };
     InventorySync::SyncId id;
     if (!InventorySync::ReadResyncRequest(reader, id) || id != oldId) return false;
+    const auto before = fixture.serverWire.sentPayloads.size();
     fixture.server.HandleIncomingMessage(ClientId, request.data(), static_cast<uint32_t>(request.size()));
+    fixture.server.Update();
+    if (fixture.serverWire.sentPayloads.size() != before) return false;
+    fixture.server.HandleIncomingMessage(ClientId, request.data(), static_cast<uint32_t>(request.size()));
+    fixture.server.Update();
+    if (fixture.serverWire.sentPayloads.size() != before + 1) return false;
     auto newConnect = fixture.serverWire.sentPayloads.back();
     if (ConnectId(newConnect) == oldId) return false;
     fixture.Connect(newConnect);
@@ -645,6 +653,7 @@ static bool ClientRetriesSpreadAcrossSameServer()
     using namespace std::chrono_literals;
     Fixture fixture;
     fixture.server.ClientConnected(ClientId + 1, Ticket, sizeof(Ticket));
+    AdvanceServerPasses(fixture.server);
     if (fixture.serverWire.sentPayloads.size() != 2) return false;
     const auto now = std::chrono::steady_clock::now();
     // Two independent clients see the same server ID but different generations.
@@ -685,13 +694,14 @@ static bool TenClientsRecoverAndCommitOnce()
         peers[i].client.SetAuthTicket(11, Ticket, sizeof(Ticket));
         server.ClientConnected(ClientId + i, Ticket, sizeof(Ticket), start);
     }
-    server.Update(start + 1250ms);
+    AdvanceServerPasses(server, start, 3);
+    AdvanceServerPasses(server, start + 1250ms, 3);
     if (wire.sentPayloads.size() != std::size(peers)) return false;
     // Lose the whole first wave and notify all ten failures at once.
     for (auto id : wire.sentSteamIds) server.HandleSessionFailed(id, start + 1250ms);
-    server.Update(start + 4s);
+    AdvanceServerPasses(server, start + 4s, 3);
     const auto recovered = start + 5s;
-    server.Update(recovered);
+    AdvanceServerPasses(server, recovered);
     const auto end = wire.sentPayloads.size();
     if (end != 2 * std::size(peers)) return false;
 
@@ -816,22 +826,18 @@ static bool TransportRecoveryProbesAreBounded()
         fixture.server.Update(now);
         if (fixture.serverWire.sentPayloads.size() != sends + 1
             || ConnectId(fixture.serverWire.sentPayloads.back()) != cacheId) return false;
-        // Each queued probe can itself time out, including the final one.
+        // Each probe fails before its follow-up status can be sent. That status
+        // must not implicitly restart the failed session on the next callback.
         fixture.server.HandleSessionFailed(ClientId, now);
+        fixture.server.Update(now + 1ms);
+        if (fixture.serverWire.sentPayloads.size() != sends + 1) return false;
     }
 
-    fixture.server.Update(now + 1ms);
-    const auto &payload = fixture.serverWire.sentPayloads.back();
-    GCMessageRead reader{ 0, payload.data(), static_cast<uint32_t>(payload.size()) };
-    InventorySync::Status status;
-    if (!InventorySync::ReadStatus(reader, status) || status.id != cacheId
-        || !status.ready || status.revision != 1 || fixture.server.CacheSyncId(ClientId) != cacheId) return false;
-
     // Periodic status must not bypass the backoff with its own auto-restart.
-    const auto afterStatus = fixture.serverWire.sentPayloads.size();
+    const auto afterFailure = fixture.serverWire.sentPayloads.size();
     now += 61s;
     fixture.server.Update(now);
-    if (fixture.serverWire.sentPayloads.size() != afterStatus) return false;
+    if (fixture.serverWire.sentPayloads.size() != afterFailure) return false;
     // A replay proves the peer is back but cannot restore spent fast credits.
     if (!fixture.Rejects(fixture.clientWire.sentPayloads.back())) return false;
     const auto sends = fixture.serverWire.sentPayloads.size();
@@ -839,8 +845,42 @@ static bool TransportRecoveryProbesAreBounded()
     fixture.server.Update(now + 46801ms);
     if (fixture.serverWire.sentPayloads.size() != sends) return false;
     fixture.server.Update(now + 46802ms);
-    return fixture.serverWire.sentPayloads.size() == sends + 1
-        && ConnectId(fixture.serverWire.sentPayloads.back()) == cacheId;
+    if (fixture.serverWire.sentPayloads.size() != sends + 1
+        || ConnectId(fixture.serverWire.sentPayloads.back()) != cacheId) return false;
+    // A probe that did not fail still gets exactly one status for the retained revision.
+    AdvanceServerPasses(fixture.server, now + 46803ms);
+    if (fixture.serverWire.sentPayloads.size() != sends + 2) return false;
+    const auto &payload = fixture.serverWire.sentPayloads.back();
+    GCMessageRead reader{ 0, payload.data(), static_cast<uint32_t>(payload.size()) };
+    InventorySync::Status status;
+    return InventorySync::ReadStatus(reader, status) && status.id == cacheId && status.ready
+        && status.revision == 1 && fixture.server.CacheSyncId(ClientId) == cacheId;
+}
+
+static bool MissedStatusDoesNotSurviveFailedProbe()
+{
+    using namespace std::chrono_literals;
+    Fixture fixture;
+    fixture.Connect(fixture.serverWire.sentPayloads.front());
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.empty() || !fixture.Deliver(fixture.clientWire.sentPayloads.back())) return false;
+    const auto now = std::chrono::steady_clock::now();
+    const auto id = fixture.server.CacheSyncId(ClientId);
+    auto &wire = fixture.serverWire;
+    const auto before = wire.sentPayloads.size();
+    fixture.server.HandleSessionFailed(ClientId, now);
+    fixture.server.Update(now + 2380ms);
+    // Skip the status pass: a stalled host wakes up at the next retry deadline.
+    wire.sendResult = k_EResultNoConnection;
+    const auto retry = now + 2380ms + 4280ms;
+    fixture.server.Update(retry);
+    if (wire.sentPayloads.size() != before + 2 || ConnectId(wire.sentPayloads.back()) != id
+        || wire.closedSteamIds != std::vector<uint64_t>{ ClientId }) return false;
+    wire.sendResult = k_EResultOK;
+    fixture.server.Update(retry + 1ms);
+    if (wire.sentPayloads.size() != before + 2) return false;
+    fixture.server.Update(retry + 6320ms);
+    return wire.sentPayloads.size() == before + 3 && ConnectId(wire.sentPayloads.back()) == id;
 }
 
 static bool CacheResetRequiresNewFullBaseline()

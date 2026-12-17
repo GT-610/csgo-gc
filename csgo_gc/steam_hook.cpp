@@ -2286,7 +2286,12 @@ static void Hk_SteamAPI_RunCallbacks()
 
 static void Hk_SteamGameServer_RunCallbacks()
 {
+    // Steam callbacks can release or replace s_serverGC. Keep the outer trace
+    // independent of its lifetime and of any calls nested inside the pump.
+    static thread_local ServerSteamTrace callbackTrace;
+    auto &pump = callbackTrace.Begin(ServerSteamTrace::Op::Callbacks, 0);
     Og_SteamGameServer_RunCallbacks();
+    callbackTrace.Finish(pump, 0);
 
     UpdateServerGameEventListener();
 
