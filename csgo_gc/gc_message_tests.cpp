@@ -374,7 +374,7 @@ static bool NetworkingServerPreservesHostEventSteamId()
     if (!messages.sentPayloads.empty()) return false;
     networking.Update();
     return messages.sentSteamIds.size() == 2
-        && messages.sentFlags.front() == NetMessageHandshakeSendFlags
+        && messages.sentFlags.front() == NetMessageSendFlags
         && messages.sentSteamIds.back() == SteamId
         && messages.sentPayloads.back() == event.buffer;
 }
@@ -544,7 +544,7 @@ static bool NetworkingServerRetriesConnectUntilSocacheArrives()
     if (!messages.sentPayloads.empty()) return false;
     networking.Update(connected);
     bool valid = messages.sentPayloads.size() == 1
-        && messages.sentFlags.back() == NetMessageHandshakeSendFlags;
+        && messages.sentFlags.back() == NetMessageSendFlags;
 
     // Nothing is due yet.
     networking.Update(connected);
@@ -552,7 +552,7 @@ static bool NetworkingServerRetriesConnectUntilSocacheArrives()
 
     // The first retry is the base delay after the initial send.
     networking.Update(connected + std::chrono::seconds{ 3 });
-    valid &= messages.sentPayloads.size() == 2;
+    valid &= messages.sentPayloads.size() == 2 && messages.sentFlags.back() == NetMessageHandshakeSendFlags;
 
     // The socache answers the handshake, so the retries stop for good.
     const std::vector<uint8_t> socache = BuildServerSocacheMessage(SteamId);
@@ -788,17 +788,18 @@ static bool NetworkingServerBoundsRepeatedSessionFailures()
     AdvanceServerPasses(networking, start);
     auto due = start;
     size_t sent = 1;
+    const auto cache = networking.CacheSyncId(SteamId);
     for (auto delay : { 1540ms, 3840ms, 8880ms, 12160ms, 27600ms, 49800ms, 99600ms })
     {
-        const auto old = networking.CacheGeneration(SteamId);
+        const auto old = networking.TransportGeneration(SteamId);
         networking.HandleSessionFailed(SteamId, due);
-        if (networking.CacheGeneration(SteamId) == old) return false;
+        if (networking.TransportGeneration(SteamId) == old || networking.CacheSyncId(SteamId) != cache) return false;
         due += delay;
         networking.Update(due - 1ms);
         if (messages.sentPayloads.size() != sent) return false;
         networking.HandleSessionFailed(SteamId, due);
         networking.Update(due);
-        if (messages.sentPayloads.size() != ++sent) return false;
+        if (messages.sentPayloads.size() != ++sent || networking.CacheSyncId(SteamId) != cache) return false;
     }
     const auto socache = BuildServerSocacheMessage(SteamId);
     if (!AcceptServerSOCache(networking, SteamId, socache.data(), static_cast<uint32_t>(socache.size()))) return false;
@@ -895,7 +896,7 @@ static bool NetworkingServerDefersOrdinaryThroughFailedProbes()
     server.Update(start + 1540ms + 3839ms);
     if (wire.sentPayloads.size() != 2 || wire.closedSteamIds.size() != 1) return false;
     server.Update(start + 1540ms + 3840ms);
-    return wire.sentFlags == std::vector<int>{ NetMessageHandshakeSendFlags, NetMessageHandshakeSendFlags,
+    return wire.sentFlags == std::vector<int>{ NetMessageSendFlags, NetMessageHandshakeSendFlags,
         NetMessageHandshakeSendFlags, NetMessageSendFlags } && wire.sentPayloads.back() == std::vector<uint8_t>{ Ticket };
 }
 
@@ -6187,6 +6188,10 @@ int main(int argc, char **argv)
         { "SyncResyncBoundsPendingWork", SyncTests::ResyncRebuildsSnapshotAndBoundsPendingWork },
         { "SyncSnapshotsRejectSanitization", SyncTests::VersionedSnapshotsRejectSanitizationAndPartialBatches },
         { "SyncAuthAndStatusesStayBoundToPeer", SyncTests::AuthAndStatusesStayBoundToTheCurrentPeer },
+        { "SyncLateFirstBatchSurvivesFailure", SyncTests::LateFirstBatchSurvivesTransportFailure },
+        { "SyncFirstBatchCommitSurvivesFailure", SyncTests::FirstBatchCommitSurvivesTransportFailure },
+        { "SyncFailedAckUsesScheduledRecovery", SyncTests::FailedAckUsesScheduledRecovery },
+        { "SyncBusyAckKeepsBlockedTrafficRecoverable", SyncTests::BusyAckKeepsBlockedTrafficRecoverable },
         { "SyncTransportReconnectPreservesCache", SyncTests::TransportReconnectPreservesCacheBaseline },
         { "SyncServerReconnectPreservesClientBackoff", SyncTests::ServerReconnectPreservesClientBackoff },
         { "SyncClientOrdinaryRetries", SyncTests::ClientOrdinaryRetries },

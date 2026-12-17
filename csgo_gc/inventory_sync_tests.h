@@ -537,6 +537,123 @@ static bool AuthAndStatusesStayBoundToTheCurrentPeer()
         && oldId != newId;
 }
 
+static bool LateFirstBatchSurvivesTransportFailure()
+{
+    Fixture fixture;
+    fixture.Connect(fixture.serverWire.sentPayloads.front());
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.empty()) return false;
+    const auto &full = fixture.clientWire.sentPayloads.front();
+    const auto id = fixture.server.CacheSyncId(ClientId);
+    const auto transport = fixture.server.TransportGeneration(ClientId);
+    fixture.server.HandleSessionFailed(ClientId);
+    fixture.server.HandleSessionFailed(ClientId);
+    if (!fixture.Deliver(full) || !fixture.Rejects(full)) return false;
+    return fixture.server.TransportGeneration(ClientId) != transport && fixture.server.CacheSyncId(ClientId) == id
+        && fixture.server.CacheRevision(ClientId) == 1 && fixture.delivered.size() == 1;
+}
+
+static bool FirstBatchCommitSurvivesTransportFailure()
+{
+    // RunCallbacks can report a failure before draining the worker's results.
+    for (bool legacy : { false, true })
+    {
+        Fixture fixture;
+        auto payload = BuildServerSocacheMessage(ClientId);
+        const auto id = fixture.server.CacheSyncId(ClientId);
+        if (!legacy)
+        {
+            InventorySync::Batch batch;
+            batch.id = id;
+            batch.full = true;
+            batch.revision = 1;
+            batch.messages = { payload };
+            payload = Bytes(InventorySync::BuildBatch(batch));
+        }
+        const auto size = static_cast<uint32_t>(payload.size());
+        if (!fixture.server.HandleIncomingMessage(ClientId, payload.data(), size)) return false;
+        auto events = ValidateServerPayload(fixture.serverGC, ClientId, id.generation, payload.data(), size);
+        if (!events) return false;
+        fixture.server.HandleSessionFailed(ClientId);
+        unsigned validated = 0;
+        for (const auto &event : *events)
+            if (event.type == static_cast<int>(HostEvent::ValidatedNetMessage))
+            {
+                ++validated;
+                const bool committed = fixture.server.DeliverValidatedEvent(event,
+                    [&](uint32_t, std::vector<uint8_t> &&body) { fixture.delivered.push_back(std::move(body)); });
+                if (committed == legacy) return false; // Raw snapshots cannot identify a lost transport.
+            }
+        if (validated != 1 || fixture.delivered.size() != (legacy ? 0u : 1u)
+            || fixture.server.CacheReady(ClientId) == legacy) return false;
+    }
+    return true;
+}
+
+static bool FailedAckUsesScheduledRecovery()
+{
+    using namespace std::chrono_literals;
+    Fixture fixture;
+    fixture.Connect(fixture.serverWire.sentPayloads.front());
+    fixture.DrainClient();
+    if (fixture.clientWire.sentPayloads.empty()) return false;
+    const auto &full = fixture.clientWire.sentPayloads.front();
+    const auto id = fixture.server.CacheSyncId(ClientId);
+    auto &wire = fixture.serverWire;
+    wire.queuedSendResults = { k_EResultNoConnection, k_EResultConnectFailed, k_EResultLimitExceeded };
+    if (!fixture.Deliver(full) || !fixture.Rejects(full)) return false;
+    // Queue pressure on a replay is neither another disconnect nor a successful ACK.
+    const auto transport = fixture.server.TransportGeneration(ClientId);
+    if (!fixture.Rejects(full) || fixture.server.TransportGeneration(ClientId) != transport
+        || fixture.delivered.size() != 1 || wire.sentFlags != std::vector<int>(4, NetMessageSendFlags)) return false;
+
+    // No failure callback follows the broken ACKs. Only a paced CONNECT can
+    // restart the transport, followed by one status for the retained baseline.
+    const auto now = std::chrono::steady_clock::now();
+    fixture.server.Update(now + 1s);
+    if (wire.sentPayloads.size() != 4) return false;
+    fixture.server.Update(now + 3s);
+    if (wire.sentPayloads.size() != 5 || wire.sentFlags.back() != NetMessageHandshakeSendFlags
+        || ConnectId(wire.sentPayloads.back()) != id) return false;
+    AdvanceServerPasses(fixture.server, now + 3s);
+    return wire.sentPayloads.size() == 6 && wire.sentFlags.back() == NetMessageSendFlags
+        && wire.sentPayloads.back() == wire.sentPayloads[1] && fixture.server.CacheRevision(ClientId) == 1;
+}
+
+static bool BusyAckKeepsBlockedTrafficRecoverable()
+{
+    using namespace std::chrono_literals;
+    for (bool firstBatch : { true, false })
+    {
+        Fixture fixture;
+        auto &wire = fixture.serverWire;
+        fixture.Connect(wire.sentPayloads.front());
+        fixture.DrainClient();
+        if (fixture.clientWire.sentPayloads.empty()) return false;
+        if (!firstBatch)
+        {
+            if (!fixture.Deliver(fixture.clientWire.sentPayloads.front())) return false;
+            fixture.Status(wire.sentPayloads.back());
+            fixture.Queue(Delta());
+        }
+        const auto now = std::chrono::steady_clock::now();
+        fixture.server.HandleSessionFailed(ClientId, now);
+        const auto transport = fixture.server.TransportGeneration(ClientId);
+        const auto id = fixture.server.CacheSyncId(ClientId);
+        const auto before = wire.sentPayloads.size();
+        fixture.server.SendMessage(ClientId, Ticket, sizeof(Ticket));
+        wire.queuedSendResults = { k_EResultLimitExceeded };
+        if (!fixture.Deliver(fixture.clientWire.sentPayloads.back())) return false;
+        fixture.server.Update(now + 1s);
+        if (wire.sentPayloads.size() != before + 1 || fixture.server.TransportGeneration(ClientId) != transport)
+            return false;
+        fixture.server.Update(now + 3s);
+        if (wire.sentPayloads.size() != before + 3 || ConnectId(wire.sentPayloads[before + 1]) != id
+            || wire.sentPayloads.back() != std::vector<uint8_t>(Ticket, Ticket + sizeof(Ticket))) return false;
+    }
+    return true;
+}
+
 static bool TransportReconnectPreservesCacheBaseline()
 {
     using namespace std::chrono_literals;
@@ -833,7 +950,7 @@ static bool TransportRecoveryProbesAreBounded()
         if (fixture.serverWire.sentPayloads.size() != sends + 1) return false;
     }
 
-    // Periodic status must not bypass the backoff with its own auto-restart.
+    // Periodic status must not bypass the backoff.
     const auto afterFailure = fixture.serverWire.sentPayloads.size();
     now += 61s;
     fixture.server.Update(now);

@@ -5,9 +5,8 @@
 constexpr int NetMessageSendFlags = k_nSteamNetworkingSend_Reliable;
 constexpr int NetMessageChannel = 7;
 
-// Handshake messages must survive a broken session: with this flag the SDK restarts
-// the session instead of returning k_EResultNoConnection, which would otherwise
-// require an explicit CloseSessionWithUser before anything could be sent again.
+// Let client sync traffic and scheduled server CONNECT retries restart a
+// broken session. First CONNECTs and server statuses use plain Reliable.
 constexpr int NetMessageHandshakeSendFlags =
     NetMessageSendFlags | k_nSteamNetworkingSend_AutoRestartBrokenSession;
 

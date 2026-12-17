@@ -108,9 +108,7 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
             || session.protocol == Protocol::Legacy) return false;
         if (session.cacheReady && batch.revision <= session.cacheRevision)
         {
-            // A replay for the retained cache shows the peer can send inventory again.
-            MarkHealthy(session, std::chrono::steady_clock::now());
-            SendStatus(steamId, session, std::chrono::steady_clock::now());
+            SendStatus(steamId, session, StatusKind::BatchAck);
             return false;
         }
         if ((!session.cacheReady && !batch.full)
@@ -123,7 +121,8 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
             return false;
         }
         // A batch for the current baseline shows that the peer can send again.
-        // The worker still validates the bodies before any revision is committed.
+        // Do not probe while the worker validates it; SendStatus restores the
+        // recovery state if the committed ACK cannot be queued.
         session.transportRecoveryPending = false;
         return true;
     }
@@ -195,7 +194,10 @@ void NetworkingServer::SendConnectMessage(uint64_t steamId, ClientSession &sessi
     if (!session.ticket.empty())
         message.WriteData(session.ticket.data(), static_cast<uint32_t>(session.ticket.size()));
     InventorySync::WriteConnectExtension(message, session.cacheSyncId);
-    EResult result = SendToUser(Op::Connect, steamId, message.Data(), message.Size(), NetMessageHandshakeSendFlags);
+    // Only a scheduled retry may restart a broken session. A first send can
+    // still create a new session implicitly with ordinary Reliable flags.
+    const int flags = session.sentProbe ? NetMessageHandshakeSendFlags : NetMessageSendFlags;
+    EResult result = SendToUser(Op::Connect, steamId, message.Data(), message.Size(), flags);
     session.allowOrdinary = result == k_EResultOK;
     if (result != k_EResultOK)
     {
@@ -227,13 +229,34 @@ void NetworkingServer::SendConnectMessage(uint64_t steamId, ClientSession &sessi
         HandleSessionFailed(steamId, now);
 }
 
-void NetworkingServer::SendStatus(uint64_t steamId, ClientSession &session,
+void NetworkingServer::SendStatus(uint64_t steamId, ClientSession &session, StatusKind kind,
     std::chrono::steady_clock::time_point now)
 {
     auto message = InventorySync::BuildStatus({ session.cacheSyncId, session.cacheRevision, session.cacheReady });
-    SendToUser(Op::Status, steamId, message.Data(), message.Size(), NetMessageHandshakeSendFlags);
-    // In recovery only follow a queued handshake with a status. An independent
-    // periodic auto-restart would bypass the probe backoff during long outages.
+    const auto result = SendToUser(Op::Status, steamId, message.Data(), message.Size(), NetMessageSendFlags);
+    if (result == k_EResultNoConnection || result == k_EResultConnectFailed)
+    {
+        // A peer close need not post a callback. Let the next CONNECT restart
+        // the session; repeated failed ACKs must not reset its backoff.
+        HandleSessionFailed(steamId, now);
+        return;
+    }
+    if (kind == StatusKind::BatchAck)
+    {
+        if (result == k_EResultOK) MarkHealthy(session, now);
+        else if (!session.transportRecoveryPending)
+        {
+            // The snapshot committed, but its ACK never entered Steam's send
+            // queue. Resume via a scheduled CONNECT rather than marking the
+            // path healthy or leaving ordinary traffic blocked indefinitely.
+            session.transportRecoveryPending = true;
+            session.allowOrdinary = false;
+            session.backoff.Interrupted();
+            session.lane = NetRetry::TidalBudget::Lane::Recovery;
+            session.nextConnect = now + session.backoff.Delay(steamId);
+        }
+    }
+    // A scheduled status alone is not evidence of a round trip.
     session.nextStatus = session.transportRecoveryPending ? NetRetry::Time::max() : now + StatusIdleDelay;
 }
 
@@ -253,7 +276,7 @@ void NetworkingServer::Update(std::chrono::steady_clock::time_point now)
             if (!defer) due.emplace_back(session.nextConnect, steamId);
         }
         else if (session.cacheReady && session.protocol == Protocol::Versioned && now >= session.nextStatus)
-            SendStatus(steamId, session, now);
+            SendStatus(steamId, session, StatusKind::Scheduled, now);
     }
     std::sort(due.begin(), due.end());
     // Keep one opportunity for a new login even when old retries fill a pass.
@@ -354,8 +377,7 @@ bool NetworkingServer::DeliverValidatedEvent(const EventData &event,
             || session.protocol == Protocol::Legacy) return false;
         if (session.cacheReady && batch.revision <= session.cacheRevision)
         {
-            MarkHealthy(session, std::chrono::steady_clock::now());
-            SendStatus(event.id, session, std::chrono::steady_clock::now());
+            SendStatus(event.id, session, StatusKind::BatchAck);
             return false;
         }
         if (batch.full ? session.cacheReady : (!session.cacheReady || batch.baseRevision != session.cacheRevision))
@@ -370,11 +392,10 @@ bool NetworkingServer::DeliverValidatedEvent(const EventData &event,
         session.protocol = Protocol::Versioned;
         session.cacheReady = true;
         session.cacheRevision = batch.revision;
-        MarkHealthy(session, std::chrono::steady_clock::now());
         if (batch.full)
             Platform::Print("NetworkingServer: queued versioned SOCache from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
                 event.id, session.transportGeneration, session.cacheSyncId.generation, session.cacheRevision);
-        SendStatus(event.id, session, std::chrono::steady_clock::now());
+        SendStatus(event.id, session, StatusKind::BatchAck);
         return true;
     }
     if (!message.IsProtobuf() && message.TypeUnmasked() != k_EMsgNetworkMusicKitMVPState) return false;
@@ -465,12 +486,13 @@ void NetworkingServer::HandleSessionFailed(uint64_t steamId, std::chrono::steady
     session.transportGeneration = ++m_nextTransportGeneration;
     session.backoff.Interrupted();
     session.allowOrdinary = false;
-    if (session.protocol != Protocol::Versioned || !session.cacheReady)
+    session.nextStatus = NetRetry::Time::max();
+    // Raw snapshots cannot be replayed by revision. Retire legacy work even
+    // when the snapshot is still awaiting its first worker commit.
+    if (session.protocol != Protocol::Versioned && (session.cacheReady || session.legacySnapshotReceived))
     {
         const bool lostCache = session.cacheReady;
-        InvalidateCache(steamId, session, "transport failed without a versioned baseline");
-        // An unanswered probe already has a deadline. Repeated callbacks must
-        // neither accelerate it nor postpone it past a busy callback loop.
+        InvalidateCache(steamId, session, "transport failed with legacy cache");
         if (lostCache)
         {
             session.lane = NetRetry::TidalBudget::Lane::Recovery;
@@ -478,16 +500,16 @@ void NetworkingServer::HandleSessionFailed(uint64_t steamId, std::chrono::steady
         }
         return;
     }
-    // Even a repeated failure cancels the status armed by the last CONNECT.
-    // Its AutoRestart flag must not reopen the session before the next probe.
-    session.nextStatus = NetRetry::Time::max();
     if (session.transportRecoveryPending) return;
 
-    session.transportRecoveryPending = true;
-    session.lane = NetRetry::TidalBudget::Lane::Recovery;
-    session.nextConnect = now + session.backoff.Delay(steamId);
-    // Keep the cache generation, including work already accepted into the game
-    // queue. A replay of the in-flight batch will be deduplicated by revision.
+    // Before the first commit, a full batch with this ID may still be in
+    // transit or awaiting validation. Keep its ID, lane and existing deadline.
+    if (session.cacheReady)
+    {
+        session.transportRecoveryPending = true;
+        session.lane = NetRetry::TidalBudget::Lane::Recovery;
+        session.nextConnect = now + session.backoff.Delay(steamId);
+    }
     Platform::Print("NetworkingServer: transport failed for %llu (transport generation %llu, keeping cache generation %llu, revision %llu)\n",
         steamId, session.transportGeneration, session.cacheSyncId.generation, session.cacheRevision);
 }

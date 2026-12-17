@@ -41,6 +41,7 @@ public:
 private:
     using Op = ServerSteamTrace::Op;
     enum class Protocol { Unknown, Legacy, Versioned };
+    enum class StatusKind { BatchAck, Scheduled };
     struct ClientSession
     {
         std::vector<uint8_t> ticket;
@@ -68,8 +69,8 @@ private:
     void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason);
     EResult SendToUser(Op op, uint64_t steamId, const void *data, uint32_t size, int flags);
     void CloseSession(uint64_t steamId);
-    void SendStatus(uint64_t steamId, ClientSession &session,
-        std::chrono::steady_clock::time_point now);
+    void SendStatus(uint64_t steamId, ClientSession &session, StatusKind kind,
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void SendConnectMessage(uint64_t steamId, ClientSession &session,
         std::chrono::steady_clock::time_point now);
     void MarkHealthy(ClientSession &session, std::chrono::steady_clock::time_point now);
