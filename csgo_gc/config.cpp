@@ -37,6 +37,15 @@ GCConfig::GCConfig()
     m_overwatchEnabled = config.GetNumber("overwatch_enabled", m_overwatchEnabled);
     m_allowUnsignedPanorama = config.GetNumber("allow_unsigned_panorama", m_allowUnsignedPanorama);
     m_mmProbe = config.GetNumber("mm_probe", m_mmProbe);
+    m_networkingSocketsProbe = config.GetNumber("networking_sockets_probe", m_networkingSocketsProbe);
+    m_networkingSocketsProbeSync = config.GetNumber("networking_sockets_probe_sync", false);
+    m_networkingSocketsProbeDropFirstSnapshot = config.GetNumber("networking_sockets_probe_drop_first_snapshot", false);
+    m_networkingSocketsProbePauseCallbacksMs = config.GetNumber(
+        "networking_sockets_probe_pause_callbacks_ms", m_networkingSocketsProbePauseCallbacksMs);
+    m_networkingSocketsProbeSingleClose = config.GetNumber(
+        "networking_sockets_probe_single_close", m_networkingSocketsProbeSingleClose);
+    m_networkingSocketsProbeRedialDelayMs = config.GetNumber(
+        "networking_sockets_probe_redial_delay_ms", m_networkingSocketsProbeRedialDelayMs);
 
     if (const KeyValue *watch = config.GetSubkey("watch_passthrough"))
     {

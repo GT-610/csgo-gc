@@ -1,11 +1,26 @@
 #include "stdafx.h"
 #include "networking_server.h"
 #include "gc_shared.h"
+#include "config.h"
 #include <utility>
 
 constexpr std::chrono::seconds StatusIdleDelay{ 60 };
 // Bound bursts when several lanes have accumulated credit during an idle period.
 constexpr unsigned MaxProbesPerUpdate = 2;
+
+constexpr uint32_t MaxConnectAttempts = 6;
+// The provisional client socket waits 10 s for CONNECT. Probe at 0, 2 and 6 s;
+// an idle, already bound client need not send any inventory in response.
+constexpr uint32_t MaxSocketRecoveryAttempts = 3;
+constexpr std::chrono::seconds ConnectRetryIdleDelay{ 60 };
+
+static std::chrono::seconds ConnectRetryDelay(uint32_t attempts)
+{
+    std::chrono::seconds delay{ 2 };
+    for (uint32_t i = 1; i < attempts && delay < std::chrono::seconds{ 30 }; ++i)
+        delay *= 2;
+    return std::min(delay, std::chrono::seconds{ 30 });
+}
 
 static uint64_t NewInstanceId()
 {
@@ -14,12 +29,15 @@ static uint64_t NewInstanceId()
     return value ? value : 1;
 }
 
-NetworkingServer::NetworkingServer(ISteamNetworkingMessages *networkingMessages)
+NetworkingServer::NetworkingServer(ISteamNetworkingMessages *networkingMessages,
+    ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
+    bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose, uint32_t redialDelayMs, bool sync)
     : m_networkingMessages{ networkingMessages }
     , m_instance{ NewInstanceId() }
     , m_sessionRequest{ this, &NetworkingServer::OnSessionRequest }
     , m_sessionFailed{ this, &NetworkingServer::OnSessionFailed }
 {
+    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs, singleClose, redialDelayMs, sync);
 }
 
 uint64_t NetworkingServer::TransportGeneration(uint64_t steamId) const
@@ -53,7 +71,7 @@ bool NetworkingServer::CacheReady(uint64_t steamId) const
 
 void NetworkingServer::ReceiveMessages(SharedGC &gc)
 {
-    if (m_clients.empty()) return;
+    if (m_clients.empty() || m_socketsProbe.SyncEnabled()) return;
 
     // Poll Steam once per callback, even when the channel stays busy. Leave
     // excess messages queued in Steam rather than holding them across frames.
@@ -71,10 +89,72 @@ void NetworkingServer::ReceiveMessages(SharedGC &gc)
     }
 }
 
+void NetworkingServer::DrainSockets(SharedGC &gc)
+{
+    if (!m_socketsProbe.SyncEnabled()) return;
+    using Type = NetworkingSocketsProbe::EventType;
+    for (const auto &event : m_socketsProbe.Drain())
+    {
+        const auto it = m_clients.find(event.peer);
+        if (it == m_clients.end() || it->second.authEpoch != event.epoch) continue;
+        auto &session = it->second;
+        if (event.type == Type::Connected)
+        {
+            const auto now = std::chrono::steady_clock::now();
+            session.socket = event.handle;
+            session.connectAttempts = 0;
+            session.transportRecoveryPending = session.cacheReady;
+            SendConnectMessage(event.peer, session, now);
+            continue;
+        }
+        if (event.handle != session.socket) continue;
+        if (event.type == Type::Closed)
+        {
+            session.socket = 0;
+            session.transportGeneration = ++m_nextTransportGeneration;
+            continue;
+        }
+        const auto size = static_cast<uint32_t>(event.payload.size());
+        GCMessageRead message{ 0, event.payload.data(), size };
+        if (!message.IsValid()) continue;
+        if (message.TypeMasked() == k_EMsgNetworkInventoryBatch && !session.cacheReady
+            && !m_droppedSnapshot && GetConfig().m_networkingSocketsProbeDropFirstSnapshot)
+        {
+            InventorySync::Batch batch;
+            if (InventorySync::ReadBatch(message, batch) && batch.id == session.cacheSyncId && batch.full)
+            {
+                m_droppedSnapshot = true;
+                Platform::Print("NetworkingServer: dropping first Sockets snapshot before validation handle=%u generation=%llu revision=%llu\n",
+                    event.handle, session.cacheSyncId.generation, session.cacheRevision);
+                m_socketsProbe.Interrupt(event.peer, event.handle);
+                session.socket = 0;
+                session.transportGeneration = ++m_nextTransportGeneration;
+                continue;
+            }
+        }
+        if (HandleIncomingMessage(event.peer, event.payload.data(), size))
+            gc.PostToGC(GCEvent::NetMessage, event.peer, event.payload.data(), size, session.cacheSyncId.generation);
+    }
+}
+
+bool NetworkingServer::ReceiveMessage(SteamNetworkingMessage_t *&message)
+{
+    if (m_socketsProbe.SyncEnabled()) return false;
+    // A dropped/internal message must not stop polling other peers on the channel.
+    while (m_networkingMessages->ReceiveMessagesOnChannel(NetMessageChannel, &message, 1))
+    {
+        if (message->m_cbSize >= 0 && HandleIncomingMessage(message->m_identityPeer.GetSteamID64(),
+            message->GetData(), static_cast<uint32_t>(message->GetSize()))) return true;
+        message->Release();
+    }
+    return false;
+}
+
 bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data, uint32_t size)
 {
     auto it = m_clients.find(steamId);
-    if (it == m_clients.end() || !it->second.sentProbe || size > InventorySync::MaxPacketBytes) return false;
+    if (it == m_clients.end() || (!m_socketsProbe.SyncEnabled() && !it->second.sentProbe)
+        || size > InventorySync::MaxPacketBytes) return false;
     auto &session = it->second;
     GCMessageRead message{ 0, data, size };
     if (!message.IsValid()) return false;
@@ -108,6 +188,9 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
             || session.protocol == Protocol::Legacy) return false;
         if (session.cacheReady && batch.revision <= session.cacheRevision)
         {
+            // A replay over the new Sockets connection shows the peer can send
+            // inventory again. Messages keeps its own recovery state here.
+            if (m_socketsProbe.SyncEnabled()) session.transportRecoveryPending = false;
             SendStatus(steamId, session, StatusKind::BatchAck);
             return false;
         }
@@ -128,7 +211,7 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
     }
     if (message.IsProtobuf() && InventorySync::IsSOCacheMessage(message.TypeUnmasked()))
     {
-        if (session.protocol == Protocol::Versioned) return false;
+        if (m_socketsProbe.SyncEnabled() || session.protocol == Protocol::Versioned) return false;
         if (message.TypeUnmasked() == k_ESOMsg_CacheSubscribed)
             session.legacySnapshotReceived = true;
         // The worker and host preserve receive order. Early deltas can be
@@ -170,6 +253,9 @@ void NetworkingServer::InvalidateCache(uint64_t steamId, ClientSession &session,
     session.allowOrdinary = false;
     session.legacySnapshotReceived = false;
     session.cacheRevision = 0;
+    session.connectAttempts = 0;
+    if (m_socketsProbe.SyncEnabled())
+        session.nextConnect = std::chrono::steady_clock::now();
     session.backoff.Interrupted();
     session.ordinary = {};
     Platform::Print("NetworkingServer: %s for %llu (transport generation %llu, cache generation %llu -> %llu, previous revision %llu)\n",
@@ -186,6 +272,13 @@ void NetworkingServer::MarkHealthy(ClientSession &session, std::chrono::steady_c
     session.backoff.Healthy(now);
 }
 
+EResult NetworkingServer::SendControl(uint64_t steamId, const ClientSession &session, const GCMessageWrite &message)
+{
+    if (m_socketsProbe.SyncEnabled())
+        return m_socketsProbe.QueueSend(steamId, session.socket, message.Data(), message.Size());
+    return SendToUser(Op::Status, steamId, message.Data(), message.Size(), NetMessageHandshakeSendFlags);
+}
+
 void NetworkingServer::SendConnectMessage(uint64_t steamId, ClientSession &session,
     std::chrono::steady_clock::time_point now)
 {
@@ -194,6 +287,34 @@ void NetworkingServer::SendConnectMessage(uint64_t steamId, ClientSession &sessi
     if (!session.ticket.empty())
         message.WriteData(session.ticket.data(), static_cast<uint32_t>(session.ticket.size()));
     InventorySync::WriteConnectExtension(message, session.cacheSyncId);
+    if (m_socketsProbe.SyncEnabled())
+    {
+        EResult result = SendControl(steamId, session, message);
+        if (session.transportRecoveryPending && result == k_EResultOK)
+        {
+            // Queueing CONNECT does not mean the client bound this socket. Repeat
+            // the retained revision with each probe, always after the handshake.
+            SendStatus(steamId, session, StatusKind::Scheduled, now);
+            Platform::Print("NetworkingServer: queued transport recovery handshake for %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
+                steamId, session.transportGeneration, session.cacheSyncId.generation, session.cacheRevision);
+        }
+        if (!session.cacheReady && session.connectAttempts == 0)
+            Platform::Print("NetworkingServer: requesting full SOCache from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
+                steamId, session.transportGeneration, session.cacheSyncId.generation, session.cacheRevision);
+        else if (!session.cacheReady && session.connectAttempts == MaxConnectAttempts - 1)
+            Platform::Print("NetworkingServer: %llu exhausted fast probes (transport generation %llu); continuing every 60s\n",
+                steamId, session.transportGeneration);
+        if (session.connectAttempts < MaxConnectAttempts) ++session.connectAttempts;
+        if (session.transportRecoveryPending && session.connectAttempts >= MaxSocketRecoveryAttempts)
+        {
+            session.transportRecoveryPending = false;
+            Platform::Print("NetworkingServer: %llu exhausted transport recovery probes; retaining cache generation %llu\n",
+                steamId, session.cacheSyncId.generation);
+        }
+        session.nextConnect = now + (session.connectAttempts >= MaxConnectAttempts
+            ? ConnectRetryIdleDelay : ConnectRetryDelay(session.connectAttempts));
+        return;
+    }
     // Only a scheduled retry may restart a broken session. A first send can
     // still create a new session implicitly with ordinary Reliable flags.
     const int flags = session.sentProbe ? NetMessageHandshakeSendFlags : NetMessageSendFlags;
@@ -233,7 +354,21 @@ void NetworkingServer::SendStatus(uint64_t steamId, ClientSession &session, Stat
     std::chrono::steady_clock::time_point now)
 {
     auto message = InventorySync::BuildStatus({ session.cacheSyncId, session.cacheRevision, session.cacheReady });
+    if (m_socketsProbe.SyncEnabled())
+    {
+        const auto result = SendControl(steamId, session, message);
+        Platform::Print("NetworkingServer: Sockets status peer=%llu handle=%u instance=%llu generation=%llu revision=%llu queue_result=%d\n",
+            steamId, session.socket, session.cacheSyncId.instance, session.cacheSyncId.generation, session.cacheRevision, int(result));
+        session.nextStatus = now + ConnectRetryIdleDelay;
+        return;
+    }
     const auto result = SendToUser(Op::Status, steamId, message.Data(), message.Size(), NetMessageSendFlags);
+    if (m_socketsProbe.SingleCloseEnabled())
+    {
+        Platform::Print("NetworkingServer: Messages status for %llu (transport generation %llu, cache instance %llu, cache generation %llu, revision %llu, ready %d, recovery pending %d, send result %d)\n",
+            steamId, session.transportGeneration, session.cacheSyncId.instance, session.cacheSyncId.generation,
+            session.cacheRevision, int(session.cacheReady), int(session.transportRecoveryPending), static_cast<int>(result));
+    }
     if (result == k_EResultNoConnection || result == k_EResultConnectFailed)
     {
         // A peer close need not post a callback. Let the next CONNECT restart
@@ -262,6 +397,20 @@ void NetworkingServer::SendStatus(uint64_t steamId, ClientSession &session, Stat
 
 void NetworkingServer::Update(std::chrono::steady_clock::time_point now)
 {
+    if (m_socketsProbe.SyncEnabled())
+    {
+        // Sockets owns its own connection retry schedule. Messages keeps the
+        // deadline-ordered tidal budget below.
+        for (auto &[steamId, session] : m_clients)
+        {
+            if (!session.socket) continue;
+            if ((!session.cacheReady || session.transportRecoveryPending) && now >= session.nextConnect)
+                SendConnectMessage(steamId, session, now);
+            else if (session.cacheReady && session.protocol == Protocol::Versioned && now >= session.nextStatus)
+                SendStatus(steamId, session, StatusKind::Scheduled, now);
+        }
+        return;
+    }
     // Serve older deadlines first so a busy peer cannot starve a waiting one.
     std::vector<std::pair<std::chrono::steady_clock::time_point, uint64_t>> due;
     for (auto &[steamId, session] : m_clients)
@@ -324,11 +473,16 @@ void NetworkingServer::ClientConnected(uint64_t steamId, const void *ticket, uin
     session.nextResync = {};
     session.lane = NetRetry::TidalBudget::Lane::FirstConnect;
     InvalidateCache(steamId, session, "auth session started");
+    session.authEpoch = session.transportGeneration;
+    session.socket = 0;
+    m_socketsProbe.ConnectToClient(steamId, session.authEpoch);
 }
 
 void NetworkingServer::ClientDisconnected(uint64_t steamId)
 {
     if (!m_clients.erase(steamId)) return;
+    m_socketsProbe.DisconnectClient(steamId);
+    if (m_socketsProbe.SyncEnabled()) return;
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(steamId);
     m_steamTrace.Measure(Op::CloseChannel, steamId, [&]
@@ -433,6 +587,11 @@ void NetworkingServer::SendMessage(uint64_t steamId, const void *data, uint32_t 
     auto it = m_clients.find(steamId);
     if (it == m_clients.end()) return;
     auto &session = it->second;
+    if (m_socketsProbe.SyncEnabled())
+    {
+        m_socketsProbe.QueueSend(steamId, session.socket, data, size);
+        return;
+    }
     session.ordinary.Push(data, size);
     FlushOrdinary(steamId, session, std::chrono::steady_clock::now());
 }
@@ -459,6 +618,7 @@ void NetworkingServer::OnSessionFailed(SteamNetworkingMessagesSessionFailed_t *p
 
 void NetworkingServer::HandleSessionRequest(uint64_t steamId)
 {
+    if (m_socketsProbe.SyncEnabled()) return;
     auto it = m_clients.find(steamId);
     if (it == m_clients.end()) return;
     SteamNetworkingIdentity identity;
@@ -480,6 +640,7 @@ void NetworkingServer::HandleSessionRequest(uint64_t steamId)
 
 void NetworkingServer::HandleSessionFailed(uint64_t steamId, std::chrono::steady_clock::time_point now)
 {
+    if (m_socketsProbe.SyncEnabled()) return;
     auto it = m_clients.find(steamId);
     if (it == m_clients.end()) return;
     auto &session = it->second;

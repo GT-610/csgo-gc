@@ -2,11 +2,69 @@
 #include "networking_client.h"
 #include "gc_client.h"
 
-NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages)
+namespace
+{
+constexpr auto FastRetryDelay = std::chrono::seconds{ 2 };
+}
+
+NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages,
+    ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
+    bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose, uint32_t redialDelayMs, bool sync)
     : m_networkingMessages{ networkingMessages }
     , m_sessionRequest{ this, &NetworkingClient::OnSessionRequest }
     , m_sessionFailed{ this, &NetworkingClient::OnSessionFailed }
 {
+    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs, singleClose, redialDelayMs, sync);
+}
+
+void NetworkingClient::ApplyTicketChanges()
+{
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> changes;
+    {
+        std::lock_guard lock{ m_ticketMutex };
+        changes.swap(m_ticketChanges);
+    }
+    for (auto &[handle, ticket] : changes)
+    {
+        RemoveTicket(handle);
+        if (!ticket.empty()) m_tickets[handle].buffer = std::move(ticket);
+    }
+    m_socketsProbe.AllowIncoming(!m_tickets.empty());
+}
+
+void NetworkingClient::Tick(SharedGC &gc)
+{
+    if (!m_socketsProbe.SyncEnabled()) return m_socketsProbe.Tick();
+    ApplyTicketChanges();
+    m_socketsProbe.Tick();
+    const auto now = std::chrono::steady_clock::now();
+    if (std::exchange(m_clearGCContext, false))
+        gc.PostToGC(GCEvent::SOCacheRequest, 0, nullptr, 0, m_gcEventGeneration);
+    for (const auto &event : m_socketsProbe.Drain())
+    {
+        const auto size = static_cast<uint32_t>(event.payload.size());
+        GCMessageRead message{ 0, event.payload.data(), size };
+        if (!message.IsValid()) continue;
+        if (message.TypeMasked() == k_EMsgNetworkConnect)
+        {
+            HandleMessage(&gc, event.peer, message, now);
+            continue;
+        }
+        if (!m_socketsProbe.Bound() || event.peer != m_serverSteamId) continue;
+        if (!HandleMessage(&gc, event.peer, message, now) && message.IsProtobuf())
+            gc.PostToGC(GCEvent::NetMessage, event.peer, event.payload.data(), size, m_gcEventGeneration);
+    }
+    if (std::exchange(m_refreshMusicKitState, false))
+        gc.PostToGC(GCEvent::RefreshMusicKitState, m_serverSteamId, nullptr, 0, m_gcEventGeneration);
+    m_backoff.Refill(now);
+    Pump(now);
+}
+
+bool NetworkingClient::RouteNetMessage(const EventData &event)
+{
+    if (!m_socketsProbe.SyncEnabled()) return false;
+    SendHostEvent(event);
+    return true;
 }
 
 void NetworkingClient::SetNetworkingMessages(ISteamNetworkingMessages *networkingMessages)
@@ -17,6 +75,7 @@ void NetworkingClient::SetNetworkingMessages(ISteamNetworkingMessages *networkin
 
 void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_point now)
 {
+    if (m_socketsProbe.SyncEnabled()) return;
     if (m_clearGCContext && gc)
     {
         gc->PostToGC(GCEvent::SOCacheRequest, 0, nullptr, 0, m_gcEventGeneration);
@@ -41,7 +100,7 @@ void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_poin
 void NetworkingClient::HandleIncomingMessage(ClientGC *gc, uint64_t steamId, const void *data, uint32_t size,
     std::chrono::steady_clock::time_point now)
 {
-    if (size > InventorySync::MaxPacketBytes) return;
+    if (m_socketsProbe.SyncEnabled() || size > InventorySync::MaxPacketBytes) return;
     GCMessageRead message{ 0, data, size };
     if (!message.IsValid()) return;
     if (HandleMessage(gc, steamId, message, now)) return;
@@ -49,7 +108,7 @@ void NetworkingClient::HandleIncomingMessage(ClientGC *gc, uint64_t steamId, con
         gc->PostToGC(GCEvent::NetMessage, steamId, data, size, m_gcEventGeneration);
 }
 
-bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message,
+bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRead &message,
     std::chrono::steady_clock::time_point now)
 {
     if (message.IsProtobuf()) return false;
@@ -61,11 +120,13 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         InventorySync::SyncId id;
         auto extension = InventorySync::ReadConnectExtension(message, id);
         if (extension == InventorySync::ExtensionResult::Malformed) return true;
+        if (m_socketsProbe.SyncEnabled() && extension != InventorySync::ExtensionResult::Supported) return true;
         bool validTicket = false;
         for (auto &[handle, auth] : m_tickets)
         {
             if (auth.buffer.size() == ticketSize && !memcmp(auth.buffer.data(), ticket, ticketSize))
             {
+                if (m_socketsProbe.SyncEnabled() && auth.steamId && auth.steamId != steamId) return true;
                 auth.steamId = steamId;
                 validTicket = true;
                 break;
@@ -81,11 +142,24 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
                 || (id.instance == m_cacheSyncId.instance && id.generation < m_cacheSyncId.generation)) return true;
             if (id == m_cacheSyncId)
             {
+                if (m_socketsProbe.SyncEnabled() && !m_socketsProbe.Bound())
+                {
+                    m_socketsProbe.BindClient(steamId);
+                    ++m_transportGeneration;
+                    m_nextSend = {};
+                    m_backoff = {};
+                    m_retryPending = false;
+                    m_refreshMusicKitState = true;
+                }
                 if (m_cacheRevision)
                     Platform::Print("NetworkingClient: same-cache handshake from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
                         steamId, m_transportGeneration, m_cacheSyncId.generation, m_cacheRevision);
-                // A repeated handshake proves the server is alive, but it is not a
-                // successful sync and must not hand out fresh fast probes.
+                // A repeated Messages handshake proves the server is alive, but it is
+                // not a successful sync and must not hand out fresh fast probes. A
+                // Sockets redial may be observed only by the server; align with its
+                // probe cadence without refilling the retry budget.
+                if (m_socketsProbe.SyncEnabled())
+                    m_nextSend = std::min(m_nextSend, now + FastRetryDelay);
                 Pump(now);
                 return true;
             }
@@ -101,6 +175,8 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
         m_cacheSyncId = id;
         if (m_serverSteamId != steamId) ++m_transportGeneration;
         m_serverSteamId = steamId;
+        if (m_socketsProbe.SyncEnabled()) m_socketsProbe.BindClient(steamId);
+        else NetworkingSocketsProbe::SetClientExpectedPeer(steamId);
         ++m_gcEventGeneration;
         m_resync = false;
         m_clearGCContext = false;
@@ -124,6 +200,13 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
             if (m_cacheRevision) RequestResync("server reported a missing baseline");
             return true;
         }
+        if ((m_socketsProbe.SyncEnabled() || m_socketsProbe.SingleCloseEnabled())
+            && status.revision == m_cacheRevision && m_cacheRevision)
+        {
+            Platform::Print("NetworkingClient: received matching %s status (transport generation %llu, cache instance %llu, cache generation %llu, revision %llu)\n",
+                m_socketsProbe.SyncEnabled() ? "Sockets" : "Messages", m_transportGeneration,
+                m_cacheSyncId.instance, m_cacheSyncId.generation, m_cacheRevision);
+        }
         if (status.revision == m_cacheRevision)
         {
             // An old status does not acknowledge an outstanding delta.
@@ -141,6 +224,13 @@ bool NetworkingClient::HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRe
             return true;
         }
         m_cacheRevision = status.revision;
+        if (m_socketsProbe.SyncEnabled() || m_socketsProbe.SingleCloseEnabled())
+        {
+            Platform::Print("NetworkingClient: received %s ACK (transport generation %llu, cache instance %llu, cache generation %llu, revision %llu)\n",
+                m_socketsProbe.SyncEnabled() ? "Sockets" : "Messages", m_transportGeneration,
+                m_cacheSyncId.instance, m_cacheSyncId.generation, m_cacheRevision);
+            if (m_cacheRevision == 1) m_socketsProbe.ArmSingleClose(steamId);
+        }
         m_inFlight.clear();
         m_retryPending = false;
         m_backoff.Healthy(now);
@@ -181,14 +271,15 @@ void NetworkingClient::RequestResync(const char *reason)
 void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId || !m_cacheSyncId.IsValid() || now < m_nextSend) return;
+    if (m_socketsProbe.SyncEnabled() && !m_socketsProbe.Bound()) return;
     auto send = [&](const void *data, uint32_t size)
     {
         if (m_retryPending) m_backoff.Retried();
-        const bool sent = SendRaw(data, size) == k_EResultOK;
-        if (!sent) m_backoff.Interrupted();
+        const auto result = SendRaw(data, size);
+        if (result != k_EResultOK) m_backoff.Interrupted();
         m_retryPending = true;
         m_nextSend = now + m_backoff.Delay(RetrySeed());
-        return sent;
+        return result;
     };
     if (m_resync)
     {
@@ -206,7 +297,7 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
             if (!inner.IsProtobuf() && inner.TypeUnmasked() == k_EMsgNetworkMusicKitMVPState)
             {
                 // Keep the legacy private frame, but send it only after earlier SO batches commit.
-                if (!send(payload.data(), static_cast<uint32_t>(payload.size()))) return;
+                if (send(payload.data(), static_cast<uint32_t>(payload.size())) != k_EResultOK) return;
                 m_pendingBytes -= payload.size();
                 m_pending.pop();
                 m_retryPending = false; // Direct state has no ACK.
@@ -226,7 +317,11 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
             m_inFlight.assign(bytes, bytes + message.Size());
         }
     }
-    send(m_inFlight.data(), static_cast<uint32_t>(m_inFlight.size()));
+    const auto result = send(m_inFlight.data(), static_cast<uint32_t>(m_inFlight.size()));
+    if (m_socketsProbe.SyncEnabled())
+        Platform::Print("NetworkingClient: Sockets batch generation=%llu revision=%llu bytes=%u paused=%d result=%d\n",
+            m_cacheSyncId.generation, m_cacheRevision + 1, static_cast<uint32_t>(m_inFlight.size()),
+            int(m_socketsProbe.NormalCallbacksPaused()), int(result));
 }
 
 void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady_clock::time_point now)
@@ -265,6 +360,7 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
 EResult NetworkingClient::SendRaw(const void *data, uint32_t size, int flags)
 {
     if (!m_serverSteamId) return k_EResultNoConnection;
+    if (m_socketsProbe.SyncEnabled()) return m_socketsProbe.SendClient(m_serverSteamId, data, size);
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(m_serverSteamId);
     EResult result = m_networkingMessages->SendMessageToUser(identity, data, size,
@@ -289,12 +385,26 @@ void NetworkingClient::FlushOrdinary(std::chrono::steady_clock::time_point now)
 void NetworkingClient::SendMessage(const void *data, uint32_t size, std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId) return;
+    if (m_socketsProbe.SyncEnabled())
+    {
+        SendRaw(data, size);
+        return;
+    }
     m_ordinary.Push(data, size);
     FlushOrdinary(now);
 }
 
 void NetworkingClient::SetAuthTicket(uint32_t handle, const void *data, uint32_t size)
 {
+    if (m_socketsProbe.SyncEnabled())
+    {
+        std::lock_guard lock{ m_ticketMutex };
+        auto &ticket = m_ticketChanges.emplace_back().second;
+        m_ticketChanges.back().first = handle;
+        const auto *bytes = static_cast<const uint8_t *>(data);
+        if (bytes && size) ticket.assign(bytes, bytes + size);
+        return;
+    }
     if (m_tickets.contains(handle)) ClearAuthTicket(handle);
     auto &ticket = m_tickets[handle];
     if (size)
@@ -306,13 +416,19 @@ void NetworkingClient::SetAuthTicket(uint32_t handle, const void *data, uint32_t
 
 void NetworkingClient::ClearAuthTicket(uint32_t handle)
 {
+    if (m_socketsProbe.SyncEnabled()) return SetAuthTicket(handle, nullptr, 0);
+    RemoveTicket(handle);
+}
+
+void NetworkingClient::RemoveTicket(uint32_t handle)
+{
     auto it = m_tickets.find(handle);
     if (it == m_tickets.end()) return;
     if (it->second.steamId)
     {
         SteamNetworkingIdentity identity;
         identity.SetSteamID64(it->second.steamId);
-        m_networkingMessages->CloseChannelWithUser(identity, NetMessageChannel);
+        if (!m_socketsProbe.SyncEnabled()) m_networkingMessages->CloseChannelWithUser(identity, NetMessageChannel);
         if (it->second.steamId == m_serverSteamId)
         {
             m_serverSteamId = 0;
@@ -325,6 +441,8 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
             m_clearGCContext = true;
             m_refreshMusicKitState = false;
             m_resync = false;
+            if (m_socketsProbe.SyncEnabled()) m_socketsProbe.CloseClient();
+            else NetworkingSocketsProbe::SetClientExpectedPeer(0);
         }
     }
     m_tickets.erase(it);
@@ -332,7 +450,7 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
 
 void NetworkingClient::HandleSessionFailed(uint64_t steamId)
 {
-    if (!steamId || steamId != m_serverSteamId) return;
+    if (m_socketsProbe.SyncEnabled() || !steamId || steamId != m_serverSteamId) return;
 
     ++m_transportGeneration;
     // A failure never refills the retry budget or moves the next probe earlier.
@@ -349,7 +467,7 @@ void NetworkingClient::HandleSessionFailed(uint64_t steamId)
 
 void NetworkingClient::OnSessionRequest(SteamNetworkingMessagesSessionRequest_t *param)
 {
-    if (param->m_identityRemote.GetSteamID().BGameServerAccount())
+    if (!m_socketsProbe.SyncEnabled() && param->m_identityRemote.GetSteamID().BGameServerAccount())
         m_networkingMessages->AcceptSessionWithUser(param->m_identityRemote);
 }
 

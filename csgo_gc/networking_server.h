@@ -3,17 +3,26 @@
 #include "inventory_sync.h"
 #include "networking_retry.h"
 #include "server_steam_trace.h"
+#include "gc_shared.h"
+#include "networking_sockets_probe.h"
 
 struct EventData;
 class SharedGC;
 
 // Main-thread transport and commit state. ServerGC validates bodies on its worker;
 // only DeliverValidatedEvent may advance the cache revision and acknowledge it.
-class NetworkingServer
+class NetworkingServer : public GCWorkerService
 {
 public:
-    NetworkingServer(ISteamNetworkingMessages *networkingMessages);
+    NetworkingServer(ISteamNetworkingMessages *networkingMessages,
+        ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
+        bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000,
+        bool sync = false);
+    explicit NetworkingServer(ISteamNetworkingMessages *networkingMessages)
+        : NetworkingServer(networkingMessages, nullptr, nullptr, false, 0) {}
+
     void ReceiveMessages(SharedGC &gc);
+    bool ReceiveMessage(SteamNetworkingMessage_t *&message);
     // Worker results and the game queue belong to a cache baseline.
     uint64_t CacheGeneration(uint64_t steamId) const;
     uint64_t TransportGeneration(uint64_t steamId) const;
@@ -37,14 +46,20 @@ public:
 
     void SendMessage(uint64_t steamId, const void *data, uint32_t size);
     void SendHostEvent(const EventData &event);
+    bool NeedsTicks() const override { return m_socketsProbe.Enabled(); }
+    void Tick(SharedGC &) override { m_socketsProbe.Tick(); }
+    void DrainSockets(SharedGC &gc);
+    void Stop() override { m_socketsProbe.Stop(); }
 
 private:
     using Op = ServerSteamTrace::Op;
+    friend struct SyncTests::SocketRecovery;
     enum class Protocol { Unknown, Legacy, Versioned };
     enum class StatusKind { BatchAck, Scheduled };
     struct ClientSession
     {
         std::vector<uint8_t> ticket;
+        uint32_t connectAttempts{};
         NetRetry::Backoff backoff;
         bool sentProbe{};
         bool expeditedProbe{};
@@ -56,6 +71,8 @@ private:
         std::chrono::steady_clock::time_point nextResync{};
         NetRetry::TidalBudget::Lane lane{ NetRetry::TidalBudget::Lane::FirstConnect };
         uint64_t transportGeneration{};
+        uint64_t authEpoch{};
+        HSteamNetConnection socket{};
         InventorySync::SyncId cacheSyncId;
         uint64_t cacheRevision{};
         Protocol protocol{};
@@ -66,6 +83,8 @@ private:
         NetRetry::OrdinaryQueue ordinary;
     };
 
+    EResult SendControl(uint64_t steamId, const ClientSession &session, const GCMessageWrite &message);
+    bool m_droppedSnapshot{};
     void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason);
     EResult SendToUser(Op op, uint64_t steamId, const void *data, uint32_t size, int flags);
     void CloseSession(uint64_t steamId);
@@ -78,6 +97,7 @@ private:
         std::chrono::steady_clock::time_point now);
 
     ISteamNetworkingMessages *const m_networkingMessages;
+    NetworkingSocketsProbe m_socketsProbe{ NetworkingSocketsProbe::Role::Server };
     const uint64_t m_instance;
     uint64_t m_nextTransportGeneration{};
     uint64_t m_nextCacheGeneration{};

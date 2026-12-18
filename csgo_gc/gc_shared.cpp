@@ -1,8 +1,9 @@
 #include "stdafx.h"
 #include "gc_shared.h"
 
-void SharedGC::StartThread()
+void SharedGC::StartThread(GCWorkerService *workerService)
 {
+    m_workerService = workerService;
     m_thread = std::thread{ &SharedGC::WorkerThread, this };
 }
 
@@ -27,8 +28,16 @@ void SharedGC::WorkerThread()
             std::unique_lock lock{ m_gcEventMutex };
 
             const auto ready = [this] { return !m_gcEvents.empty() || m_stopping; };
-            if (m_workerDeadline)
-                m_cv.wait_until(lock, *m_workerDeadline, ready);
+            auto wake = m_workerDeadline;
+            // Networking backends that own this worker need a regular service
+            // cadence even when the game-facing GC queue is idle.
+            if (m_workerService && m_workerService->NeedsTicks())
+            {
+                const auto serviceWake = WorkerClock::now() + std::chrono::milliseconds{ 10 };
+                if (!wake || serviceWake < *wake) wake = serviceWake;
+            }
+            if (wake)
+                m_cv.wait_until(lock, *wake, ready);
             else
                 m_cv.wait(lock, ready);
 
@@ -48,7 +57,8 @@ void SharedGC::WorkerThread()
                 OnWorkerDeadline();
             }
         };
-        if (events.empty()) expire();
+        expire();
+        if (m_workerService) m_workerService->Tick(*this);
         for (EventData &event : events)
         {
             expire();
@@ -58,6 +68,8 @@ void SharedGC::WorkerThread()
 
         events.clear();
     }
+
+    if (m_workerService) m_workerService->Stop();
 }
 
 void SharedGC::GetHostEvents(std::vector<EventData> &events)
@@ -105,6 +117,9 @@ void SharedGC::PostToHost(HostEvent type, uint64_t id, const void *data, uint32_
         const auto *bytes = static_cast<const uint8_t *>(data);
         event.buffer.assign(bytes, bytes + dataSize);
     }
+
+    // Worker-owned transports must not wait for the game's callback pump.
+    if (type == HostEvent::NetMessage && m_workerService && m_workerService->RouteNetMessage(event)) return;
 
     {
         std::lock_guard lock{ m_hostEventMutex };

@@ -46,6 +46,14 @@ public:
     // default: it is a diagnostic aid, not runtime behavior.
     bool m_mmProbe{ false };
 
+    // Experimental Issue #192 NetworkingSockets probe. Off by default.
+    bool m_networkingSocketsProbe{ false };
+    bool m_networkingSocketsProbeSync{}; // Both peers must opt in. No Messages fallback.
+    bool m_networkingSocketsProbeDropFirstSnapshot{}; // Server fault injection before validation.
+    uint32_t m_networkingSocketsProbePauseCallbacksMs{};
+    bool m_networkingSocketsProbeSingleClose{};
+    uint32_t m_networkingSocketsProbeRedialDelayMs{ 2000 }; // Server-side; only used by single-close.
+
     // Optional Watch page passthrough to the Valve GC on AppID 730.
     // The local ClientGC uses the bundled tournament archive by default.
     bool m_watchPassthrough{ false };

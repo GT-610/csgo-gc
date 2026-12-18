@@ -2,6 +2,8 @@
 
 #include "inventory_sync.h"
 #include "networking_retry.h"
+#include "gc_shared.h"
+#include "networking_sockets_probe.h"
 
 class ClientGC;
 struct EventData;
@@ -11,10 +13,16 @@ struct AuthTicket
     std::vector<uint8_t> buffer;
 };
 
-class NetworkingClient
+class NetworkingClient : public GCWorkerService
 {
 public:
-    NetworkingClient(ISteamNetworkingMessages *networkingMessages);
+    NetworkingClient(ISteamNetworkingMessages *networkingMessages,
+        ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
+        bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000,
+        bool sync = false);
+    explicit NetworkingClient(ISteamNetworkingMessages *networkingMessages)
+        : NetworkingClient(networkingMessages, nullptr, nullptr, false, 0) {}
+
     void SetNetworkingMessages(ISteamNetworkingMessages *networkingMessages);
     void Update(ClientGC *gc, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
     void SendMessage(const void *data, uint32_t size,
@@ -26,9 +34,15 @@ public:
     void HandleSessionFailed(uint64_t steamId);
     void SetAuthTicket(uint32_t handle, const void *data, uint32_t size);
     void ClearAuthTicket(uint32_t handle);
+    bool NeedsTicks() const override { return m_socketsProbe.Enabled(); }
+    void Tick(SharedGC &gc) override;
+    bool RouteNetMessage(const EventData &event) override;
+    void Stop() override { m_socketsProbe.Stop(); }
 
 private:
-    bool HandleMessage(ClientGC *gc, uint64_t steamId, GCMessageRead &message,
+    void ApplyTicketChanges();
+    void RemoveTicket(uint32_t handle);
+    bool HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRead &message,
         std::chrono::steady_clock::time_point now);
     EResult SendRaw(const void *data, uint32_t size, int flags = NetMessageHandshakeSendFlags);
     void ClearPending();
@@ -39,6 +53,7 @@ private:
     void FlushOrdinary(std::chrono::steady_clock::time_point now);
 
     ISteamNetworkingMessages *m_networkingMessages;
+    NetworkingSocketsProbe m_socketsProbe{ NetworkingSocketsProbe::Role::Client };
     uint64_t m_serverSteamId{};
     uint64_t m_transportGeneration{};
     uint64_t m_gcEventGeneration{}; // Invalidates queued work between the host and ClientGC.
@@ -57,6 +72,8 @@ private:
     bool m_clearGCContext{};
     bool m_refreshMusicKitState{};
     std::unordered_map<uint32_t, AuthTicket> m_tickets;
+    std::mutex m_ticketMutex;
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> m_ticketChanges;
 
     NetRetry::OrdinaryQueue m_ordinary;
 

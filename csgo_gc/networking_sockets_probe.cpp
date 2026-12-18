@@ -1,0 +1,773 @@
+#include "stdafx.h"
+#include "networking_sockets_probe.h"
+#include "platform.h"
+#include "inventory_sync.h"
+
+namespace
+{
+constexpr uint32_t ProbeMagic = 0x42504347; // GCPB
+constexpr uint8_t ProbePing = 1;
+constexpr uint8_t ProbePong = 2;
+constexpr auto PingInterval = std::chrono::seconds{ 2 };
+constexpr auto PingExpiry = std::chrono::seconds{ 30 };
+constexpr auto SingleCloseDelay = std::chrono::seconds{ 8 };
+constexpr int SingleCloseReason = k_ESteamNetConnectionEnd_AppException_Min + 47;
+using ProbeClock = std::chrono::steady_clock;
+thread_local bool InProbeWorkerPump{};
+thread_local long long PrecedingPumpGapUs{ -1 };
+
+long long ProbeMicroseconds(ProbeClock::duration elapsed)
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+}
+
+long long ProbeTimestamp(ProbeClock::time_point at)
+{
+    return ProbeMicroseconds(at.time_since_epoch());
+}
+
+struct ProbeFrame
+{
+    uint32_t magic;
+    uint8_t type;
+    uint8_t reserved[3]{};
+    uint64_t sequence;
+};
+static_assert(sizeof(ProbeFrame) == 16);
+
+int64_t SteadyClockNanoseconds()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}
+
+std::atomic<NetworkingSocketsProbe *> NetworkingSocketsProbe::s_instance{};
+std::mutex NetworkingSocketsProbe::s_callbackMutex;
+std::atomic<uint64_t> NetworkingSocketsProbe::s_expectedClientPeer{};
+std::atomic<int64_t> NetworkingSocketsProbe::s_pauseUntilTicks{};
+
+NetworkingSocketsProbe::NetworkingSocketsProbe(Role role)
+    : m_role{ role }
+{
+}
+
+NetworkingSocketsProbe::~NetworkingSocketsProbe()
+{
+    Stop();
+}
+
+void NetworkingSocketsProbe::Configure(ISteamNetworkingSockets *sockets,
+    ISteamNetworkingUtils *utils, bool enabled, uint32_t pauseCallbacksMs, bool singleClose,
+    uint32_t redialDelayMs, bool sync)
+{
+    assert(!m_started);
+    m_sockets = sockets;
+    m_utils = utils;
+    m_enabled = enabled;
+    m_sync = enabled && sync;
+    m_singleClose = enabled && singleClose;
+    m_singleRedialDelay = std::chrono::milliseconds{ std::min(redialDelayMs, 30000u) };
+    m_pauseCallbacksMs = std::min(pauseCallbacksMs, 120000u);
+}
+
+bool NetworkingSocketsProbe::Start()
+{
+    if (m_started) return m_active.load(std::memory_order_acquire);
+    if (!m_enabled) return false;
+    if (!m_sockets || !m_utils)
+    {
+        Log("enabled but SteamNetworkingSockets or SteamNetworkingUtils is unavailable");
+        return false;
+    }
+
+    NetworkingSocketsProbe *expected = nullptr;
+    if (!s_instance.compare_exchange_strong(expected, this, std::memory_order_acq_rel)
+        && expected != this)
+    {
+        Log("another NetworkingSockets probe owns the process callback");
+        return false;
+    }
+
+    m_utils->InitRelayNetworkAccess();
+    m_started = true;
+    m_stopping = false;
+    if (m_role == Role::Client)
+    {
+        SteamNetworkingConfigValue_t option{};
+        option.SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged,
+            reinterpret_cast<void *>(&OnConnectionStatusChanged));
+        m_listenSocket = m_sockets->CreateListenSocketP2P(VirtualPort, 1, &option);
+        if (m_listenSocket == k_HSteamListenSocket_Invalid)
+        {
+            Log("CreateListenSocketP2P failed");
+            Stop();
+            return false;
+        }
+        Log("client P2P probe listening", 0, m_listenSocket);
+    }
+    else
+    {
+        Log("server P2P probe initialized");
+    }
+    return true;
+}
+
+void NetworkingSocketsProbe::Tick()
+{
+    if (!m_enabled || m_stopping) return;
+    if (!m_started && !Start()) return;
+
+    // Only this thread dispatches the probe's manual callback pump or touches its handles.
+    if (m_singleClose)
+    {
+        const auto pumpAt = ProbeClock::now();
+        PrecedingPumpGapUs = m_previousPumpAt == ProbeClock::time_point{}
+            ? -1 : ProbeMicroseconds(pumpAt - m_previousPumpAt);
+        m_previousPumpAt = pumpAt;
+    }
+    InProbeWorkerPump = true;
+    m_sockets->RunCallbacks();
+    InProbeWorkerPump = false;
+    ProcessStatusChanges();
+    ProcessCommands();
+    const auto now = std::chrono::steady_clock::now();
+    if (m_sync) ServiceSync(now);
+    ProcessSingleClose(now);
+    ReceiveMessages();
+
+    if (m_role == Role::Server)
+    {
+        for (const auto &[peer, connection] : m_serverConnections)
+        {
+            if (m_sync) continue;
+            auto lastPing = m_lastPingByPeer.find(peer);
+            if (lastPing == m_lastPingByPeer.end() || now - lastPing->second >= PingInterval)
+                SendPing(connection);
+        }
+
+        for (auto it = m_sentPings.begin(); it != m_sentPings.end();)
+        {
+            if (now - it->second >= PingExpiry) it = m_sentPings.erase(it);
+            else ++it;
+        }
+    }
+
+    const bool paused = NormalCallbacksPaused();
+    if (m_pauseAnnounced && !paused)
+    {
+        m_pauseAnnounced = false;
+        Log("normal SteamAPI_RunCallbacks pause window ended");
+    }
+}
+
+void NetworkingSocketsProbe::Stop()
+{
+    if (!m_started || m_stopping) return;
+    m_stopping = true;
+
+    if (m_role == Role::Client && m_clientConnection)
+    {
+        m_sockets->CloseConnection(m_clientConnection, 0, "probe stopped", false);
+        m_clientConnection = 0;
+    }
+    for (const auto &[peer, connection] : m_serverConnections)
+        m_sockets->CloseConnection(connection, 0, "probe stopped", false);
+    m_serverConnections.clear();
+    m_serverPeers.clear();
+    m_dials.clear();
+    m_pendingIncoming.clear();
+    m_lastPingByPeer.clear();
+    m_sentPings.clear();
+
+    if (m_listenSocket)
+    {
+        m_sockets->CloseListenSocket(m_listenSocket);
+        m_listenSocket = 0;
+    }
+    m_sockets->RunCallbacks();
+
+    {
+        std::lock_guard callbackLock{ s_callbackMutex };
+        NetworkingSocketsProbe *expected = this;
+        s_instance.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+    }
+    {
+        std::lock_guard statusLock{ m_statusChangeMutex };
+        m_statusChanges.clear();
+    }
+    s_pauseUntilTicks.store(0, std::memory_order_release);
+    m_active.store(false, std::memory_order_release);
+    m_started = false;
+}
+
+bool NetworkingSocketsProbe::NormalCallbacksPaused() const
+{
+    return ShouldPauseNormalCallbacks();
+}
+
+bool NetworkingSocketsProbe::ShouldPauseNormalCallbacks()
+{
+    const int64_t until = s_pauseUntilTicks.load(std::memory_order_acquire);
+    return until && SteadyClockNanoseconds() < until;
+}
+
+void NetworkingSocketsProbe::ConnectToClient(uint64_t steamId, uint64_t epoch)
+{
+    if (m_role != Role::Server || !steamId || !m_enabled) return;
+    std::lock_guard lock{ m_commandMutex };
+    m_commands.push_back({ CommandType::Connect, steamId, epoch });
+}
+
+void NetworkingSocketsProbe::DisconnectClient(uint64_t steamId)
+{
+    if (m_role != Role::Server || !steamId || !m_enabled) return;
+    std::lock_guard lock{ m_commandMutex };
+    m_commands.push_back({ CommandType::Disconnect, steamId });
+}
+
+void NetworkingSocketsProbe::ArmSingleClose(uint64_t steamId)
+{
+    if (m_role != Role::Client || !m_singleClose || !steamId) return;
+    m_singleCloseArmedPeer.store(steamId, std::memory_order_release);
+}
+
+void NetworkingSocketsProbe::SetClientExpectedPeer(uint64_t steamId)
+{
+    s_expectedClientPeer.store(steamId, std::memory_order_release);
+}
+
+void NetworkingSocketsProbe::ProcessSingleClose(std::chrono::steady_clock::time_point now)
+{
+    if (!m_singleClose) return;
+    if (m_role == Role::Server)
+    {
+        if (m_sync || !m_singleRedialPeer || now < m_singleRedialAt) return;
+        const uint64_t peer = std::exchange(m_singleRedialPeer, 0);
+        if (!m_serverConnections.contains(peer))
+        {
+            const auto dialAt = ProbeClock::now();
+            Platform::Print("NetworkingSocketsProbe: single-close redial attempt peer=%llu configured_ms=%lld after_close_us=%lld dial_us=%lld\n",
+                peer, static_cast<long long>(m_singleRedialDelay.count()),
+                ProbeMicroseconds(dialAt - m_singleCloseObservedAt), ProbeTimestamp(dialAt));
+            DialClient(peer);
+        }
+        return;
+    }
+
+    const uint64_t peer = m_singleCloseArmedPeer.load(std::memory_order_acquire);
+    if (m_singleCloseFired || !peer || !m_clientConnection || !IsActive()
+        || m_clientPeer != peer || (m_sync ? !m_bound : s_expectedClientPeer.load(std::memory_order_acquire) != peer))
+    {
+        m_singleCloseAt = {};
+        return;
+    }
+    if (m_singleCloseAt == std::chrono::steady_clock::time_point{})
+    {
+        m_singleCloseAt = now + SingleCloseDelay;
+        Log(m_sync ? "single-close armed after Sockets ACK" : "single-close armed after Messages ACK", peer, m_clientConnection);
+        return;
+    }
+    if (now < m_singleCloseAt) return;
+
+    m_singleCloseFired = true;
+    const auto connection = m_clientConnection;
+    if (m_sockets->CloseConnection(connection, SingleCloseReason, "issue192 controlled probe close", false))
+    {
+        m_clientConnection = 0;
+        m_clientPeer = 0;
+        m_active.store(false, std::memory_order_release);
+        m_bound = false;
+        Log("single-close fired", peer, connection);
+    }
+    else
+    {
+        Log("single-close failed", peer, connection);
+    }
+}
+
+void NetworkingSocketsProbe::ProcessCommands()
+{
+    std::vector<Command> commands;
+    {
+        std::lock_guard lock{ m_commandMutex };
+        commands.swap(m_commands);
+        m_commandBytes = 0;
+    }
+
+    for (const Command &command : commands)
+    {
+        if (command.type == CommandType::Send || command.type == CommandType::Interrupt)
+        {
+            const auto it = m_serverConnections.find(command.steamId);
+            if (it == m_serverConnections.end() || it->second != command.handle) continue;
+            if (command.type == CommandType::Interrupt)
+            {
+                ClosePeer(command.steamId, "issue192 interrupted before snapshot validation");
+                Retry(command.steamId);
+                continue;
+            }
+            auto result = m_sockets->SendMessageToConnection(command.handle, command.payload.data(),
+                static_cast<uint32_t>(command.payload.size()), k_nSteamNetworkingSend_Reliable, nullptr);
+            if (result != k_EResultOK) Log("Sockets send failed", command.steamId, command.handle);
+            continue;
+        }
+        if (m_singleRedialPeer == command.steamId) m_singleRedialPeer = 0;
+        if (command.type == CommandType::Disconnect)
+        {
+            m_dials.erase(command.steamId);
+            ClosePeer(command.steamId, "game auth session ended");
+            continue;
+        }
+
+        if (m_serverConnections.contains(command.steamId))
+            ClosePeer(command.steamId, "replacing probe connection for new auth session");
+        if (m_sync) m_dials[command.steamId] = { command.epoch };
+        DialClient(command.steamId);
+    }
+}
+
+void NetworkingSocketsProbe::DialClient(uint64_t steamId)
+{
+    SteamNetworkingIdentity identity;
+    identity.SetSteamID64(steamId);
+    SteamNetworkingConfigValue_t option{};
+    option.SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged,
+        reinterpret_cast<void *>(&OnConnectionStatusChanged));
+    const HSteamNetConnection connection = m_sockets->ConnectP2P(identity, VirtualPort, 1, &option);
+    if (connection == k_HSteamNetConnection_Invalid)
+    {
+        Log("ConnectP2P failed", steamId);
+        if (m_sync) Retry(steamId);
+        return;
+    }
+    m_serverConnections[steamId] = connection;
+    m_serverPeers[connection] = steamId;
+    Log("server initiated P2P connection", steamId, connection);
+}
+
+void NetworkingSocketsProbe::OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info)
+{
+    if (!info) return;
+    const auto callbackAt = ProbeClock::now();
+
+    std::lock_guard callbackLock{ s_callbackMutex };
+    NetworkingSocketsProbe *instance = s_instance.load(std::memory_order_acquire);
+    if (!instance) return;
+
+    std::lock_guard statusLock{ instance->m_statusChangeMutex };
+    instance->m_statusChanges.push_back({ *info, callbackAt, ProbeClock::now(),
+        InProbeWorkerPump ? PrecedingPumpGapUs : -1, InProbeWorkerPump });
+}
+
+void NetworkingSocketsProbe::ProcessStatusChanges()
+{
+    std::vector<StatusChange> changes;
+    {
+        std::lock_guard lock{ m_statusChangeMutex };
+        changes.swap(m_statusChanges);
+    }
+
+    for (const StatusChange &change : changes)
+        HandleConnectionStatusChanged(change);
+
+    if (m_role != Role::Client || m_pendingIncoming.empty()) return;
+    const uint64_t expectedPeer = s_expectedClientPeer.load(std::memory_order_acquire);
+    const auto now = std::chrono::steady_clock::now();
+    for (auto it = m_pendingIncoming.begin(); it != m_pendingIncoming.end();)
+    {
+        if (expectedPeer && expectedPeer == it->peer)
+        {
+            const auto pending = *it;
+            it = m_pendingIncoming.erase(it);
+            AcceptIncoming(pending.connection, pending.peer, pending.callbackAt);
+        }
+        else if ((expectedPeer && expectedPeer != it->peer)
+            || now - it->started >= std::chrono::seconds{ 5 })
+        {
+            Log("closing P2P dialer that did not match a current GC handshake",
+                it->peer, it->connection);
+            m_sockets->CloseConnection(it->connection, 0, "GC handshake did not bind probe peer", false);
+            it = m_pendingIncoming.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &change)
+{
+    const auto dispatchedAt = ProbeClock::now();
+    if (m_stopping) return;
+    const auto *info = &change.info;
+    const auto state = info->m_info.m_eState;
+    const auto peerId = info->m_info.m_identityRemote.GetSteamID64();
+
+    if (m_singleClose)
+    {
+        SteamNetConnectionInfo_t live{};
+        const bool hasLive = m_sockets->GetConnectionInfo(info->m_hConn, &live);
+        Platform::Print("NetworkingSocketsProbe: callback timing role=%s peer=%llu handle=%u event_old=%d event_state=%d event_end=%d live_state=%d live_end=%d worker_pump=%d pump_gap_us=%lld callback_us=%lld queued_us=%lld dispatch_us=%lld entry_to_queue_us=%lld queue_to_dispatch_us=%lld\n",
+            m_role == Role::Client ? "client" : "server", peerId, info->m_hConn,
+            static_cast<int>(info->m_eOldState), static_cast<int>(state), info->m_info.m_eEndReason,
+            hasLive ? static_cast<int>(live.m_eState) : -1, hasLive ? live.m_eEndReason : 0,
+            int(change.viaWorkerPump), change.precedingPumpGapUs, ProbeTimestamp(change.callbackAt),
+            ProbeTimestamp(change.queuedAt),
+            ProbeTimestamp(dispatchedAt), ProbeMicroseconds(change.queuedAt - change.callbackAt),
+            ProbeMicroseconds(dispatchedAt - change.queuedAt));
+    }
+
+    if (m_role == Role::Client && info->m_info.m_hListenSocket == m_listenSocket
+        && state == k_ESteamNetworkingConnectionState_Connecting)
+    {
+        const uint64_t expectedPeer = s_expectedClientPeer.load(std::memory_order_acquire);
+        if (!info->m_info.m_identityRemote.GetSteamID().BGameServerAccount())
+        {
+            Log("rejected P2P dialer that is not a game-server identity", peerId, info->m_hConn);
+            m_sockets->CloseConnection(info->m_hConn, 0, "unexpected GC probe peer", false);
+            return;
+        }
+        if (m_sync)
+        {
+            // No Messages bootstrap. Let the peer present a current game ticket,
+            // but never release inventory merely because Steam accepted a socket.
+            if (!m_allowIncoming || m_clientConnection)
+                m_sockets->CloseConnection(info->m_hConn, 0, "no available game join", false);
+            else
+                AcceptIncoming(info->m_hConn, peerId, change.callbackAt);
+            return;
+        }
+        if (!expectedPeer)
+        {
+            m_pendingIncoming.push_back({ info->m_hConn, peerId, ProbeClock::now(), change.callbackAt });
+            Log("deferring incoming P2P until the GC handshake identifies the server", peerId, info->m_hConn);
+            return;
+        }
+        if (peerId != expectedPeer)
+        {
+            Log("rejected P2P dialer that differs from the authenticated GC server", peerId, info->m_hConn);
+            m_sockets->CloseConnection(info->m_hConn, 0, "unexpected GC probe peer", false);
+            return;
+        }
+
+        AcceptIncoming(info->m_hConn, peerId, change.callbackAt);
+        return;
+    }
+
+    if (state == k_ESteamNetworkingConnectionState_Connected)
+    {
+        if (m_role == Role::Client)
+        {
+            if (m_clientConnection != info->m_hConn) return;
+            const uint64_t expectedPeer = s_expectedClientPeer.load(std::memory_order_acquire);
+            if (!info->m_info.m_identityRemote.GetSteamID().BGameServerAccount()
+                || (!m_sync && expectedPeer && peerId != expectedPeer))
+            {
+                Log("closed connected probe with unexpected Steam identity", peerId, info->m_hConn);
+                m_sockets->CloseConnection(info->m_hConn, 0, "unexpected GC probe peer", false);
+                return;
+            }
+            m_clientConnection = info->m_hConn;
+            m_clientPeer = peerId;
+            m_active.store(true, std::memory_order_release);
+            Log("client P2P probe connected", peerId, info->m_hConn);
+            if (m_sync) m_bindDeadline = ProbeClock::now() + std::chrono::seconds{ 10 };
+        }
+        else
+        {
+            auto it = m_serverPeers.find(info->m_hConn);
+            if (it == m_serverPeers.end()) return;
+            m_active.store(true, std::memory_order_release);
+            Log("server P2P probe connected", it->second, info->m_hConn);
+            if (m_sync)
+            {
+                m_dials.at(it->second).failures = 0;
+                Publish(EventType::Connected, it->second, info->m_hConn);
+            }
+            SendPing(info->m_hConn);
+        }
+        return;
+    }
+
+    if (state == k_ESteamNetworkingConnectionState_ClosedByPeer
+        || state == k_ESteamNetworkingConnectionState_ProblemDetectedLocally)
+    {
+        Log(info->m_info.m_szEndDebug, peerId, info->m_hConn);
+        if (m_role == Role::Client && m_clientConnection == info->m_hConn)
+        {
+            m_bound = false;
+            m_clientConnection = 0;
+            m_clientPeer = 0;
+            m_active.store(false, std::memory_order_release);
+        }
+        else
+        {
+            auto peer = m_serverPeers.find(info->m_hConn);
+            if (peer != m_serverPeers.end())
+            {
+                if (m_sync)
+                {
+                    Publish(EventType::Closed, peer->second, info->m_hConn);
+                    Retry(peer->second);
+                }
+                else if (m_singleClose && !m_singleCloseFired
+                    && state == k_ESteamNetworkingConnectionState_ClosedByPeer
+                    && info->m_info.m_eEndReason == SingleCloseReason)
+                {
+                    m_singleCloseFired = true;
+                    m_singleRedialPeer = peer->second;
+                    m_singleCloseObservedAt = ProbeClock::now();
+                    m_singleRedialAt = m_singleCloseObservedAt + m_singleRedialDelay;
+                    Log("single-close ClosedByPeer; scheduling one redial", peer->second, info->m_hConn);
+                }
+                m_serverConnections.erase(peer->second);
+                m_lastPingByPeer.erase(peer->second);
+                m_serverPeers.erase(peer);
+                m_active.store(!m_serverConnections.empty(), std::memory_order_release);
+            }
+        }
+        m_sockets->CloseConnection(info->m_hConn, 0, nullptr, false);
+    }
+}
+
+void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint64_t peer,
+    ProbeClock::time_point callbackAt)
+{
+    if (m_pauseCallbacksMs && (!m_sync || !m_pauseStarted))
+    {
+        const int64_t until = SteadyClockNanoseconds()
+            + static_cast<int64_t>(m_pauseCallbacksMs) * 1000000;
+        s_pauseUntilTicks.store(until, std::memory_order_release);
+        m_pauseAnnounced = true;
+        m_pauseStarted = true;
+        Log("pausing normal SteamAPI_RunCallbacks while the GC worker services Sockets",
+            peer, connection);
+    }
+
+    const bool logAccept = m_singleClose;
+    SteamNetConnectionInfo_t before{};
+    const bool hadInfo = logAccept && m_sockets->GetConnectionInfo(connection, &before);
+    const auto acceptAt = logAccept ? ProbeClock::now() : ProbeClock::time_point{};
+    const EResult accepted = m_sockets->AcceptConnection(connection);
+    if (logAccept)
+    {
+        const auto acceptDone = ProbeClock::now();
+        SteamNetConnectionInfo_t after{};
+        const bool hasInfo = m_sockets->GetConnectionInfo(connection, &after);
+        Platform::Print("NetworkingSocketsProbe: %s AcceptConnection result=%d before=%d before_end=%d after=%d end_reason=%d peer=%llu handle=%u accept_us=%lld callback_to_accept_us=%lld call_us=%lld\n",
+            m_singleCloseFired ? "redial" : "initial", static_cast<int>(accepted),
+            hadInfo ? static_cast<int>(before.m_eState) : -1, hadInfo ? before.m_eEndReason : 0,
+            hasInfo ? static_cast<int>(after.m_eState) : -1, hasInfo ? after.m_eEndReason : 0,
+            peer, connection, ProbeTimestamp(acceptAt), ProbeMicroseconds(acceptAt - callbackAt),
+            ProbeMicroseconds(acceptDone - acceptAt));
+    }
+    if (accepted != k_EResultOK)
+    {
+        Log("AcceptConnection failed", peer, connection);
+        m_sockets->CloseConnection(connection, 0, "probe accept failed", false);
+        return;
+    }
+
+    m_clientConnection = connection;
+    m_clientPeer = peer;
+    Log(m_sync ? "accepted provisional game-server socket; awaiting ticket"
+               : "accepted authenticated game-server P2P probe", peer, connection);
+}
+
+void NetworkingSocketsProbe::ReceiveMessages()
+{
+    auto receive = [this](HSteamNetConnection connection, uint64_t peer)
+    {
+        SteamNetworkingMessage_t *messages[8]{};
+        int count = 0;
+        for (int round = 0; round < 4 && (count = m_sockets->ReceiveMessagesOnConnection(connection, messages, 8)) > 0; ++round)
+        {
+            for (int i = 0; i < count; ++i)
+            {
+                SteamNetworkingMessage_t *message = messages[i];
+                if (message->GetSize() == sizeof(ProbeFrame))
+                {
+                    ProbeFrame frame{};
+                    memcpy(&frame, message->GetData(), sizeof(frame));
+                    if (frame.magic == ProbeMagic)
+                    {
+                        if (m_role == Role::Client && frame.type == ProbePing)
+                        {
+                            Log("client worker received probe ping", peer, connection);
+                            SendPong(connection, frame.sequence);
+                        }
+                        else if (m_role == Role::Server && frame.type == ProbePong)
+                        {
+                            const auto it = m_sentPings.find(frame.sequence);
+                            if (it != m_sentPings.end())
+                            {
+                                const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - it->second).count();
+                                m_sentPings.erase(it);
+                                Platform::Print("NetworkingSocketsProbe: pong from %llu on connection %u after %lld ms\n",
+                                    peer, connection, static_cast<long long>(elapsed));
+                            }
+                        }
+                    }
+                }
+                else if (m_sync && message->GetSize() >= 18 && message->GetSize() <= InventorySync::MaxPacketBytes)
+                {
+                    Publish(EventType::Payload, peer, connection, message->GetData(), message->GetSize());
+                }
+                message->Release();
+            }
+        }
+    };
+
+    if (m_role == Role::Client)
+    {
+        if (m_clientConnection && (!m_sync || IsActive())) receive(m_clientConnection, m_clientPeer);
+    }
+    else
+    {
+        for (const auto &[peer, connection] : m_serverConnections)
+            receive(connection, peer);
+    }
+}
+
+void NetworkingSocketsProbe::Publish(EventType type, uint64_t peer, HSteamNetConnection handle,
+    const void *data, uint32_t size)
+{
+    std::lock_guard lock{ m_eventMutex };
+    // Never drop lifecycle events behind a burst of payloads. Unacknowledged
+    // batches and handshakes can be retried if the game thread stalls.
+    if (type == EventType::Payload && (m_events.size() >= 256 || m_eventBytes + size > InventorySync::MaxPendingBytes)) return;
+    auto &event = m_events.emplace_back(SocketEvent{ type, peer,
+        m_role == Role::Server ? m_dials.at(peer).epoch : 0, handle });
+    if (size)
+    {
+        const auto *bytes = static_cast<const uint8_t *>(data);
+        event.payload.assign(bytes, bytes + size);
+        m_eventBytes += size;
+    }
+}
+
+std::vector<NetworkingSocketsProbe::SocketEvent> NetworkingSocketsProbe::Drain()
+{
+    std::vector<SocketEvent> events;
+    std::lock_guard lock{ m_eventMutex };
+    events.swap(m_events);
+    m_eventBytes = 0;
+    return events;
+}
+
+EResult NetworkingSocketsProbe::QueueSend(uint64_t peer, HSteamNetConnection handle, const void *data, uint32_t size)
+{
+    if (!handle) return k_EResultNoConnection;
+    std::lock_guard lock{ m_commandMutex };
+    if (size > InventorySync::MaxPacketBytes || m_commandBytes + size > InventorySync::MaxPendingBytes)
+        return k_EResultLimitExceeded;
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    m_commands.push_back({ CommandType::Send, peer, 0, handle, { bytes, bytes + size } });
+    m_commandBytes += size;
+    return k_EResultOK;
+}
+
+void NetworkingSocketsProbe::Interrupt(uint64_t peer, HSteamNetConnection handle)
+{
+    std::lock_guard lock{ m_commandMutex };
+    m_commands.push_back({ CommandType::Interrupt, peer, 0, handle });
+}
+
+void NetworkingSocketsProbe::Retry(uint64_t peer)
+{
+    auto &dial = m_dials.at(peer);
+    auto delay = dial.failures ? std::chrono::milliseconds{ 2000 << std::min(dial.failures, 4u) } : m_singleRedialDelay;
+    ++dial.failures;
+    dial.retryAt = ProbeClock::now() + delay;
+    Platform::Print("NetworkingSocketsProbe: retry peer=%llu attempt=%u delay_ms=%lld\n",
+        peer, dial.failures, static_cast<long long>(delay.count()));
+}
+
+void NetworkingSocketsProbe::ServiceSync(ProbeClock::time_point now)
+{
+    if (m_role == Role::Client)
+    {
+        if (IsActive() && !m_bound && now >= m_bindDeadline) CloseClient();
+        return;
+    }
+    for (auto &[peer, dial] : m_dials)
+        if (!m_serverConnections.contains(peer) && now >= dial.retryAt) DialClient(peer);
+}
+
+void NetworkingSocketsProbe::AllowIncoming(bool allow)
+{
+    m_allowIncoming = allow;
+    if (!allow) CloseClient();
+}
+
+void NetworkingSocketsProbe::BindClient(uint64_t peer)
+{
+    m_bound = IsActive() && peer == m_clientPeer;
+    if (m_bound) Log("bound Sockets session to game ticket", peer, m_clientConnection);
+}
+
+void NetworkingSocketsProbe::CloseClient()
+{
+    if (m_clientConnection) m_sockets->CloseConnection(m_clientConnection, 0, "game ticket unavailable", false);
+    m_clientConnection = 0;
+    m_clientPeer = 0;
+    m_bound = false;
+    m_active.store(false, std::memory_order_release);
+}
+
+EResult NetworkingSocketsProbe::SendClient(uint64_t peer, const void *data, uint32_t size)
+{
+    if (!m_bound || !IsActive() || m_clientPeer != peer) return k_EResultNoConnection;
+    return m_sockets->SendMessageToConnection(m_clientConnection, data, size, k_nSteamNetworkingSend_Reliable, nullptr);
+}
+
+void NetworkingSocketsProbe::SendPing(HSteamNetConnection connection)
+{
+    ProbeFrame frame{ ProbeMagic, ProbePing, {}, ++m_nextSequence };
+    const EResult result = m_sockets->SendMessageToConnection(connection, &frame, sizeof(frame),
+        k_nSteamNetworkingSend_Reliable, nullptr);
+    if (result == k_EResultOK)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        m_sentPings[frame.sequence] = now;
+        for (const auto &[peer, handle] : m_serverConnections)
+            if (handle == connection) m_lastPingByPeer[peer] = now;
+        Log("sent worker-thread probe ping", 0, connection);
+    }
+    else
+    {
+        Log("probe ping send failed", 0, connection);
+    }
+}
+
+void NetworkingSocketsProbe::SendPong(HSteamNetConnection connection, uint64_t sequence)
+{
+    ProbeFrame frame{ ProbeMagic, ProbePong, {}, sequence };
+    const EResult result = m_sockets->SendMessageToConnection(connection, &frame, sizeof(frame),
+        k_nSteamNetworkingSend_Reliable, nullptr);
+    if (result == k_EResultOK)
+        Log("client worker sent probe pong", m_clientPeer, connection);
+    else
+        Log("probe pong send failed", m_clientPeer, connection);
+}
+
+void NetworkingSocketsProbe::ClosePeer(uint64_t steamId, const char *reason)
+{
+    auto it = m_serverConnections.find(steamId);
+    if (it == m_serverConnections.end()) return;
+    const HSteamNetConnection connection = it->second;
+    m_serverConnections.erase(it);
+    m_serverPeers.erase(connection);
+    m_lastPingByPeer.erase(steamId);
+    m_sockets->CloseConnection(connection, 0, reason, false);
+    m_active.store(!m_serverConnections.empty(), std::memory_order_release);
+}
+
+void NetworkingSocketsProbe::Log(const char *message, uint64_t peer, HSteamNetConnection connection) const
+{
+    Platform::Print("NetworkingSocketsProbe: %s (role=%s peer=%llu handle=%u)\n",
+        message, m_role == Role::Client ? "client" : "server", peer, connection);
+}

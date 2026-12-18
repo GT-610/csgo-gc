@@ -326,7 +326,7 @@ std::string UnknownParameter(std::string_view key)
 
 } // namespace
 
-ClientGC::ClientGC(uint64_t steamId)
+ClientGC::ClientGC(uint64_t steamId, GCWorkerService *workerService)
     : m_steamId{ steamId }
     , m_buildYear{ AppId::GetBuildYear() }
     , m_inventory{ steamId }
@@ -348,7 +348,7 @@ ClientGC::ClientGC(uint64_t steamId)
         }
     }
 
-    StartThread();
+    StartThread(workerService);
 
     Platform::Print("ClientGC spawned for user %llu\n", steamId);
 }

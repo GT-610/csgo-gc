@@ -1,0 +1,157 @@
+#pragma once
+
+#include <steam/isteamnetworkingsockets.h>
+#include <steam/isteamnetworkingutils.h>
+
+namespace SyncTests { struct SocketRecovery; }
+
+class NetworkingSocketsProbe
+{
+public:
+    enum class Role { Client, Server };
+
+    static constexpr int VirtualPort = 47;
+
+    explicit NetworkingSocketsProbe(Role role);
+    ~NetworkingSocketsProbe();
+    NetworkingSocketsProbe(const NetworkingSocketsProbe &) = delete;
+    NetworkingSocketsProbe &operator=(const NetworkingSocketsProbe &) = delete;
+
+    void Configure(ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
+        bool enabled, uint32_t pauseCallbacksMs = 0, bool singleClose = false, uint32_t redialDelayMs = 2000,
+        bool sync = false);
+    bool Start();
+    void Tick();
+    void Stop();
+    bool IsActive() const { return m_active.load(std::memory_order_acquire); }
+    bool Enabled() const { return m_enabled; }
+    bool SyncEnabled() const { return m_sync; }
+    bool SingleCloseEnabled() const { return m_singleClose; }
+    bool NormalCallbacksPaused() const;
+    static bool ShouldPauseNormalCallbacks();
+
+    // These queue work for the owning GC worker; they never call Steam on the caller thread.
+    void ConnectToClient(uint64_t steamId, uint64_t epoch = 0);
+    void DisconnectClient(uint64_t steamId);
+    void ArmSingleClose(uint64_t steamId);
+    static void SetClientExpectedPeer(uint64_t steamId);
+
+    // Server host <-> worker. Epoch is the auth session, not the cache revision.
+    enum class EventType { Connected, Closed, Payload };
+    struct SocketEvent
+    {
+        EventType type;
+        uint64_t peer;
+        uint64_t epoch;
+        HSteamNetConnection handle;
+        std::vector<uint8_t> payload{};
+    };
+    std::vector<SocketEvent> Drain();
+    EResult QueueSend(uint64_t peer, HSteamNetConnection handle, const void *data, uint32_t size);
+    void Interrupt(uint64_t peer, HSteamNetConnection handle);
+
+    // Client worker only. A connected socket is provisional until ticket validation.
+    void AllowIncoming(bool allow);
+    bool Bound() const { return m_bound; }
+    void BindClient(uint64_t peer);
+    void CloseClient();
+    EResult SendClient(uint64_t peer, const void *data, uint32_t size);
+
+private:
+    friend struct SyncTests::SocketRecovery;
+    enum class CommandType { Connect, Disconnect, Send, Interrupt };
+    struct Command
+    {
+        CommandType type;
+        uint64_t steamId;
+        uint64_t epoch{};
+        HSteamNetConnection handle{};
+        std::vector<uint8_t> payload{};
+    };
+    struct PendingIncoming
+    {
+        HSteamNetConnection connection;
+        uint64_t peer;
+        std::chrono::steady_clock::time_point started;
+        std::chrono::steady_clock::time_point callbackAt;
+    };
+    struct StatusChange
+    {
+        SteamNetConnectionStatusChangedCallback_t info;
+        std::chrono::steady_clock::time_point callbackAt;
+        std::chrono::steady_clock::time_point queuedAt;
+        long long precedingPumpGapUs;
+        bool viaWorkerPump;
+    };
+
+    static void OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info);
+    void HandleConnectionStatusChanged(const StatusChange &change);
+    void ProcessCommands();
+    void ProcessStatusChanges();
+    void ProcessSingleClose(std::chrono::steady_clock::time_point now);
+    void DialClient(uint64_t steamId);
+    void AcceptIncoming(HSteamNetConnection connection, uint64_t peer,
+        std::chrono::steady_clock::time_point callbackAt);
+    void ReceiveMessages();
+    void Publish(EventType type, uint64_t peer, HSteamNetConnection handle,
+        const void *data = nullptr, uint32_t size = 0);
+    void Retry(uint64_t peer);
+    void ServiceSync(std::chrono::steady_clock::time_point now);
+    void SendPing(HSteamNetConnection connection);
+    void SendPong(HSteamNetConnection connection, uint64_t sequence);
+    void ClosePeer(uint64_t steamId, const char *reason);
+    void Log(const char *message, uint64_t peer = 0, HSteamNetConnection connection = 0) const;
+
+    ISteamNetworkingSockets *m_sockets{};
+    ISteamNetworkingUtils *m_utils{};
+    const Role m_role;
+    uint32_t m_pauseCallbacksMs{};
+    HSteamListenSocket m_listenSocket{};
+    HSteamNetConnection m_clientConnection{};
+    uint64_t m_clientPeer{};
+    std::unordered_map<uint64_t, HSteamNetConnection> m_serverConnections;
+    std::unordered_map<HSteamNetConnection, uint64_t> m_serverPeers;
+    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_lastPingByPeer;
+    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_sentPings;
+    std::mutex m_commandMutex;
+    std::vector<Command> m_commands;
+    size_t m_commandBytes{};
+    std::mutex m_eventMutex;
+    std::vector<SocketEvent> m_events;
+    size_t m_eventBytes{};
+    struct DialState
+    {
+        uint64_t epoch;
+        unsigned failures{};
+        std::chrono::steady_clock::time_point retryAt{};
+    };
+    std::unordered_map<uint64_t, DialState> m_dials;
+    bool m_sync{};
+    bool m_allowIncoming{};
+    bool m_bound{};
+    bool m_pauseStarted{};
+    std::chrono::steady_clock::time_point m_bindDeadline{};
+    std::vector<PendingIncoming> m_pendingIncoming;
+    std::mutex m_statusChangeMutex;
+    std::vector<StatusChange> m_statusChanges;
+    std::atomic<bool> m_active{};
+    std::atomic<uint64_t> m_singleCloseArmedPeer{};
+    uint64_t m_singleRedialPeer{};
+    std::chrono::milliseconds m_singleRedialDelay{ 2000 };
+    std::chrono::steady_clock::time_point m_previousPumpAt{};
+    std::chrono::steady_clock::time_point m_singleCloseAt{};
+    std::chrono::steady_clock::time_point m_singleCloseObservedAt{};
+    std::chrono::steady_clock::time_point m_singleRedialAt{};
+    uint64_t m_nextSequence{};
+    bool m_enabled{};
+    bool m_singleClose{};
+    bool m_singleCloseFired{};
+    bool m_started{};
+    bool m_stopping{};
+    bool m_pauseAnnounced{};
+
+    static std::atomic<NetworkingSocketsProbe *> s_instance;
+    static std::mutex s_callbackMutex;
+    static std::atomic<uint64_t> s_expectedClientPeer;
+    static std::atomic<int64_t> s_pauseUntilTicks;
+};
