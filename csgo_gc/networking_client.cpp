@@ -159,7 +159,17 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
                 // Sockets redial may be observed only by the server; align with its
                 // probe cadence without refilling the retry budget.
                 if (m_socketsProbe.SyncEnabled())
+                {
+                    if (m_inFlight.empty() && !m_retryPending && !m_lastCommittedSocketsBatch.empty())
+                    {
+                        const auto result = SendRaw(m_lastCommittedSocketsBatch.data(),
+                            static_cast<uint32_t>(m_lastCommittedSocketsBatch.size()));
+                        Platform::Print("NetworkingClient: Sockets replay committed batch (transport generation %llu, cache generation %llu, revision %llu, bytes=%u, result=%d)\n",
+                            m_transportGeneration, m_cacheSyncId.generation, m_cacheRevision,
+                            static_cast<uint32_t>(m_lastCommittedSocketsBatch.size()), int(result));
+                    }
                     m_nextSend = std::min(m_nextSend, now + FastRetryDelay);
+                }
                 Pump(now);
                 return true;
             }
@@ -231,6 +241,8 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
                 m_cacheSyncId.instance, m_cacheSyncId.generation, m_cacheRevision);
             if (m_cacheRevision == 1) m_socketsProbe.ArmSingleClose(steamId);
         }
+        if (m_socketsProbe.SyncEnabled())
+            m_lastCommittedSocketsBatch = std::move(m_inFlight);
         m_inFlight.clear();
         m_retryPending = false;
         m_backoff.Healthy(now);
@@ -249,6 +261,7 @@ void NetworkingClient::ClearPending()
     m_pending = {};
     m_pendingBytes = 0;
     m_inFlight.clear();
+    m_lastCommittedSocketsBatch.clear();
     m_cacheRevision = 0;
     m_waitingSnapshot = false;
     m_retryPending = false;

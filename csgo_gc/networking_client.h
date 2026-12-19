@@ -40,6 +40,7 @@ public:
     void Stop() override { m_socketsProbe.Stop(); }
 
 private:
+    friend struct SyncTests::SocketRecovery;
     void ApplyTicketChanges();
     void RemoveTicket(uint32_t handle);
     bool HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRead &message,
@@ -63,6 +64,10 @@ private:
     std::queue<std::vector<uint8_t>> m_pending;
     size_t m_pendingBytes{};
     std::vector<uint8_t> m_inFlight;
+    // Sockets can redial without a new login. Keep the last ACKed envelope so
+    // the same-cache handshake can prove this retained baseline is reachable;
+    // the server treats that replay as a duplicate and never delivers it again.
+    std::vector<uint8_t> m_lastCommittedSocketsBatch;
     std::chrono::steady_clock::time_point m_nextSend{};
     NetRetry::Backoff m_backoff;
     bool m_retryPending{};

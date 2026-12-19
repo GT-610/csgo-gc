@@ -213,8 +213,27 @@ struct SocketRecovery
         if (server.HandleIncomingMessage(ClientId, full.data(), size) || probe.m_commands.size() != 1) return false;
         clear();
         server.Update(std::chrono::steady_clock::now() + 3s);
-        return probe.m_commands.empty() && unused.sentPayloads.empty() && server.CacheSyncId(ClientId) == id
-            && server.CacheRevision(ClientId) == 1;
+        if (!probe.m_commands.empty() || !unused.sentPayloads.empty() || server.CacheSyncId(ClientId) != id
+            || server.CacheRevision(ClientId) != 1) return false;
+
+        // A Sockets redial is not a new login. Keep the acknowledged envelope
+        // once so a same-cache handshake can replay it for a duplicate ACK.
+        NetworkingClient client{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        client.m_serverSteamId = ServerId;
+        client.m_cacheSyncId = id;
+        client.m_inFlight = { 7, 8, 9 };
+        client.m_retryPending = true;
+        const InventorySync::Status ackStatus{ id, 1, true };
+        const auto ackBytes = Bytes(InventorySync::BuildStatus(ackStatus));
+        GCMessageRead ackRead{ 0, ackBytes.data(), static_cast<uint32_t>(ackBytes.size()) };
+        const auto ackNow = std::chrono::steady_clock::now();
+        if (!client.HandleMessage(nullptr, ServerId, ackRead, ackNow)
+            || client.m_cacheRevision != 1 || !client.m_inFlight.empty()
+            || client.m_lastCommittedSocketsBatch != std::vector<uint8_t>{ 7, 8, 9 }) return false;
+        client.ClearPending();
+        return client.m_lastCommittedSocketsBatch.empty() && client.m_cacheRevision == 0
+            && unused.receiveCalls == 0 && unused.sentPayloads.empty()
+            && server.CacheSyncId(ClientId) == id && server.CacheRevision(ClientId) == 1;
     }
 };
 
