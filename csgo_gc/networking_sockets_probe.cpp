@@ -430,19 +430,25 @@ NetworkingSocketsProbe::Admission NetworkingSocketsProbe::IncomingSlot() const
     return m_bound ? Admission::Bound : Admission::Provisional;
 }
 
-bool NetworkingSocketsProbe::ReplaceProvisional(uint64_t peer)
+bool NetworkingSocketsProbe::TryAcceptReplacement(HSteamNetConnection connection, uint64_t peer,
+    ProbeClock::time_point callbackAt)
 {
-    if (!m_sync || IncomingSlot() != Admission::Provisional || m_clientPeer != peer) return false;
+    if (!m_sync || IncomingSlot() != Admission::Provisional || m_clientPeer != peer
+        || IsActive()) return false;
     // A redial can arrive while an unbound connection from the same game server
-    // is still waiting for a route after its dialer timed out. That provisional
-    // connection has never been authenticated or used for inventory. Retire it
-    // so it cannot block the fresh redial; never replace a bound session here.
-    TraceSocket("replace_provisional", m_clientConnection, 0);
-    m_sockets->CloseConnection(m_clientConnection, 0, "superseded by fresh redial", false);
-    m_clientConnection = 0;
-    m_clientPeer = 0;
-    m_bound = false;
+    // is still waiting for a route after its dialer timed out. It may also be a
+    // late notification whose handle is already unusable. Attempt the new accept
+    // first: if it fails, keep the existing provisional handle rather than
+    // losing both. Only retire the old handle after the replacement succeeds.
+    // This never replaces a bound session.
+    const auto previous = m_clientConnection;
+    TraceSocket("try_replace", previous, 0);
+    AcceptIncoming(connection, peer, callbackAt);
+    if (m_clientConnection != connection) return false;
+    TraceSocket("retire_provisional", previous, 0);
+    m_sockets->CloseConnection(previous, 0, "superseded by fresh redial", false);
     m_active.store(false, std::memory_order_release);
+    m_bindDeadline = {};
     return true;
 }
 
@@ -524,9 +530,14 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
                 AcceptIncoming(info->m_hConn, peerId, change.callbackAt);
                 return;
             }
-            if (ReplaceProvisional(peerId))
+            if (admission == Admission::Provisional && m_clientPeer == peerId)
             {
-                AcceptIncoming(info->m_hConn, peerId, change.callbackAt);
+                if (TryAcceptReplacement(info->m_hConn, peerId, change.callbackAt)) return;
+                if (IsActive())
+                {
+                    TraceSocket("reject_connected_provisional", info->m_hConn);
+                    m_sockets->CloseConnection(info->m_hConn, 0, "no available game join", false);
+                }
                 return;
             }
             if (GetConfig().m_networkingSyncTrace)
@@ -656,6 +667,9 @@ void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint
     SteamNetConnectionInfo_t before{};
     const bool hadInfo = logAccept && m_sockets->GetConnectionInfo(connection, &before);
     const auto acceptAt = ProbeClock::now();
+    SteamNetConnectionInfo_t incoming{};
+    TraceSocket("accept_state", connection,
+        m_sockets->GetConnectionInfo(connection, &incoming) ? static_cast<int>(incoming.m_eState) : -1);
     const EResult accepted = m_sockets->AcceptConnection(connection);
     if (m_sync) InventorySync::TraceTransport("accept", static_cast<int>(accepted), acceptAt);
     TraceSocket("accept", connection, static_cast<int>(accepted));
@@ -673,6 +687,9 @@ void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint
     }
     if (accepted != k_EResultOK)
     {
+        SteamNetConnectionInfo_t after{};
+        TraceSocket("accept_failed_state", connection,
+            m_sockets->GetConnectionInfo(connection, &after) ? static_cast<int>(after.m_eState) : -1);
         Log("AcceptConnection failed", peer, connection);
         m_sockets->CloseConnection(connection, 0, "probe accept failed", false);
         return;

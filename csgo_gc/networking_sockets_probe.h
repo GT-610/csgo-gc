@@ -87,7 +87,8 @@ private:
     static void OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info);
     enum class Admission { Available, NoTicket, Provisional, Bound };
     Admission IncomingSlot() const;
-    bool ReplaceProvisional(uint64_t peer);
+    bool TryAcceptReplacement(HSteamNetConnection connection, uint64_t peer,
+        std::chrono::steady_clock::time_point callbackAt);
     uint64_t TraceNumber(HSteamNetConnection handle);
     void TraceSocket(const char *stage, HSteamNetConnection handle, int result = 0);
     void HandleConnectionStatusChanged(const StatusChange &change);

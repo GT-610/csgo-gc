@@ -12,11 +12,17 @@ struct TestSteamNetworkingSockets final : ISteamNetworkingSockets
     std::vector<std::pair<HSteamNetConnection, int>> closed;
     std::vector<HSteamNetConnection> accepted;
     EResult acceptResult{ k_EResultOK };
+    std::unordered_map<HSteamNetConnection, EResult> perHandleAccept;
     HSteamListenSocket CreateListenSocketIP(const SteamNetworkingIPAddr &, int, const SteamNetworkingConfigValue_t *) override { return 0; }
     HSteamNetConnection ConnectByIPAddress(const SteamNetworkingIPAddr &, int, const SteamNetworkingConfigValue_t *) override { return 0; }
     HSteamListenSocket CreateListenSocketP2P(int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
     HSteamNetConnection ConnectP2P(const SteamNetworkingIdentity &, int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
-    EResult AcceptConnection(HSteamNetConnection h) override { accepted.push_back(h); return acceptResult; }
+    EResult AcceptConnection(HSteamNetConnection h) override
+    {
+        accepted.push_back(h);
+        const auto it = perHandleAccept.find(h);
+        return it == perHandleAccept.end() ? acceptResult : it->second;
+    }
     bool CloseConnection(HSteamNetConnection h, int r, const char *, bool) override { closed.push_back({h,r}); return true; }
     bool CloseListenSocket(HSteamListenSocket) override { return true; }
     bool SetConnectionUserData(HSteamNetConnection, int64) override { return true; }
@@ -198,21 +204,23 @@ struct SocketRecovery
         client.m_sync = true;
         if (client.IncomingSlot() != Probe::Admission::NoTicket || client.TraceNumber(0)) return false;
         client.AllowIncoming(true);
-        if (client.IncomingSlot() != Probe::Admission::Available || client.ReplaceProvisional(ServerId)) return false;
+        if (client.IncomingSlot() != Probe::Admission::Available) return false;
         client.m_clientConnection = 700;
         client.m_clientPeer = ServerId;
         if (client.IncomingSlot() != Probe::Admission::Provisional || client.TraceNumber(700) != 1
             || client.TraceNumber(900) != 2 || client.TraceNumber(700) != 1) return false;
-        if (client.ReplaceProvisional(ServerId + 1) || client.m_clientConnection != 700 || !client.m_clientPeer) return false;
-        if (!client.ReplaceProvisional(ServerId) || client.m_clientConnection || client.m_clientPeer
-            || client.m_bound || client.IsActive()) return false;
+        if (client.TryAcceptReplacement(800, ServerId + 1, std::chrono::steady_clock::now())
+            || client.m_clientConnection != 700 || !client.m_clientPeer) return false;
+        if (!client.TryAcceptReplacement(800, ServerId, std::chrono::steady_clock::now())
+            || client.m_clientConnection != 800 || !client.m_clientPeer || client.m_bound || client.IsActive()) return false;
         client.m_clientConnection = 800;
         client.m_clientPeer = ServerId;
         client.m_bound = true;
         client.m_active.store(true, std::memory_order_release);
         if (client.TraceNumber(800) != 3) return false;
         for (unsigned i = 1; i <= 32; ++i) client.TraceNumber(i);
-        if (client.IncomingSlot() != Probe::Admission::Bound || client.ReplaceProvisional(ServerId)
+        if (client.IncomingSlot() != Probe::Admission::Bound
+            || client.TryAcceptReplacement(810, ServerId, std::chrono::steady_clock::now())
             || client.m_clientConnection != 800 || !client.m_bound || !client.IsActive()) return false;
         client.AllowIncoming(false);
         if (client.IncomingSlot() != Probe::Admission::NoTicket || client.m_clientConnection
@@ -295,21 +303,44 @@ struct SocketRecovery
         };
         deliver(700, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
         if (client.m_clientConnection != 700 || client.m_bound || !client.m_allowIncoming) return false;
+        // A stale replacement may fail AcceptConnection with 11. The failed
+        // handle is closed, but the existing provisional handle stays available.
+        wire.perHandleAccept[800] = k_EResultInvalidState;
         deliver(800, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
-        if (client.m_clientConnection != 800 || client.m_clientPeer != ServerId || client.m_bound) return false;
+        if (client.m_clientConnection != 700 || client.m_clientPeer != ServerId || client.m_bound
+            || std::find(wire.accepted.begin(), wire.accepted.end(), 800) == wire.accepted.end()
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{800, 0}) == wire.closed.end()
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{700, 0}) != wire.closed.end()) return false;
+        // Only a successful fresh accept retires the old provisional connection.
+        deliver(850, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
+        if (client.m_clientConnection != 850 || client.m_clientPeer != ServerId || client.m_bound
+            || client.IsActive()
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{700, 0}) == wire.closed.end()) return false;
         // A fresh route can still complete the replaced handle. It must never
         // overwrite the replacement or receive inventory as a bound session.
         deliver(700, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connected; });
-        if (client.m_clientConnection != 800 || client.IsActive()) return false;
+        if (client.m_clientConnection != 850 || client.IsActive()) return false;
         // Once bound, even a fresh dial from the same authenticated server is
         // refused; only loss of that session releases the slot.
-        deliver(800, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connected; });
-        if (client.m_clientConnection != 800 || !client.IsActive()) return false;
+        deliver(850, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connected; });
+        if (client.m_clientConnection != 850 || !client.IsActive()) return false;
+        const auto closedBefore = wire.closed.size();
+        // Connected but not yet bound is still not replaceable. A fresh dial
+        // must be rejected rather than overwriting the authenticated-ready route.
+        deliver(950, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
+        if (client.m_clientConnection != 850 || !client.IsActive() || client.m_bound
+            || wire.closed.size() != closedBefore + 1
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{950, 0}) == wire.closed.end()) return false;
+        deliver(850, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connected; });
+        if (client.m_clientConnection != 850 || !client.IsActive()) return false;
         client.BindClient(ServerId);
         if (!client.Bound()) return false;
+        const auto closedBound = wire.closed.size();
         deliver(900, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
-        if (client.m_clientConnection != 800 || !client.Bound() || !client.IsActive()) return false;
-        deliver(800, [&] { live.m_eState = k_ESteamNetworkingConnectionState_ProblemDetectedLocally; });
+        if (client.m_clientConnection != 850 || !client.Bound() || !client.IsActive()
+            || wire.closed.size() != closedBound + 1
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{900, 0}) == wire.closed.end()) return false;
+        deliver(850, [&] { live.m_eState = k_ESteamNetworkingConnectionState_ProblemDetectedLocally; });
         if (client.m_clientConnection || client.m_bound || client.IsActive()) return false;
         deliver(900, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
         return client.m_clientConnection == 900 && !client.m_bound && client.IsActive() == false;
