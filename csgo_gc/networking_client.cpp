@@ -392,6 +392,8 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
         return;
     }
     if (isSOCache) InventorySync::Trace("enqueue", 0, event.buffer.size(), message.TypeUnmasked());
+    if (isSOCache && message.TypeUnmasked() == k_ESOMsg_CacheSubscribed)
+        InventorySync::TraceLoadout("enqueue", event.buffer.data(), static_cast<uint32_t>(event.buffer.size()));
     m_pending.push(event.buffer);
     m_pendingBytes += event.buffer.size();
     Pump(now);

@@ -1,8 +1,59 @@
 #pragma once
 
+#include "inventory_sync_trace.h"
+
 // Included by gc_message_tests.cpp to reuse its fake Steam transport and GC barriers.
 namespace SyncTests
 {
+// Isolated fake interface: implement every virtual so no Steam symbol is called.
+// Only the calls used by the state machine tests do anything.
+struct TestSteamNetworkingSockets final : ISteamNetworkingSockets
+{
+    std::vector<std::pair<HSteamNetConnection, int>> closed;
+    std::vector<HSteamNetConnection> accepted;
+    EResult acceptResult{ k_EResultOK };
+    HSteamListenSocket CreateListenSocketIP(const SteamNetworkingIPAddr &, int, const SteamNetworkingConfigValue_t *) override { return 0; }
+    HSteamNetConnection ConnectByIPAddress(const SteamNetworkingIPAddr &, int, const SteamNetworkingConfigValue_t *) override { return 0; }
+    HSteamListenSocket CreateListenSocketP2P(int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
+    HSteamNetConnection ConnectP2P(const SteamNetworkingIdentity &, int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
+    EResult AcceptConnection(HSteamNetConnection h) override { accepted.push_back(h); return acceptResult; }
+    bool CloseConnection(HSteamNetConnection h, int r, const char *, bool) override { closed.push_back({h,r}); return true; }
+    bool CloseListenSocket(HSteamListenSocket) override { return true; }
+    bool SetConnectionUserData(HSteamNetConnection, int64) override { return true; }
+    int64 GetConnectionUserData(HSteamNetConnection) override { return 0; }
+    void SetConnectionName(HSteamNetConnection, const char *) override {}
+    bool GetConnectionName(HSteamNetConnection, char *, int) override { return false; }
+    EResult SendMessageToConnection(HSteamNetConnection, const void *, uint32, int, int64 *) override { return k_EResultNoConnection; }
+    void SendMessages(int, SteamNetworkingMessage_t *const *, int64 *) override {}
+    EResult FlushMessagesOnConnection(HSteamNetConnection) override { return k_EResultNoConnection; }
+    int ReceiveMessagesOnConnection(HSteamNetConnection, SteamNetworkingMessage_t **, int) override { return 0; }
+    bool GetConnectionInfo(HSteamNetConnection, SteamNetConnectionInfo_t *) override { return false; }
+    bool GetQuickConnectionStatus(HSteamNetConnection, SteamNetworkingQuickConnectionStatus *) override { return false; }
+    int GetDetailedConnectionStatus(HSteamNetConnection, char *, int) override { return 0; }
+    bool GetListenSocketAddress(HSteamListenSocket, SteamNetworkingIPAddr *) override { return false; }
+    bool CreateSocketPair(HSteamNetConnection *, HSteamNetConnection *, bool, const SteamNetworkingIdentity *, const SteamNetworkingIdentity *) override { return false; }
+    bool GetIdentity(SteamNetworkingIdentity *) override { return false; }
+    ESteamNetworkingAvailability InitAuthentication() override { return k_ESteamNetworkingAvailability_CannotTry; }
+    ESteamNetworkingAvailability GetAuthenticationStatus(SteamNetAuthenticationStatus_t *) override { return k_ESteamNetworkingAvailability_CannotTry; }
+    HSteamNetPollGroup CreatePollGroup() override { return 0; }
+    bool DestroyPollGroup(HSteamNetPollGroup) override { return false; }
+    bool SetConnectionPollGroup(HSteamNetConnection, HSteamNetPollGroup) override { return false; }
+    int ReceiveMessagesOnPollGroup(HSteamNetPollGroup, SteamNetworkingMessage_t **, int) override { return 0; }
+    bool ReceivedRelayAuthTicket(const void *, int, SteamDatagramRelayAuthTicket *) override { return false; }
+    int FindRelayAuthTicketForServer(const SteamNetworkingIdentity &, int, SteamDatagramRelayAuthTicket *) override { return 0; }
+    HSteamNetConnection ConnectToHostedDedicatedServer(const SteamNetworkingIdentity &, int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
+    uint16 GetHostedDedicatedServerPort() override { return 0; }
+    SteamNetworkingPOPID GetHostedDedicatedServerPOPID() override { return 0; }
+    EResult GetHostedDedicatedServerAddress(SteamDatagramHostedAddress *) override { return k_EResultFail; }
+    HSteamNetConnection CreateHostedDedicatedServerListenSocket(int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
+    EResult GetGameCoordinatorServerLogin(SteamDatagramGameCoordinatorServerLogin *, int *, void *) override { return k_EResultFail; }
+    HSteamNetConnection ConnectP2PCustomSignaling(ISteamNetworkingConnectionSignaling *, const SteamNetworkingIdentity *, int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
+    bool ReceivedP2PCustomSignal(const void *, int, ISteamNetworkingSignalingRecvContext *) override { return false; }
+    bool GetCertificateRequest(int *, void *, SteamNetworkingErrMsg &) override { return false; }
+    bool SetCertificate(const void *, int, SteamNetworkingErrMsg &) override { return false; }
+    void RunCallbacks() override {}
+};
+
 constexpr uint64_t ClientId = 76561197960265729ull;
 constexpr uint64_t ServerId = 90100000000000001ull;
 constexpr uint8_t Ticket[]{ 9, 2, 7, 4 };
@@ -138,6 +189,132 @@ static bool SocketsModeNeverFallsBackToMessages()
 // actual host -> worker command queue without opening a Steam connection.
 struct SocketRecovery
 {
+    static bool AdmissionTrace()
+    {
+        using Probe = NetworkingSocketsProbe;
+        TestSteamNetworkingSockets wire;
+        Probe client{ Probe::Role::Client };
+        client.m_sockets = &wire;
+        client.m_sync = true;
+        if (client.IncomingSlot() != Probe::Admission::NoTicket || client.TraceNumber(0)) return false;
+        client.AllowIncoming(true);
+        if (client.IncomingSlot() != Probe::Admission::Available || client.ReplaceProvisional(ServerId)) return false;
+        client.m_clientConnection = 700;
+        client.m_clientPeer = ServerId;
+        if (client.IncomingSlot() != Probe::Admission::Provisional || client.TraceNumber(700) != 1
+            || client.TraceNumber(900) != 2 || client.TraceNumber(700) != 1) return false;
+        if (client.ReplaceProvisional(ServerId + 1) || client.m_clientConnection != 700 || !client.m_clientPeer) return false;
+        if (!client.ReplaceProvisional(ServerId) || client.m_clientConnection || client.m_clientPeer
+            || client.m_bound || client.IsActive()) return false;
+        client.m_clientConnection = 800;
+        client.m_clientPeer = ServerId;
+        client.m_bound = true;
+        client.m_active.store(true, std::memory_order_release);
+        if (client.TraceNumber(800) != 3) return false;
+        for (unsigned i = 1; i <= 32; ++i) client.TraceNumber(i);
+        if (client.IncomingSlot() != Probe::Admission::Bound || client.ReplaceProvisional(ServerId)
+            || client.m_clientConnection != 800 || !client.m_bound || !client.IsActive()) return false;
+        client.AllowIncoming(false);
+        if (client.IncomingSlot() != Probe::Admission::NoTicket || client.m_clientConnection
+            || client.m_bound || client.IsActive()) return false;
+        const auto number = client.TraceNumber(800);
+        return number == 36;
+    }
+
+    static bool PaintedSnapshot()
+    {
+        CMsgSOCacheSubscribed cache;
+        cache.set_version(1);
+        cache.mutable_owner_soid()->set_type(SoIdTypeSteamId);
+        cache.mutable_owner_soid()->set_id(ClientId);
+        auto *section = cache.add_objects();
+        section->set_type_id(SOTypeItem);
+        CSOEconItem item;
+        item.set_id(100);
+        item.set_def_index(9);
+        for (unsigned team : { 2u, 3u })
+        {
+            auto *slot = item.add_equipped_state();
+            slot->set_new_class(team);
+            slot->set_new_slot(18);
+        }
+        auto *paint = item.add_attribute();
+        paint->set_def_index(ItemSchema::AttributeTexturePrefab);
+        float kit = 344.f;
+        paint->set_value_bytes(&kit, sizeof(kit));
+        section->add_object_data(item.SerializeAsString());
+        auto summarize = [&]()
+        {
+            section->set_object_data(0, item.SerializeAsString());
+            GCMessageWrite write{ k_ESOMsg_CacheSubscribed, cache };
+            return InventorySync::SummarizeLoadout(write.Data(), write.Size());
+        };
+        const auto original = summarize();
+        if (!original || original->items != 1 || original->equipped != 1 || original->slots != 2
+            || original->painted != 1) return false;
+        item.mutable_equipped_state()->SwapElements(0, 1);
+        item.set_id(200);
+        if (summarize() != original) return false;
+        item.mutable_equipped_state(0)->set_new_slot(17);
+        if (summarize() == original) return false;
+        item.mutable_equipped_state(0)->set_new_slot(18);
+        kit = 345.f;
+        paint->set_value_bytes(&kit, sizeof(kit));
+        if (summarize() == original) return false;
+        paint->set_value_bytes("x");
+        if (summarize()) return false;
+        item.clear_attribute();
+        const auto plain = summarize();
+        const auto empty = BuildServerSocacheMessage(ClientId);
+        const auto none = InventorySync::SummarizeLoadout(empty.data(), static_cast<uint32_t>(empty.size()));
+        return plain && !plain->painted && plain->slots == 2 && none && !none->slots && none != plain;
+    }
+
+    static bool FreshRedialRetiresProvisional()
+    {
+        using Probe = NetworkingSocketsProbe;
+        TestSteamNetworkingSockets wire;
+        Probe client{ Probe::Role::Client };
+        client.m_sockets = &wire;
+        client.m_listenSocket = 47;
+        SteamNetConnectionStatusChangedCallback_t info{};
+        SteamNetConnectionInfo_t &live = info.m_info;
+        live.m_hListenSocket = 47;
+        live.m_eState = k_ESteamNetworkingConnectionState_Connecting;
+        live.m_identityRemote.SetSteamID64(ServerId);
+        client.m_sync = true;
+        client.m_allowIncoming = true;
+        auto deliver = [&](HSteamNetConnection handle, auto transition)
+        {
+            info.m_hConn = handle;
+            info.m_eOldState = live.m_eState;
+            transition();
+            client.m_statusChanges.push_back({ info, std::chrono::steady_clock::now(),
+                std::chrono::steady_clock::now(), -1, false });
+            client.ProcessStatusChanges();
+        };
+        deliver(700, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
+        if (client.m_clientConnection != 700 || client.m_bound || !client.m_allowIncoming) return false;
+        deliver(800, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
+        if (client.m_clientConnection != 800 || client.m_clientPeer != ServerId || client.m_bound) return false;
+        // A fresh route can still complete the replaced handle. It must never
+        // overwrite the replacement or receive inventory as a bound session.
+        deliver(700, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connected; });
+        if (client.m_clientConnection != 800 || client.IsActive()) return false;
+        // Once bound, even a fresh dial from the same authenticated server is
+        // refused; only loss of that session releases the slot.
+        deliver(800, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connected; });
+        if (client.m_clientConnection != 800 || !client.IsActive()) return false;
+        client.BindClient(ServerId);
+        if (!client.Bound()) return false;
+        deliver(900, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
+        if (client.m_clientConnection != 800 || !client.Bound() || !client.IsActive()) return false;
+        deliver(800, [&] { live.m_eState = k_ESteamNetworkingConnectionState_ProblemDetectedLocally; });
+        if (client.m_clientConnection || client.m_bound || client.IsActive()) return false;
+        deliver(900, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
+        return client.m_clientConnection == 900 && !client.m_bound && client.IsActive() == false;
+    }
+
     static bool RedialControls()
     {
         using Probe = NetworkingSocketsProbe;
@@ -290,8 +467,26 @@ struct SocketRecovery
             return server.CacheSyncId(ClientId) == id;
         };
         if (!connect()) return false;
-        InventorySync::Batch batch{ id, 0, 1, true, { BuildServerSocacheMessage(ClientId) } };
-        if (!receive(Bytes(InventorySync::BuildBatch(batch)), handle) || !status(1) || delivered.size() != 1)
+        CSOEconItem sentinel;
+        sentinel.set_id(1000);
+        sentinel.set_def_index(7);
+        auto *slot = sentinel.add_equipped_state();
+        slot->set_new_class(2);
+        slot->set_new_slot(15);
+        auto *paint = sentinel.add_attribute();
+        paint->set_def_index(ItemSchema::AttributeTexturePrefab);
+        const float kit = 180.f;
+        paint->set_value_bytes(&kit, sizeof(kit));
+        CMsgSOCacheSubscribed cache;
+        cache.set_version(1);
+        cache.mutable_owner_soid()->set_type(SoIdTypeSteamId);
+        cache.mutable_owner_soid()->set_id(ClientId);
+        auto *items = cache.add_objects();
+        items->set_type_id(SOTypeItem);
+        items->add_object_data(sentinel.SerializeAsString());
+        const auto snapshot = Bytes(GCMessageWrite{ k_ESOMsg_CacheSubscribed, cache });
+        InventorySync::Batch batch{ id, 0, 1, true, { snapshot } };
+        if (!receive(Bytes(InventorySync::BuildBatch(batch)), handle) || !status(1) || delivered != batch.messages)
             return false;
         // The last delta is a healthy follow-up: even a long fault run must stop.
         for (uint64_t rev = 2; rev <= server.m_deltaFaultCount + 2; ++rev)
@@ -326,7 +521,7 @@ struct SocketRecovery
                 || server.CacheRevision(ClientId) != rev
                 || server.m_clients.at(ClientId).transportRecoveryPending) return false;
         }
-        return !unused.receiveCalls && unused.sentPayloads.empty();
+        return delivered.front() == snapshot && !unused.receiveCalls && unused.sentPayloads.empty();
     }
 
     static bool LateDeltaStatus()

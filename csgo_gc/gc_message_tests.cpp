@@ -53,6 +53,8 @@ S_API void S_CALLTYPE SteamAPI_UnregisterCallback(CCallbackBase *)
 {
 }
 
+ISteamNetworkingSockets::~ISteamNetworkingSockets() {}
+
 struct InventoryTestAccess
 {
     static size_t ForceNextInsertionToRehash(Inventory &inventory)
@@ -6204,6 +6206,9 @@ int main(int argc, char **argv)
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
         { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
+        { "SocketsTraceDistinguishesJoinSlots", SyncTests::SocketRecovery::AdmissionTrace },
+        { "SocketsFreshRedialRetiresOnlyProvisional", SyncTests::SocketRecovery::FreshRedialRetiresProvisional },
+        { "SyncTraceDistinguishesPaintedLoadouts", SyncTests::SocketRecovery::PaintedSnapshot },
         { "SocketsRedialControlsOnlyAffectSelectedAttempt", SyncTests::SocketRecovery::RedialControls },
         { "SocketsDeltaFaultsPreserveCommitOrder", SyncTests::SocketRecovery::DeltaFaults },
         { "SocketsPackQueuedDeltasWithinFifoBoundaries", SyncTests::SocketRecovery::PackQueuedDeltas },

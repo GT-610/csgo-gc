@@ -1,8 +1,10 @@
 #pragma once
 
 #include "config.h"
+#include "gc_message.h"
 #include "platform.h"
 #include <chrono>
+#include <cstring>
 
 namespace InventorySync
 {
@@ -52,5 +54,63 @@ inline void Trace(const char *stage, uint64_t revision, size_t bytes = 0, uint32
     Platform::Print("InventorySync: stage=%s us=%lld revision=%llu bytes=%zu type=%u count=%zu\n",
         stage, Micros(stamp),
         static_cast<unsigned long long>(revision), bytes, type, count);
+}
+
+// Compare a loadout independently of SO iteration order, account, names and IDs.
+// This is a diagnostic checksum, not a protocol field or an authentication test.
+struct LoadoutSummary
+{
+    unsigned items{}, equipped{}, painted{}, slots{};
+    uint64_t checksum{ 14695981039346656037ull };
+    bool operator==(const LoadoutSummary &) const = default;
+};
+
+inline std::optional<LoadoutSummary> SummarizeLoadout(const void *data, uint32_t size)
+{
+    GCMessageRead read{ 0, data, size };
+    CMsgSOCacheSubscribed cache;
+    if (!read.IsValid() || read.TypeMasked() != (k_ESOMsg_CacheSubscribed | ProtobufMask)
+        || !read.ReadProtobuf(cache)) return {};
+    LoadoutSummary result;
+    std::vector<std::array<uint32_t, 6>> rows;
+    for (const auto &section : cache.objects())
+    {
+        if (section.type_id() != SOTypeItem) continue;
+        for (const auto &bytes : section.object_data())
+        {
+            CSOEconItem item;
+            if (!item.ParseFromString(bytes)) return {};
+            ++result.items;
+            if (!item.equipped_state_size()) continue;
+            ++result.equipped;
+            std::array<uint32_t, 3> paint{};
+            for (const auto &attr : item.attribute())
+            {
+                if (attr.def_index() < ItemSchema::AttributeTexturePrefab
+                    || attr.def_index() > ItemSchema::AttributeTextureWear) continue;
+                if (attr.value_bytes().size() != sizeof(uint32_t)) return {};
+                std::memcpy(&paint[attr.def_index() - ItemSchema::AttributeTexturePrefab],
+                    attr.value_bytes().data(), sizeof(uint32_t));
+            }
+            if (paint[0]) ++result.painted;
+            for (const auto &slot : item.equipped_state())
+                rows.push_back({ slot.new_class(), slot.new_slot(), item.def_index(), paint[0], paint[1], paint[2] });
+        }
+    }
+    std::sort(rows.begin(), rows.end());
+    result.slots = static_cast<unsigned>(rows.size());
+    for (const auto &row : rows)
+        for (uint32_t word : row) result.checksum = (result.checksum ^ word) * 1099511628211ull;
+    return result;
+}
+
+inline void TraceLoadout(const char *stage, const void *data, uint32_t size)
+{
+    if (!GetConfig().m_networkingSyncTrace) return;
+    const auto summary = SummarizeLoadout(data, size);
+    if (!summary) return Platform::Print("SyncLoadout: stage=%s invalid\n", stage);
+    Platform::Print("SyncLoadout: stage=%s items=%u equipped=%u painted=%u slots=%u checksum=%llu\n",
+        stage, summary->items, summary->equipped, summary->painted, summary->slots,
+        static_cast<unsigned long long>(summary->checksum));
 }
 }

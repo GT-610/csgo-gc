@@ -927,6 +927,8 @@ public:
 
         if (m_server && (*punMsgType & ProtobufMask) && InventorySync::IsSOCacheMessage(*punMsgType & ~ProtobufMask))
             InventorySync::Trace("retrieve", 0, *pcubMsgSize, *punMsgType & ~ProtobufMask);
+        if (m_server && *punMsgType == (k_ESOMsg_CacheSubscribed | ProtobufMask))
+            InventorySync::TraceLoadout("retrieve", pubDest, *pcubMsgSize);
         if (m_server && GetConfig().m_networkingSocketsProbe
             && (GetConfig().m_networkingSocketsProbeSingleClose || GetConfig().m_networkingSocketsProbeSync)
             && *punMsgType == (k_ESOMsg_CacheSubscribed | ProtobufMask))

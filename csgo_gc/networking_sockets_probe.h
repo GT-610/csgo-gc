@@ -85,6 +85,11 @@ private:
     };
 
     static void OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t *info);
+    enum class Admission { Available, NoTicket, Provisional, Bound };
+    Admission IncomingSlot() const;
+    bool ReplaceProvisional(uint64_t peer);
+    uint64_t TraceNumber(HSteamNetConnection handle);
+    void TraceSocket(const char *stage, HSteamNetConnection handle, int result = 0);
     void HandleConnectionStatusChanged(const StatusChange &change);
     void ProcessCommands();
     void ProcessStatusChanges();
@@ -113,6 +118,9 @@ private:
     HSteamListenSocket m_listenSocket{};
     HSteamNetConnection m_clientConnection{};
     uint64_t m_clientPeer{};
+    // Worker-only, bounded even when the SDK never reports a final None event.
+    std::array<HSteamNetConnection, 32> m_traceHandles{};
+    uint64_t m_traceSequence{};
     std::unordered_map<uint64_t, HSteamNetConnection> m_serverConnections;
     std::unordered_map<HSteamNetConnection, uint64_t> m_serverPeers;
     std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_lastPingByPeer;

@@ -368,6 +368,7 @@ void NetworkingSocketsProbe::DialClient(uint64_t steamId)
     }
     m_serverConnections[steamId] = connection;
     m_serverPeers[connection] = steamId;
+    TraceSocket("dial", connection);
     Log("server initiated P2P connection", steamId, connection);
 }
 
@@ -422,6 +423,51 @@ void NetworkingSocketsProbe::ProcessStatusChanges()
     }
 }
 
+NetworkingSocketsProbe::Admission NetworkingSocketsProbe::IncomingSlot() const
+{
+    if (!m_allowIncoming) return Admission::NoTicket;
+    if (!m_clientConnection) return Admission::Available;
+    return m_bound ? Admission::Bound : Admission::Provisional;
+}
+
+bool NetworkingSocketsProbe::ReplaceProvisional(uint64_t peer)
+{
+    if (!m_sync || IncomingSlot() != Admission::Provisional || m_clientPeer != peer) return false;
+    // A redial can arrive while an unbound connection from the same game server
+    // is still waiting for a route after its dialer timed out. That provisional
+    // connection has never been authenticated or used for inventory. Retire it
+    // so it cannot block the fresh redial; never replace a bound session here.
+    TraceSocket("replace_provisional", m_clientConnection, 0);
+    m_sockets->CloseConnection(m_clientConnection, 0, "superseded by fresh redial", false);
+    m_clientConnection = 0;
+    m_clientPeer = 0;
+    m_bound = false;
+    m_active.store(false, std::memory_order_release);
+    return true;
+}
+
+uint64_t NetworkingSocketsProbe::TraceNumber(HSteamNetConnection handle)
+{
+    if (!handle) return 0;
+    for (uint64_t i = 0; i < m_traceHandles.size() && i < m_traceSequence; ++i)
+    {
+        const auto number = m_traceSequence - i;
+        if (m_traceHandles[(number - 1) % m_traceHandles.size()] == handle) return number;
+    }
+    m_traceHandles[m_traceSequence % m_traceHandles.size()] = handle;
+    return ++m_traceSequence;
+}
+
+void NetworkingSocketsProbe::TraceSocket(const char *stage, HSteamNetConnection handle, int result)
+{
+    if (!m_sync || !GetConfig().m_networkingSyncTrace) return;
+    const auto number = TraceNumber(handle);
+    const auto slot = TraceNumber(m_clientConnection);
+    Platform::Print("SyncSocket: stage=%s us=%lld socket=%llu slot=%llu result=%d\n", stage,
+        ProbeTimestamp(ProbeClock::now()), static_cast<unsigned long long>(number),
+        static_cast<unsigned long long>(slot), result);
+}
+
 void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &change)
 {
     const auto dispatchedAt = ProbeClock::now();
@@ -432,11 +478,15 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
 
     if (m_sync && GetConfig().m_networkingSyncTrace)
     {
+        TraceSocket("event", info->m_hConn, static_cast<int>(state));
         InventorySync::TraceTransport(change.viaWorkerPump ? "worker_event" : "external_event",
             static_cast<int>(state), change.callbackAt, dispatchedAt);
         if (state == k_ESteamNetworkingConnectionState_ClosedByPeer
             || state == k_ESteamNetworkingConnectionState_ProblemDetectedLocally)
+        {
+            TraceSocket("end", info->m_hConn, info->m_info.m_eEndReason);
             InventorySync::TraceTransport("closed", info->m_info.m_eEndReason, dispatchedAt, dispatchedAt);
+        }
     }
 
     if (m_singleClose)
@@ -459,6 +509,7 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
         const uint64_t expectedPeer = s_expectedClientPeer.load(std::memory_order_acquire);
         if (!info->m_info.m_identityRemote.GetSteamID().BGameServerAccount())
         {
+            TraceSocket("reject_identity", info->m_hConn);
             Log("rejected P2P dialer that is not a game-server identity", peerId, info->m_hConn);
             m_sockets->CloseConnection(info->m_hConn, 0, "unexpected GC probe peer", false);
             return;
@@ -467,10 +518,28 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
         {
             // No Messages bootstrap. Let the peer present a current game ticket,
             // but never release inventory merely because Steam accepted a socket.
-            if (!m_allowIncoming || m_clientConnection)
-                m_sockets->CloseConnection(info->m_hConn, 0, "no available game join", false);
-            else
+            const auto admission = IncomingSlot();
+            if (admission == Admission::Available)
+            {
                 AcceptIncoming(info->m_hConn, peerId, change.callbackAt);
+                return;
+            }
+            if (ReplaceProvisional(peerId))
+            {
+                AcceptIncoming(info->m_hConn, peerId, change.callbackAt);
+                return;
+            }
+            if (GetConfig().m_networkingSyncTrace)
+            {
+                SteamNetConnectionInfo_t current{};
+                const int live = m_clientConnection && m_sockets->GetConnectionInfo(m_clientConnection, &current)
+                    ? static_cast<int>(current.m_eState) : -1;
+                TraceSocket("slot_state", info->m_hConn, live);
+                TraceSocket(admission == Admission::NoTicket ? "reject_no_ticket" :
+                    admission == Admission::Bound ? "reject_bound" : "reject_provisional",
+                    info->m_hConn, int(m_clientConnection && m_clientPeer == peerId));
+            }
+            m_sockets->CloseConnection(info->m_hConn, 0, "no available game join", false);
             return;
         }
         if (!expectedPeer)
@@ -589,6 +658,7 @@ void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint
     const auto acceptAt = ProbeClock::now();
     const EResult accepted = m_sockets->AcceptConnection(connection);
     if (m_sync) InventorySync::TraceTransport("accept", static_cast<int>(accepted), acceptAt);
+    TraceSocket("accept", connection, static_cast<int>(accepted));
     if (logAccept)
     {
         const auto acceptDone = ProbeClock::now();
@@ -745,12 +815,14 @@ void NetworkingSocketsProbe::AllowIncoming(bool allow)
 void NetworkingSocketsProbe::BindClient(uint64_t peer)
 {
     m_bound = IsActive() && peer == m_clientPeer;
+    TraceSocket("bind", m_clientConnection, m_bound);
     InventorySync::TraceTransport("bind", m_bound);
     if (m_bound) Log("bound Sockets session to game ticket", peer, m_clientConnection);
 }
 
 void NetworkingSocketsProbe::CloseClient()
 {
+    if (m_clientConnection) TraceSocket("release", m_clientConnection, m_bound);
     if (m_clientConnection) m_sockets->CloseConnection(m_clientConnection, 0, "game ticket unavailable", false);
     m_clientConnection = 0;
     m_clientPeer = 0;
