@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "networking_client.h"
 #include "gc_client.h"
+#include "inventory_sync_trace.h"
 
 namespace
 {
@@ -234,6 +235,7 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
             return true;
         }
         m_cacheRevision = status.revision;
+        InventorySync::Trace("ack", m_cacheRevision);
         if (m_socketsProbe.SyncEnabled() || m_socketsProbe.SingleCloseEnabled())
         {
             Platform::Print("NetworkingClient: received %s ACK (transport generation %llu, cache instance %llu, cache generation %llu, revision %llu)\n",
@@ -330,6 +332,7 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
             m_inFlight.assign(bytes, bytes + message.Size());
         }
     }
+    InventorySync::Trace("send", m_cacheRevision + 1, m_inFlight.size());
     const auto result = send(m_inFlight.data(), static_cast<uint32_t>(m_inFlight.size()));
     if (m_socketsProbe.SyncEnabled())
         Platform::Print("NetworkingClient: Sockets batch generation=%llu revision=%llu bytes=%u paused=%d result=%d\n",
@@ -365,6 +368,7 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
         RequestResync("pending sync exceeded its limits");
         return;
     }
+    if (isSOCache) InventorySync::Trace("enqueue", 0, event.buffer.size(), message.TypeUnmasked());
     m_pending.push(event.buffer);
     m_pendingBytes += event.buffer.size();
     Pump(now);

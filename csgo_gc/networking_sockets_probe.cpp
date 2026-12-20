@@ -303,7 +303,7 @@ void NetworkingSocketsProbe::ProcessCommands()
             if (it == m_serverConnections.end() || it->second != command.handle) continue;
             if (command.type == CommandType::Interrupt)
             {
-                ClosePeer(command.steamId, "issue192 interrupted before snapshot validation");
+                ClosePeer(command.steamId, "issue192 controlled inventory interruption");
                 Retry(command.steamId);
                 continue;
             }

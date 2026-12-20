@@ -138,6 +138,139 @@ static bool SocketsModeNeverFallsBackToMessages()
 // actual host -> worker command queue without opening a Steam connection.
 struct SocketRecovery
 {
+    static bool DeltaFaults()
+    {
+        using Fault = NetworkingServer::DeltaFault;
+        for (auto fault : { Fault::BeforeValidation, Fault::DropAck, Fault::BeforeAck })
+            if (!ExerciseDeltas(fault)) return false;
+        return true;
+    }
+
+    static bool ExerciseDeltas(NetworkingServer::DeltaFault fault)
+    {
+        using Fault = NetworkingServer::DeltaFault;
+        using Probe = NetworkingSocketsProbe;
+        using Type = Probe::EventType;
+        using namespace std::chrono_literals;
+        TestSteamNetworkingMessages unused;
+        NetworkingServer server{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        ServerGC gc;
+        server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+        server.m_deltaFault = fault;
+        server.m_deltaFaultCount = 24;
+        auto &probe = server.m_socketsProbe;
+        const auto id = server.CacheSyncId(ClientId);
+        const auto epoch = server.m_clients.at(ClientId).authEpoch;
+        HSteamNetConnection handle = 1;
+        auto clear = [&] { probe.m_commands.clear(); probe.m_commandBytes = 0; };
+        auto connect = [&]
+        {
+            clear();
+            probe.m_events.push_back({ Type::Connected, ClientId, epoch, handle });
+            server.DrainSockets(gc);
+            return !probe.m_commands.empty() && ConnectId(probe.m_commands.front().payload) == id;
+        };
+        auto status = [&](uint64_t revision)
+        {
+            if (probe.m_commands.empty()) return false;
+            const auto &cmd = probe.m_commands.back();
+            GCMessageRead read{ 0, cmd.payload.data(), static_cast<uint32_t>(cmd.payload.size()) };
+            InventorySync::Status ack;
+            return cmd.type == Probe::CommandType::Send && cmd.handle == handle
+                && InventorySync::ReadStatus(read, ack) && ack.id == id && ack.revision == revision;
+        };
+        std::vector<std::vector<uint8_t>> delivered;
+        auto receive = [&](const std::vector<uint8_t> &payload, HSteamNetConnection socket)
+        {
+            clear();
+            const auto events = CollectServerEvents(gc, [&]
+            {
+                probe.m_events.push_back({ Type::Payload, ClientId, epoch, socket, payload });
+                server.DrainSockets(gc);
+            });
+            if (!events) return false;
+            for (const auto &event : *events)
+            {
+                if (event.type == static_cast<int>(HostEvent::InventorySyncRejected)) return false;
+                if (event.type == static_cast<int>(HostEvent::ValidatedNetMessage))
+                    server.DeliverValidatedEvent(event, [&](uint32_t, std::vector<uint8_t> &&bytes)
+                        { delivered.push_back(std::move(bytes)); });
+            }
+            return server.CacheSyncId(ClientId) == id;
+        };
+        if (!connect()) return false;
+        InventorySync::Batch batch{ id, 0, 1, true, { BuildServerSocacheMessage(ClientId) } };
+        if (!receive(Bytes(InventorySync::BuildBatch(batch)), handle) || !status(1) || delivered.size() != 1)
+            return false;
+        // The last delta is a healthy follow-up: even a long fault run must stop.
+        for (uint64_t rev = 2; rev <= server.m_deltaFaultCount + 2; ++rev)
+        {
+            batch = { id, rev - 1, rev, false, { Delta(rev) } };
+            const auto raw = Bytes(InventorySync::BuildBatch(batch));
+            if (!receive(raw, handle)) return false;
+            if (rev < server.m_deltaFaultCount + 2)
+            {
+                const auto retained = fault == Fault::BeforeValidation ? rev - 1 : rev;
+                if (server.CacheRevision(ClientId) != retained || delivered.size() != retained) return false;
+                if (fault == Fault::DropAck)
+                {
+                    server.Update(std::chrono::steady_clock::now() + 1s);
+                    if (!probe.m_commands.empty()) return false;
+                }
+                else
+                {
+                    if (probe.m_commands.size() != 1 || probe.m_commands.front().type != Probe::CommandType::Interrupt
+                        || probe.m_commands.front().handle != handle) return false;
+                    ++handle;
+                    if (!connect() || probe.m_commands.size() != 2 || !status(retained)) return false;
+                    if (!receive(raw, handle - 1) || !probe.m_commands.empty() || delivered.size() != retained)
+                        return false; // late payload from the interrupted handle
+                }
+                if (!receive(raw, handle)) return false;
+            }
+            if (probe.m_commands.size() != 1 || !status(rev) || delivered.size() != rev
+                || delivered.back() != batch.messages.front() || server.CacheRevision(ClientId) != rev
+                || server.m_clients.at(ClientId).transportRecoveryPending) return false;
+        }
+        return !unused.receiveCalls && unused.sentPayloads.empty();
+    }
+
+    static bool LateDeltaStatus()
+    {
+        TestSteamNetworkingMessages unused;
+        NetworkingClient client{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        const InventorySync::SyncId id{ 42, 1 };
+        client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+        client.ApplyTicketChanges();
+        client.m_tickets.at(1).steamId = ServerId;
+        client.m_serverSteamId = ServerId;
+        client.m_cacheSyncId = id;
+        const auto now = std::chrono::steady_clock::now();
+        auto status = [&](uint64_t revision)
+        {
+            auto raw = InventorySync::BuildStatus({ id, revision, true });
+            GCMessageRead read{ 0, raw.Data(), raw.Size() };
+            return client.HandleMessage(nullptr, ServerId, read, now) && !client.m_resync;
+        };
+        // Hold the socket unbound: the next queued delta must wait for rebind.
+        const auto snapshot = Bytes(InventorySync::BuildBatch({ id, 0, 1, true, { BuildServerSocacheMessage(ClientId) } }));
+        const auto delta = Bytes(InventorySync::BuildBatch({ id, 1, 2, false, { Delta(2) } }));
+        client.m_inFlight = snapshot;
+        if (!status(1)) return false;
+        client.m_inFlight = delta;
+        client.m_retryPending = true;
+        client.SendHostEvent({ static_cast<int>(HostEvent::NetMessage), ServerId, Delta(3) }, now);
+        if (!status(1) || client.m_cacheRevision != 1 || client.m_inFlight != delta || !client.m_retryPending
+            || client.m_lastCommittedSocketsBatch != snapshot || client.m_pending.size() != 1) return false;
+        if (!status(2) || !status(1) || !status(2) || client.m_cacheRevision != 2 || !client.m_inFlight.empty()
+            || client.m_retryPending || client.m_lastCommittedSocketsBatch != delta || client.m_pending.size() != 1)
+            return false;
+        client.ClearAuthTicket(1);
+        client.ApplyTicketChanges();
+        return client.m_pending.empty() && !client.m_pendingBytes && client.m_lastCommittedSocketsBatch.empty()
+            && !client.m_cacheRevision && !client.m_serverSteamId && unused.sentPayloads.empty();
+    }
+
     static bool Run()
     {
         using Probe = NetworkingSocketsProbe;

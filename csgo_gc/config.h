@@ -50,6 +50,9 @@ public:
     bool m_networkingSocketsProbe{ false };
     bool m_networkingSocketsProbeSync{}; // Both peers must opt in. No Messages fallback.
     bool m_networkingSocketsProbeDropFirstSnapshot{}; // Server fault injection before validation.
+    std::string m_networkingSocketsProbeDeltaFault; // Server only: before_validation, drop_ack, before_ack.
+    uint32_t m_networkingSocketsProbeDeltaFaultCount{ 1 };
+    bool m_networkingSyncTrace{}; // Local timings for either versioned transport.
     uint32_t m_networkingSocketsProbePauseCallbacksMs{};
     bool m_networkingSocketsProbeSingleClose{};
     uint32_t m_networkingSocketsProbeRedialDelayMs{ 2000 }; // Server-side; only used by single-close.

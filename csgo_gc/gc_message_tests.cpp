@@ -6204,6 +6204,8 @@ int main(int argc, char **argv)
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
         { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
+        { "SocketsDeltaFaultsPreserveCommitOrder", SyncTests::SocketRecovery::DeltaFaults },
+        { "SocketsLateDeltaStatusDoesNotReleasePendingWork", SyncTests::SocketRecovery::LateDeltaStatus },
         { "WorkerRoutesSnapshotWithoutHostPump", SyncTests::WorkerRoutesSnapshotWithoutHostPump },
         { "MalformedMessageLengthsAreRejected", MalformedMessageLengthsAreRejected },
         { "ProtobufHeaderAcceptsOptionalRoutingFields", ProtobufHeaderAcceptsOptionalRoutingFields },

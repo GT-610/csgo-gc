@@ -14,6 +14,7 @@
 #include "appid.h"
 #include "gc_client.h"
 #include "gc_server.h"
+#include "inventory_sync_trace.h"
 #include "local_user_stats.h"
 #include "mm_probe.h"
 #include "watch_passthrough.h"
@@ -924,6 +925,8 @@ public:
             return k_EGCResultNoMessage;
         }
 
+        if (m_server && (*punMsgType & ProtobufMask) && InventorySync::IsSOCacheMessage(*punMsgType & ~ProtobufMask))
+            InventorySync::Trace("retrieve", 0, *pcubMsgSize, *punMsgType & ~ProtobufMask);
         if (m_server && GetConfig().m_networkingSocketsProbe
             && (GetConfig().m_networkingSocketsProbeSingleClose || GetConfig().m_networkingSocketsProbeSync)
             && *punMsgType == (k_ESOMsg_CacheSubscribed | ProtobufMask))

@@ -56,6 +56,7 @@ private:
     friend struct SyncTests::SocketRecovery;
     enum class Protocol { Unknown, Legacy, Versioned };
     enum class StatusKind { BatchAck, Scheduled };
+    enum class DeltaFault { None, BeforeValidation, DropAck, BeforeAck };
     struct ClientSession
     {
         std::vector<uint8_t> ticket;
@@ -79,12 +80,17 @@ private:
         bool cacheReady{};
         bool transportRecoveryPending{};
         bool legacySnapshotReceived{};
+        uint32_t injectedDeltaFaults{};
 
         NetRetry::OrdinaryQueue ordinary;
     };
 
     EResult SendControl(uint64_t steamId, const ClientSession &session, const GCMessageWrite &message);
     bool m_droppedSnapshot{};
+    DeltaFault m_deltaFault{};
+    uint32_t m_deltaFaultCount{};
+    void InterruptSocket(uint64_t steamId, ClientSession &session);
+    bool InjectDeltaFault(uint64_t steamId, ClientSession &session, uint64_t revision, bool beforeValidation);
     void InvalidateCache(uint64_t steamId, ClientSession &session, const char *reason);
     EResult SendToUser(Op op, uint64_t steamId, const void *data, uint32_t size, int flags);
     void CloseSession(uint64_t steamId);

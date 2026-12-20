@@ -40,6 +40,10 @@ GCConfig::GCConfig()
     m_networkingSocketsProbe = config.GetNumber("networking_sockets_probe", m_networkingSocketsProbe);
     m_networkingSocketsProbeSync = config.GetNumber("networking_sockets_probe_sync", false);
     m_networkingSocketsProbeDropFirstSnapshot = config.GetNumber("networking_sockets_probe_drop_first_snapshot", false);
+    m_networkingSocketsProbeDeltaFault = config.GetString("networking_sockets_probe_delta_fault");
+    m_networkingSocketsProbeDeltaFaultCount = config.GetNumber(
+        "networking_sockets_probe_delta_fault_count", m_networkingSocketsProbeDeltaFaultCount);
+    m_networkingSyncTrace = config.GetNumber("networking_sync_trace", false);
     m_networkingSocketsProbePauseCallbacksMs = config.GetNumber(
         "networking_sockets_probe_pause_callbacks_ms", m_networkingSocketsProbePauseCallbacksMs);
     m_networkingSocketsProbeSingleClose = config.GetNumber(

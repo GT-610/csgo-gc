@@ -1,7 +1,7 @@
 #include "stdafx.h"
 #include "networking_server.h"
 #include "gc_shared.h"
-#include "config.h"
+#include "inventory_sync_trace.h"
 #include <utility>
 
 constexpr std::chrono::seconds StatusIdleDelay{ 60 };
@@ -38,6 +38,14 @@ NetworkingServer::NetworkingServer(ISteamNetworkingMessages *networkingMessages,
     , m_sessionFailed{ this, &NetworkingServer::OnSessionFailed }
 {
     m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs, singleClose, redialDelayMs, sync);
+    if (m_socketsProbe.SyncEnabled())
+    {
+        const auto &fault = GetConfig().m_networkingSocketsProbeDeltaFault;
+        if (fault == "before_validation") m_deltaFault = DeltaFault::BeforeValidation;
+        else if (fault == "drop_ack") m_deltaFault = DeltaFault::DropAck;
+        else if (fault == "before_ack") m_deltaFault = DeltaFault::BeforeAck;
+        m_deltaFaultCount = std::min(GetConfig().m_networkingSocketsProbeDeltaFaultCount, 32u);
+    }
 }
 
 uint64_t NetworkingServer::TransportGeneration(uint64_t steamId) const
@@ -126,15 +134,38 @@ void NetworkingServer::DrainSockets(SharedGC &gc)
                 m_droppedSnapshot = true;
                 Platform::Print("NetworkingServer: dropping first Sockets snapshot before validation handle=%u generation=%llu revision=%llu\n",
                     event.handle, session.cacheSyncId.generation, session.cacheRevision);
-                m_socketsProbe.Interrupt(event.peer, event.handle);
-                session.socket = 0;
-                session.transportGeneration = ++m_nextTransportGeneration;
+                InterruptSocket(event.peer, session);
                 continue;
             }
         }
         if (HandleIncomingMessage(event.peer, event.payload.data(), size))
             gc.PostToGC(GCEvent::NetMessage, event.peer, event.payload.data(), size, session.cacheSyncId.generation);
     }
+}
+
+void NetworkingServer::InterruptSocket(uint64_t steamId, ClientSession &session)
+{
+    m_socketsProbe.Interrupt(steamId, session.socket);
+    session.socket = 0;
+    session.transportGeneration = ++m_nextTransportGeneration;
+}
+
+bool NetworkingServer::InjectDeltaFault(uint64_t steamId, ClientSession &session,
+    uint64_t revision, bool beforeValidation)
+{
+    // Fault consecutive deltas once each, never their retries or a duplicate ACK.
+    if (m_deltaFault == DeltaFault::None || beforeValidation != (m_deltaFault == DeltaFault::BeforeValidation)
+        || !session.socket || session.injectedDeltaFaults >= m_deltaFaultCount
+        || revision != 2u + session.injectedDeltaFaults) return false;
+    ++session.injectedDeltaFaults;
+    Platform::Print("NetworkingServer: Sockets delta fault=%s revision=%llu\n",
+        beforeValidation ? "before_validation" : m_deltaFault == DeltaFault::DropAck ? "drop_ack" : "before_ack",
+        static_cast<unsigned long long>(revision));
+    if (m_deltaFault == DeltaFault::DropAck)
+        session.nextStatus = std::chrono::steady_clock::now() + StatusIdleDelay;
+    else
+        InterruptSocket(steamId, session);
+    return true;
 }
 
 bool NetworkingServer::ReceiveMessage(SteamNetworkingMessage_t *&message)
@@ -188,6 +219,7 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
             || session.protocol == Protocol::Legacy) return false;
         if (session.cacheReady && batch.revision <= session.cacheRevision)
         {
+            InventorySync::Trace("duplicate", batch.revision, size);
             // A replay over the new Sockets connection shows the peer can send
             // inventory again. Messages keeps its own recovery state here.
             if (m_socketsProbe.SyncEnabled()) session.transportRecoveryPending = false;
@@ -203,6 +235,8 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
             session.deferProbe = true;
             return false;
         }
+        InventorySync::Trace("receive", batch.revision, size);
+        if (!batch.full && InjectDeltaFault(steamId, session, batch.revision, true)) return false;
         // A batch for the current baseline shows that the peer can send again.
         // Do not probe while the worker validates it; SendStatus restores the
         // recovery state if the committed ACK cannot be queued.
@@ -475,6 +509,7 @@ void NetworkingServer::ClientConnected(uint64_t steamId, const void *ticket, uin
     InvalidateCache(steamId, session, "auth session started");
     session.authEpoch = session.transportGeneration;
     session.socket = 0;
+    session.injectedDeltaFaults = 0;
     m_socketsProbe.ConnectToClient(steamId, session.authEpoch);
 }
 
@@ -546,9 +581,11 @@ bool NetworkingServer::DeliverValidatedEvent(const EventData &event,
         session.protocol = Protocol::Versioned;
         session.cacheReady = true;
         session.cacheRevision = batch.revision;
+        InventorySync::Trace("commit", batch.revision, event.buffer.size());
         if (batch.full)
             Platform::Print("NetworkingServer: queued versioned SOCache from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
                 event.id, session.transportGeneration, session.cacheSyncId.generation, session.cacheRevision);
+        else if (InjectDeltaFault(event.id, session, batch.revision, false)) return true;
         SendStatus(event.id, session, StatusKind::BatchAck);
         return true;
     }
