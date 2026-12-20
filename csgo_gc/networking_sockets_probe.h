@@ -89,6 +89,8 @@ private:
     void ProcessCommands();
     void ProcessStatusChanges();
     void ProcessSingleClose(std::chrono::steady_clock::time_point now);
+    void MaybePauseCallbacks(bool boundClose);
+    int DialOptions(unsigned failures, SteamNetworkingConfigValue_t (&options)[2]) const;
     void DialClient(uint64_t steamId);
     void AcceptIncoming(HSteamNetConnection connection, uint64_t peer,
         std::chrono::steady_clock::time_point callbackAt);
@@ -106,6 +108,8 @@ private:
     ISteamNetworkingUtils *m_utils{};
     const Role m_role;
     uint32_t m_pauseCallbacksMs{};
+    bool m_pauseOnClose{};
+    uint32_t m_redialTimeoutMs{};
     HSteamListenSocket m_listenSocket{};
     HSteamNetConnection m_clientConnection{};
     uint64_t m_clientPeer{};

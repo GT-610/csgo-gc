@@ -55,8 +55,10 @@ public:
     uint32_t m_networkingSocketsProbeDeltaFaultCount{ 1 };
     bool m_networkingSyncTrace{}; // Local timings for either versioned transport.
     uint32_t m_networkingSocketsProbePauseCallbacksMs{};
+    bool m_networkingSocketsProbePauseOnClose{}; // Move the one-shot client pause to a bound socket loss.
     bool m_networkingSocketsProbeSingleClose{};
-    uint32_t m_networkingSocketsProbeRedialDelayMs{ 2000 }; // Server-side; only used by single-close.
+    uint32_t m_networkingSocketsProbeRedialDelayMs{ 2000 }; // Server: first sync retry or single-close.
+    uint32_t m_networkingSocketsProbeRedialTimeoutMs{}; // Server: first sync retry only; 0 keeps SDK defaults.
 
     // Optional Watch page passthrough to the Valve GC on AppID 730.
     // The local ClientGC uses the bundled tournament archive by default.

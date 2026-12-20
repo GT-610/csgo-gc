@@ -138,6 +138,34 @@ static bool SocketsModeNeverFallsBackToMessages()
 // actual host -> worker command queue without opening a Steam connection.
 struct SocketRecovery
 {
+    static bool RedialControls()
+    {
+        using Probe = NetworkingSocketsProbe;
+        Probe server{ Probe::Role::Server };
+        server.Configure(nullptr, nullptr, true, 0, false, 2000, true);
+        SteamNetworkingConfigValue_t options[2]{};
+        if (server.DialOptions(1, options) != 1) return false;
+        server.m_redialTimeoutMs = 20000;
+        if (server.DialOptions(0, options) != 1 || server.DialOptions(2, options) != 1
+            || server.DialOptions(1, options) != 2
+            || options[0].m_eValue != k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged
+            || !options[0].m_val.m_ptr || options[1].m_eValue != k_ESteamNetworkingConfig_TimeoutInitial
+            || options[1].m_val.m_int32 != 20000) return false;
+        server.Configure(nullptr, nullptr, true, 0, false, 2000, false);
+        if (server.DialOptions(1, options) != 1) return false;
+
+        Probe client{ Probe::Role::Client };
+        client.Configure(nullptr, nullptr, true, 5000, false, 2000, true);
+        client.m_pauseOnClose = true;
+        client.MaybePauseCallbacks(false);
+        const bool initial = client.m_pauseStarted;
+        client.MaybePauseCallbacks(true);
+        const auto deadline = Probe::s_pauseUntilTicks.exchange(0);
+        client.MaybePauseCallbacks(true);
+        const auto rearmed = Probe::s_pauseUntilTicks.exchange(0);
+        return !initial && deadline != 0 && !rearmed;
+    }
+
     static bool PackQueuedDeltas()
     {
         TestSteamNetworkingMessages unused;

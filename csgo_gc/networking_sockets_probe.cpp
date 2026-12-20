@@ -70,6 +70,9 @@ void NetworkingSocketsProbe::Configure(ISteamNetworkingSockets *sockets,
     m_singleClose = enabled && singleClose;
     m_singleRedialDelay = std::chrono::milliseconds{ std::min(redialDelayMs, 30000u) };
     m_pauseCallbacksMs = std::min(pauseCallbacksMs, 120000u);
+    m_pauseOnClose = m_sync && m_role == Role::Client && GetConfig().m_networkingSocketsProbePauseOnClose;
+    if (m_sync && m_role == Role::Server)
+        m_redialTimeoutMs = std::min(GetConfig().m_networkingSocketsProbeRedialTimeoutMs, 30000u);
 }
 
 bool NetworkingSocketsProbe::Start()
@@ -164,6 +167,7 @@ void NetworkingSocketsProbe::Tick()
     if (m_pauseAnnounced && !paused)
     {
         m_pauseAnnounced = false;
+        InventorySync::TraceTransport("client_host_resume");
         Log("normal SteamAPI_RunCallbacks pause window ended");
     }
 }
@@ -335,15 +339,26 @@ void NetworkingSocketsProbe::ProcessCommands()
     }
 }
 
+int NetworkingSocketsProbe::DialOptions(unsigned failures, SteamNetworkingConfigValue_t (&options)[2]) const
+{
+    options[0].SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged,
+        reinterpret_cast<void *>(&OnConnectionStatusChanged));
+    // Limit the experiment to the first retry, never the original dial, later
+    // exponential retries, an established connection, or a global Steam setting.
+    if (!m_sync || failures != 1 || !m_redialTimeoutMs) return 1;
+    options[1].SetInt32(k_ESteamNetworkingConfig_TimeoutInitial, static_cast<int32_t>(m_redialTimeoutMs));
+    return 2;
+}
+
 void NetworkingSocketsProbe::DialClient(uint64_t steamId)
 {
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(steamId);
-    SteamNetworkingConfigValue_t option{};
-    option.SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged,
-        reinterpret_cast<void *>(&OnConnectionStatusChanged));
+    SteamNetworkingConfigValue_t options[2]{};
+    const int count = DialOptions(m_sync ? m_dials.at(steamId).failures : 0, options);
+    if (count == 2) InventorySync::TraceTransport("dial_timeout_ms", static_cast<int>(m_redialTimeoutMs));
     const auto dialAt = ProbeClock::now();
-    const HSteamNetConnection connection = m_sockets->ConnectP2P(identity, VirtualPort, 1, &option);
+    const HSteamNetConnection connection = m_sockets->ConnectP2P(identity, VirtualPort, count, options);
     if (m_sync) InventorySync::TraceTransport("dial", connection != k_HSteamNetConnection_Invalid, dialAt);
     if (connection == k_HSteamNetConnection_Invalid)
     {
@@ -516,6 +531,7 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
         Log(info->m_info.m_szEndDebug, peerId, info->m_hConn);
         if (m_role == Role::Client && m_clientConnection == info->m_hConn)
         {
+            if (m_bound && m_pauseOnClose) MaybePauseCallbacks(true);
             m_bound = false;
             m_clientConnection = 0;
             m_clientPeer = 0;
@@ -551,19 +567,21 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
     }
 }
 
+void NetworkingSocketsProbe::MaybePauseCallbacks(bool boundClose)
+{
+    if (!m_pauseCallbacksMs || m_pauseOnClose != boundClose || (m_sync && m_pauseStarted)) return;
+    const int64_t until = SteadyClockNanoseconds() + static_cast<int64_t>(m_pauseCallbacksMs) * 1000000;
+    s_pauseUntilTicks.store(until, std::memory_order_release);
+    m_pauseAnnounced = true;
+    m_pauseStarted = true;
+    InventorySync::TraceTransport("client_host_pause", static_cast<int>(m_pauseCallbacksMs));
+    Log("pausing normal SteamAPI_RunCallbacks while the GC worker services Sockets");
+}
+
 void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint64_t peer,
     ProbeClock::time_point callbackAt)
 {
-    if (m_pauseCallbacksMs && (!m_sync || !m_pauseStarted))
-    {
-        const int64_t until = SteadyClockNanoseconds()
-            + static_cast<int64_t>(m_pauseCallbacksMs) * 1000000;
-        s_pauseUntilTicks.store(until, std::memory_order_release);
-        m_pauseAnnounced = true;
-        m_pauseStarted = true;
-        Log("pausing normal SteamAPI_RunCallbacks while the GC worker services Sockets",
-            peer, connection);
-    }
+    MaybePauseCallbacks(false);
 
     const bool logAccept = m_singleClose;
     SteamNetConnectionInfo_t before{};

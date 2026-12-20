@@ -47,10 +47,13 @@ GCConfig::GCConfig()
     m_networkingSyncTrace = config.GetNumber("networking_sync_trace", false);
     m_networkingSocketsProbePauseCallbacksMs = config.GetNumber(
         "networking_sockets_probe_pause_callbacks_ms", m_networkingSocketsProbePauseCallbacksMs);
+    m_networkingSocketsProbePauseOnClose = config.GetNumber("networking_sockets_probe_pause_on_close", false);
     m_networkingSocketsProbeSingleClose = config.GetNumber(
         "networking_sockets_probe_single_close", m_networkingSocketsProbeSingleClose);
     m_networkingSocketsProbeRedialDelayMs = config.GetNumber(
         "networking_sockets_probe_redial_delay_ms", m_networkingSocketsProbeRedialDelayMs);
+    m_networkingSocketsProbeRedialTimeoutMs = config.GetNumber(
+        "networking_sockets_probe_redial_timeout_ms", m_networkingSocketsProbeRedialTimeoutMs);
 
     if (const KeyValue *watch = config.GetSubkey("watch_passthrough"))
     {

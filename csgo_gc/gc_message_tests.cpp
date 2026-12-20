@@ -6204,6 +6204,7 @@ int main(int argc, char **argv)
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
         { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
+        { "SocketsRedialControlsOnlyAffectSelectedAttempt", SyncTests::SocketRecovery::RedialControls },
         { "SocketsDeltaFaultsPreserveCommitOrder", SyncTests::SocketRecovery::DeltaFaults },
         { "SocketsPackQueuedDeltasWithinFifoBoundaries", SyncTests::SocketRecovery::PackQueuedDeltas },
         { "SocketsLateDeltaStatusDoesNotReleasePendingWork", SyncTests::SocketRecovery::LateDeltaStatus },
