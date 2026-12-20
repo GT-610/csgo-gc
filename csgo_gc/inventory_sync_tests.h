@@ -138,15 +138,78 @@ static bool SocketsModeNeverFallsBackToMessages()
 // actual host -> worker command queue without opening a Steam connection.
 struct SocketRecovery
 {
+    static bool PackQueuedDeltas()
+    {
+        TestSteamNetworkingMessages unused;
+        NetworkingClient client{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        client.m_serverSteamId = ServerId;
+        client.m_cacheSyncId = { 42, 1 };
+        client.m_waitingSnapshot = true;
+        // Queue on an unbound socket; take each envelope exactly as Pump would.
+        auto queue = [&](const std::vector<uint8_t> &payload)
+        {
+            client.SendHostEvent({ static_cast<int>(HostEvent::NetMessage), ServerId, payload });
+        };
+        auto check = [&](bool full, const std::vector<std::vector<uint8_t>> &expected)
+        {
+            const auto before = client.m_pendingBytes;
+            auto packet = InventorySync::BuildBatch(client.TakePendingBatch(full));
+            GCMessageRead read{ 0, packet.Data(), packet.Size() };
+            InventorySync::Batch batch;
+            size_t bytes = 0;
+            for (const auto &message : expected) bytes += message.size();
+            if (packet.Size() > InventorySync::MaxPacketBytes || !InventorySync::ReadBatch(read, batch)
+                || batch.id != client.m_cacheSyncId || batch.baseRevision != client.m_cacheRevision
+                || batch.full != full || batch.messages != expected || before != client.m_pendingBytes + bytes)
+                return false;
+            client.m_cacheRevision = batch.revision;
+            return true;
+        };
+        const auto full = BuildServerSocacheMessage(ClientId);
+        queue(full);
+        for (unsigned i = 1; i <= 11; ++i) queue(Delta(i));
+        if (client.m_batchDeltas || !check(true, { full }) || !check(false, { Delta(1) })) return false;
+        client.m_batchDeltas = true;
+        const auto music = Bytes(GCMessageWrite{ k_EMsgNetworkMusicKitMVPState });
+        queue(music);
+        queue(Delta(12));
+        if (!check(false, { Delta(2), Delta(3), Delta(4), Delta(5), Delta(6), Delta(7), Delta(8), Delta(9) })
+            || !check(false, { Delta(10), Delta(11) }) || client.m_pending.size() != 2
+            || client.m_pending.front() != music) return false;
+        client.m_pendingBytes -= music.size();
+        client.m_pending.pop();
+        // Exercise the combined byte budget and forward progress on an oversized single SO.
+        CSOEconItem item;
+        item.set_id(13);
+        item.set_custom_name(std::string(16 * 1024, 'x'));
+        CMsgSOSingleObject update;
+        update.mutable_owner_soid()->set_type(SoIdTypeSteamId);
+        update.mutable_owner_soid()->set_id(ClientId);
+        update.set_type_id(SOTypeItem);
+        update.set_version(17);
+        update.set_object_data(item.SerializeAsString());
+        const auto large = Bytes(GCMessageWrite{ k_ESOMsg_Update, update });
+        queue(large);
+        queue(Delta(14));
+        if (!check(false, { Delta(12) }) || !check(false, { large }) || !check(false, { Delta(14) })) return false;
+        client.ClearPending();
+        client.m_waitingSnapshot = true;
+        queue(full);
+        queue(Delta(15));
+        queue(Delta(16));
+        return check(true, { full }) && check(false, { Delta(15), Delta(16) })
+            && client.m_pending.empty() && !client.m_pendingBytes && unused.sentPayloads.empty();
+    }
+
     static bool DeltaFaults()
     {
         using Fault = NetworkingServer::DeltaFault;
         for (auto fault : { Fault::BeforeValidation, Fault::DropAck, Fault::BeforeAck })
-            if (!ExerciseDeltas(fault)) return false;
+            if (!ExerciseDeltas(fault, 1) || !ExerciseDeltas(fault, 2)) return false;
         return true;
     }
 
-    static bool ExerciseDeltas(NetworkingServer::DeltaFault fault)
+    static bool ExerciseDeltas(NetworkingServer::DeltaFault fault, size_t width)
     {
         using Fault = NetworkingServer::DeltaFault;
         using Probe = NetworkingSocketsProbe;
@@ -205,13 +268,15 @@ struct SocketRecovery
         // The last delta is a healthy follow-up: even a long fault run must stop.
         for (uint64_t rev = 2; rev <= server.m_deltaFaultCount + 2; ++rev)
         {
-            batch = { id, rev - 1, rev, false, { Delta(rev) } };
+            batch = { id, rev - 1, rev, false, { Delta(2 * rev) } };
+            if (width == 2) batch.messages.push_back(Delta(2 * rev + 1));
             const auto raw = Bytes(InventorySync::BuildBatch(batch));
             if (!receive(raw, handle)) return false;
             if (rev < server.m_deltaFaultCount + 2)
             {
                 const auto retained = fault == Fault::BeforeValidation ? rev - 1 : rev;
-                if (server.CacheRevision(ClientId) != retained || delivered.size() != retained) return false;
+                const auto retainedCount = 1 + width * (retained - 1);
+                if (server.CacheRevision(ClientId) != retained || delivered.size() != retainedCount) return false;
                 if (fault == Fault::DropAck)
                 {
                     server.Update(std::chrono::steady_clock::now() + 1s);
@@ -223,13 +288,14 @@ struct SocketRecovery
                         || probe.m_commands.front().handle != handle) return false;
                     ++handle;
                     if (!connect() || probe.m_commands.size() != 2 || !status(retained)) return false;
-                    if (!receive(raw, handle - 1) || !probe.m_commands.empty() || delivered.size() != retained)
+                    if (!receive(raw, handle - 1) || !probe.m_commands.empty() || delivered.size() != retainedCount)
                         return false; // late payload from the interrupted handle
                 }
                 if (!receive(raw, handle)) return false;
             }
-            if (probe.m_commands.size() != 1 || !status(rev) || delivered.size() != rev
-                || delivered.back() != batch.messages.front() || server.CacheRevision(ClientId) != rev
+            if (probe.m_commands.size() != 1 || !status(rev) || delivered.size() != 1 + width * (rev - 1)
+                || !std::equal(batch.messages.begin(), batch.messages.end(), delivered.end() - width)
+                || server.CacheRevision(ClientId) != rev
                 || server.m_clients.at(ClientId).transportRecoveryPending) return false;
         }
         return !unused.receiveCalls && unused.sentPayloads.empty();

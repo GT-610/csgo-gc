@@ -50,6 +50,7 @@ private:
     void RequestResync(const char *reason);
     // The server allocates distinct cache generations to concurrent clients.
     uint64_t RetrySeed() const { return m_serverSteamId ^ m_cacheSyncId.generation; }
+    InventorySync::Batch TakePendingBatch(bool full);
     void Pump(std::chrono::steady_clock::time_point now);
     void FlushOrdinary(std::chrono::steady_clock::time_point now);
 
@@ -63,6 +64,7 @@ private:
     uint64_t m_cacheRevision{};
     std::queue<std::vector<uint8_t>> m_pending;
     size_t m_pendingBytes{};
+    bool m_batchDeltas{};
     std::vector<uint8_t> m_inFlight;
     // Sockets can redial without a new login. Keep the last ACKed envelope so
     // the same-cache handshake can prove this retained baseline is reachable;

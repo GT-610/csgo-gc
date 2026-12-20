@@ -6205,6 +6205,7 @@ int main(int argc, char **argv)
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
         { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
         { "SocketsDeltaFaultsPreserveCommitOrder", SyncTests::SocketRecovery::DeltaFaults },
+        { "SocketsPackQueuedDeltasWithinFifoBoundaries", SyncTests::SocketRecovery::PackQueuedDeltas },
         { "SocketsLateDeltaStatusDoesNotReleasePendingWork", SyncTests::SocketRecovery::LateDeltaStatus },
         { "WorkerRoutesSnapshotWithoutHostPump", SyncTests::WorkerRoutesSnapshotWithoutHostPump },
         { "MalformedMessageLengthsAreRejected", MalformedMessageLengthsAreRejected },

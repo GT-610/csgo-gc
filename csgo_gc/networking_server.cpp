@@ -581,7 +581,7 @@ bool NetworkingServer::DeliverValidatedEvent(const EventData &event,
         session.protocol = Protocol::Versioned;
         session.cacheReady = true;
         session.cacheRevision = batch.revision;
-        InventorySync::Trace("commit", batch.revision, event.buffer.size());
+        InventorySync::Trace("commit", batch.revision, event.buffer.size(), 0, batch.messages.size());
         if (batch.full)
             Platform::Print("NetworkingServer: queued versioned SOCache from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
                 event.id, session.transportGeneration, session.cacheSyncId.generation, session.cacheRevision);

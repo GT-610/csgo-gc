@@ -16,6 +16,7 @@ NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages,
     , m_sessionFailed{ this, &NetworkingClient::OnSessionFailed }
 {
     m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs, singleClose, redialDelayMs, sync);
+    m_batchDeltas = m_socketsProbe.SyncEnabled() && GetConfig().m_networkingSocketsProbeBatchDeltas;
 }
 
 void NetworkingClient::ApplyTicketChanges()
@@ -283,6 +284,35 @@ void NetworkingClient::RequestResync(const char *reason)
         m_serverSteamId, m_transportGeneration, m_cacheSyncId.generation, previousRevision, reason);
 }
 
+InventorySync::Batch NetworkingClient::TakePendingBatch(bool full)
+{
+    // Pack only work already waiting behind an ACK. One revision still names
+    // one immutable envelope. Never hold the first SO to wait for more work.
+    constexpr size_t MaxDeltas = 8;
+    constexpr size_t MaxCombinedPayload = 16 * 1024;
+    static_assert(MaxDeltas <= InventorySync::MaxMessages);
+    static_assert(MaxCombinedPayload + MaxDeltas * sizeof(uint32_t) + 128 <= InventorySync::MaxPacketBytes);
+    InventorySync::Batch batch{ m_cacheSyncId, m_cacheRevision, m_cacheRevision + 1, full, {} };
+    size_t bytes = 0;
+    while (!m_pending.empty() && batch.messages.size() < MaxDeltas)
+    {
+        auto &next = m_pending.front();
+        if (!batch.messages.empty())
+        {
+            // A large single update is already checked by SendHostEvent. Send
+            // it alone; a snapshot or a direct music-kit frame is a FIFO barrier.
+            if (!m_batchDeltas || full || bytes + next.size() > MaxCombinedPayload) break;
+            GCMessageRead inner{ 0, next.data(), static_cast<uint32_t>(next.size()) };
+            if (!inner.IsProtobuf() || inner.TypeUnmasked() == k_ESOMsg_CacheSubscribed) break;
+        }
+        bytes += next.size();
+        m_pendingBytes -= next.size();
+        batch.messages.push_back(std::move(next));
+        m_pending.pop();
+    }
+    return batch;
+}
+
 void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId || !m_cacheSyncId.IsValid() || now < m_nextSend) return;
@@ -319,14 +349,7 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
                 m_nextSend = now;
                 continue;
             }
-            InventorySync::Batch batch;
-            batch.id = m_cacheSyncId;
-            batch.baseRevision = m_cacheRevision;
-            batch.revision = m_cacheRevision + 1;
-            batch.full = inner.TypeUnmasked() == k_ESOMsg_CacheSubscribed;
-            m_pendingBytes -= payload.size();
-            batch.messages.push_back(std::move(payload));
-            m_pending.pop();
+            auto batch = TakePendingBatch(inner.TypeUnmasked() == k_ESOMsg_CacheSubscribed);
             auto message = InventorySync::BuildBatch(batch);
             const auto *bytes = static_cast<const uint8_t *>(message.Data());
             m_inFlight.assign(bytes, bytes + message.Size());
@@ -359,7 +382,7 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
         m_waitingSnapshot = false;
     }
     else if (m_waitingSnapshot) return;
-    // Keep a single in-flight message and a bounded FIFO. Every emitted SO retains
+    // Keep a single in-flight envelope and a bounded FIFO. Every emitted SO retains
     // its exact order; ACK loss replays only the envelope, not the game operation.
     if (event.buffer.size() > InventorySync::MaxPacketBytes - 128
         || m_pendingBytes + event.buffer.size() > InventorySync::MaxPendingBytes
