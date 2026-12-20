@@ -2,6 +2,7 @@
 #include "networking_sockets_probe.h"
 #include "platform.h"
 #include "inventory_sync.h"
+#include "inventory_sync_trace.h"
 
 namespace
 {
@@ -119,7 +120,8 @@ void NetworkingSocketsProbe::Tick()
     if (!m_started && !Start()) return;
 
     // Only this thread dispatches the probe's manual callback pump or touches its handles.
-    if (m_singleClose)
+    const bool trace = m_sync && GetConfig().m_networkingSyncTrace;
+    if (m_singleClose || trace)
     {
         const auto pumpAt = ProbeClock::now();
         PrecedingPumpGapUs = m_previousPumpAt == ProbeClock::time_point{}
@@ -129,6 +131,11 @@ void NetworkingSocketsProbe::Tick()
     InProbeWorkerPump = true;
     m_sockets->RunCallbacks();
     InProbeWorkerPump = false;
+    if (trace)
+    {
+        static thread_local InventorySync::PumpTrace worker;
+        worker.Finish("worker_gap", "worker_call", m_previousPumpAt);
+    }
     ProcessStatusChanges();
     ProcessCommands();
     const auto now = std::chrono::steady_clock::now();
@@ -303,6 +310,7 @@ void NetworkingSocketsProbe::ProcessCommands()
             if (it == m_serverConnections.end() || it->second != command.handle) continue;
             if (command.type == CommandType::Interrupt)
             {
+                InventorySync::TraceTransport("interrupt");
                 ClosePeer(command.steamId, "issue192 controlled inventory interruption");
                 Retry(command.steamId);
                 continue;
@@ -334,7 +342,9 @@ void NetworkingSocketsProbe::DialClient(uint64_t steamId)
     SteamNetworkingConfigValue_t option{};
     option.SetPtr(k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged,
         reinterpret_cast<void *>(&OnConnectionStatusChanged));
+    const auto dialAt = ProbeClock::now();
     const HSteamNetConnection connection = m_sockets->ConnectP2P(identity, VirtualPort, 1, &option);
+    if (m_sync) InventorySync::TraceTransport("dial", connection != k_HSteamNetConnection_Invalid, dialAt);
     if (connection == k_HSteamNetConnection_Invalid)
     {
         Log("ConnectP2P failed", steamId);
@@ -404,6 +414,15 @@ void NetworkingSocketsProbe::HandleConnectionStatusChanged(const StatusChange &c
     const auto *info = &change.info;
     const auto state = info->m_info.m_eState;
     const auto peerId = info->m_info.m_identityRemote.GetSteamID64();
+
+    if (m_sync && GetConfig().m_networkingSyncTrace)
+    {
+        InventorySync::TraceTransport(change.viaWorkerPump ? "worker_event" : "external_event",
+            static_cast<int>(state), change.callbackAt, dispatchedAt);
+        if (state == k_ESteamNetworkingConnectionState_ClosedByPeer
+            || state == k_ESteamNetworkingConnectionState_ProblemDetectedLocally)
+            InventorySync::TraceTransport("closed", info->m_info.m_eEndReason, dispatchedAt, dispatchedAt);
+    }
 
     if (m_singleClose)
     {
@@ -549,8 +568,9 @@ void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint
     const bool logAccept = m_singleClose;
     SteamNetConnectionInfo_t before{};
     const bool hadInfo = logAccept && m_sockets->GetConnectionInfo(connection, &before);
-    const auto acceptAt = logAccept ? ProbeClock::now() : ProbeClock::time_point{};
+    const auto acceptAt = ProbeClock::now();
     const EResult accepted = m_sockets->AcceptConnection(connection);
+    if (m_sync) InventorySync::TraceTransport("accept", static_cast<int>(accepted), acceptAt);
     if (logAccept)
     {
         const auto acceptDone = ProbeClock::now();
@@ -682,6 +702,7 @@ void NetworkingSocketsProbe::Retry(uint64_t peer)
     auto delay = dial.failures ? std::chrono::milliseconds{ 2000 << std::min(dial.failures, 4u) } : m_singleRedialDelay;
     ++dial.failures;
     dial.retryAt = ProbeClock::now() + delay;
+    InventorySync::TraceTransport("retry", static_cast<int>(delay.count()));
     Platform::Print("NetworkingSocketsProbe: retry peer=%llu attempt=%u delay_ms=%lld\n",
         peer, dial.failures, static_cast<long long>(delay.count()));
 }
@@ -706,6 +727,7 @@ void NetworkingSocketsProbe::AllowIncoming(bool allow)
 void NetworkingSocketsProbe::BindClient(uint64_t peer)
 {
     m_bound = IsActive() && peer == m_clientPeer;
+    InventorySync::TraceTransport("bind", m_bound);
     if (m_bound) Log("bound Sockets session to game ticket", peer, m_clientConnection);
 }
 

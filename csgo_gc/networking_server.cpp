@@ -324,6 +324,7 @@ void NetworkingServer::SendConnectMessage(uint64_t steamId, ClientSession &sessi
     if (m_socketsProbe.SyncEnabled())
     {
         EResult result = SendControl(steamId, session, message);
+        InventorySync::TraceTransport("connect_queued", static_cast<int>(result));
         if (session.transportRecoveryPending && result == k_EResultOK)
         {
             // Queueing CONNECT does not mean the client bound this socket. Repeat

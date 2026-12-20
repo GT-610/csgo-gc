@@ -2202,7 +2202,14 @@ static void Hk_SteamAPI_RunCallbacks()
         RefreshClientNetworkingMessages();
     }
 
+    const bool traceCallbacks = GetConfig().m_networkingSyncTrace;
+    const auto pumpAt = traceCallbacks ? InventorySync::TraceClock::now() : InventorySync::TraceClock::time_point{};
     Og_SteamAPI_RunCallbacks();
+    if (traceCallbacks)
+    {
+        static thread_local InventorySync::PumpTrace client;
+        client.Finish("client_host_gap", "client_host_call", pumpAt);
+    }
 
     UpdateClientGameEventListeners();
 
@@ -2329,8 +2336,15 @@ static void Hk_SteamGameServer_RunCallbacks()
     // independent of its lifetime and of any calls nested inside the pump.
     static thread_local ServerSteamTrace callbackTrace;
     auto &pump = callbackTrace.Begin(ServerSteamTrace::Op::Callbacks, 0);
+    const bool traceCallbacks = GetConfig().m_networkingSyncTrace;
+    const auto pumpAt = traceCallbacks ? InventorySync::TraceClock::now() : InventorySync::TraceClock::time_point{};
     Og_SteamGameServer_RunCallbacks();
     callbackTrace.Finish(pump, 0);
+    if (traceCallbacks)
+    {
+        static thread_local InventorySync::PumpTrace server;
+        server.Finish("server_host_gap", "server_host_call", pumpAt);
+    }
 
     UpdateServerGameEventListener();
 
