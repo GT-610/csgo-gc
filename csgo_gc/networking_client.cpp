@@ -22,7 +22,10 @@ NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages,
 
 void NetworkingClient::AnnounceSockets(uint32_t transports)
 {
-    if (!m_socketsProbe.UpgradeEnabled() || !m_cacheSyncId.IsValid()) return;
+    // Any build with the probe compiled in can answer, so a player only has to
+    // enable the probe itself. Forced sync has its own path and does not use
+    // this offer.
+    if (!m_socketsProbe.SyncEnabled() || m_socketsProbe.ForcedSync() || !m_cacheSyncId.IsValid()) return;
     if (!(transports & InventorySync::TransportSockets)) return;
     auto ready = InventorySync::BuildSocketsReady(m_cacheSyncId,
         InventorySync::TransportMessages | InventorySync::TransportSockets);
