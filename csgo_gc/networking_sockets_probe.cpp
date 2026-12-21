@@ -14,6 +14,9 @@ constexpr auto PingExpiry = std::chrono::seconds{ 30 };
 constexpr auto SingleCloseDelay = std::chrono::seconds{ 8 };
 constexpr int SingleCloseReason = k_ESteamNetConnectionEnd_AppException_Min + 47;
 using ProbeClock = std::chrono::steady_clock;
+// Serialises ISteamNetworkingSockets::RunCallbacks between the GC worker and
+// the game-facing pump so only one thread dispatches its callbacks at a time.
+std::timed_mutex s_pumpMutex;
 thread_local bool InProbeWorkerPump{};
 thread_local long long PrecedingPumpGapUs{ -1 };
 
@@ -135,9 +138,15 @@ void NetworkingSocketsProbe::Tick()
             ? -1 : ProbeMicroseconds(pumpAt - m_previousPumpAt);
         m_previousPumpAt = pumpAt;
     }
-    InProbeWorkerPump = true;
-    m_sockets->RunCallbacks();
-    InProbeWorkerPump = false;
+    {
+        // Hold the pump only for the dispatch itself. A miss means the host
+        // pass is inside RunCallbacks right now; the next tick is 10 ms away.
+        std::unique_lock pump{ s_pumpMutex, std::defer_lock };
+        if (!pump.try_lock_for(std::chrono::milliseconds{ 100 })) return;
+        InProbeWorkerPump = true;
+        m_sockets->RunCallbacks();
+        InProbeWorkerPump = false;
+    }
     if (trace)
     {
         static thread_local InventorySync::PumpTrace worker;
@@ -200,7 +209,10 @@ void NetworkingSocketsProbe::Stop()
         m_sockets->CloseListenSocket(m_listenSocket);
         m_listenSocket = 0;
     }
-    m_sockets->RunCallbacks();
+    {
+        std::unique_lock pump{ s_pumpMutex, std::defer_lock };
+        if (pump.try_lock_for(std::chrono::milliseconds{ 100 })) m_sockets->RunCallbacks();
+    }
 
     {
         std::lock_guard callbackLock{ s_callbackMutex };
@@ -219,6 +231,24 @@ void NetworkingSocketsProbe::Stop()
 bool NetworkingSocketsProbe::NormalCallbacksPaused() const
 {
     return ShouldPauseNormalCallbacks();
+}
+
+bool NetworkingSocketsProbe::PumpSerialized()
+{
+    return s_instance.load(std::memory_order_acquire) != nullptr;
+}
+
+bool NetworkingSocketsProbe::EnterHostPump()
+{
+    // No probe, no serialisation: the server keeps its stock pump untouched.
+    if (!s_instance.load(std::memory_order_acquire)) return false;
+    if (!s_pumpMutex.try_lock()) return false;
+    return true;
+}
+
+void NetworkingSocketsProbe::LeaveHostPump()
+{
+    s_pumpMutex.unlock();
 }
 
 bool NetworkingSocketsProbe::ShouldPauseNormalCallbacks()

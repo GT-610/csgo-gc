@@ -2189,6 +2189,13 @@ static void StartPanoramaWatch()
 static void Hk_SteamAPI_RunCallbacks()
 {
     if (NetworkingSocketsProbe::ShouldPauseNormalCallbacks()) return;
+    // The GC worker owns the NetworkingSockets pump while the probe runs. Skip
+    // this pass rather than enter the interface from two threads; game-facing
+    // callbacks are only delayed by one frame. With the probe off this is a
+    // no-op and the stock pump is unchanged.
+    const bool serializedPump = NetworkingSocketsProbe::PumpSerialized();
+    NetworkingSocketsProbe::HostPumpLock pumpLock;
+    if (serializedPump && !pumpLock) return;
 
     const auto callbackPassStarted = std::chrono::steady_clock::now();
     std::optional<uint64_t> transactionToAuthorize;
@@ -2335,6 +2342,9 @@ static void Hk_SteamAPI_RunCallbacks()
 
 static void Hk_SteamGameServer_RunCallbacks()
 {
+    const bool serializedPump = NetworkingSocketsProbe::PumpSerialized();
+    NetworkingSocketsProbe::HostPumpLock pumpLock;
+    if (serializedPump && !pumpLock) return;
     // Steam callbacks can release or replace s_serverGC. Keep the outer trace
     // independent of its lifetime and of any calls nested inside the pump.
     static thread_local ServerSteamTrace callbackTrace;

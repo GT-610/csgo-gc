@@ -34,6 +34,29 @@ public:
     bool NormalCallbacksPaused() const;
     static bool ShouldPauseNormalCallbacks();
 
+    // ISteamNetworkingSockets dispatches callbacks from every RunCallbacks
+    // caller, so the GC worker and the game-facing pump must not enter it at
+    // the same time. The worker owns the call; the host pump only takes a pass
+    // when the worker is idle, and skips that pass otherwise. Both are no-ops
+    // while the probe is disabled, so stock behavior is untouched.
+    // True once a probe owns the interface pump, so callers know a failed
+    // EnterHostPump means "worker is inside RunCallbacks", not "probe off".
+    static bool PumpSerialized();
+    static bool EnterHostPump();
+    static void LeaveHostPump();
+    struct HostPumpLock
+    {
+        HostPumpLock() : held{ EnterHostPump() } {}
+        ~HostPumpLock()
+        {
+            if (held) LeaveHostPump();
+        }
+        HostPumpLock(const HostPumpLock &) = delete;
+        HostPumpLock &operator=(const HostPumpLock &) = delete;
+        explicit operator bool() const { return held; }
+        bool held;
+    };
+
     // These queue work for the owning GC worker; they never call Steam on the caller thread.
     void ConnectToClient(uint64_t steamId, uint64_t epoch = 0);
     void DisconnectClient(uint64_t steamId);

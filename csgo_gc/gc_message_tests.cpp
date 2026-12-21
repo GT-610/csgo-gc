@@ -759,6 +759,15 @@ static bool RetryJitterAndIdleCap()
         && NetRetry::IdleProbeDelay(1000) == 600s;
 }
 
+// With no probe running, the host pump guard must be inert: a stock server
+// keeps its original SteamAPI/SteamGameServer callback dispatch untouched.
+static bool HostPumpGuardIsInertWithoutProbe()
+{
+    if (NetworkingSocketsProbe::PumpSerialized()) return false;
+    if (NetworkingSocketsProbe::EnterHostPump()) return false;
+    return true;
+}
+
 static bool TidalBudgetReservesAndLending()
 {
     using namespace std::chrono_literals;
@@ -6245,6 +6254,7 @@ int main(int argc, char **argv)
         { "NetworkingServerBoundsRepeatedSessionFailures", NetworkingServerBoundsRepeatedSessionFailures },
         { "RetryCreditsRequireStableSync", RetryCreditsRequireStableSync },
         { "RetryJitterAndIdleCap", RetryJitterAndIdleCap },
+        { "HostPumpGuardIsInertWithoutProbe", HostPumpGuardIsInertWithoutProbe },
         { "TidalBudgetReservesAndLending", TidalBudgetReservesAndLending },
         { "OrdinaryQueueBoundsPendingWork", OrdinaryQueueBoundsPendingWork },
         { "SilentPeersLeaveRoomForNewLogins", SilentPeersLeaveRoomForNewLogins },
