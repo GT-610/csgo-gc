@@ -842,6 +842,27 @@ struct UpgradeNegotiation
         if (server.HandleIncomingMessage(ClientId, late.Data(), late.Size())) return false;
         return probe.m_commands.empty();
     }
+
+    // Small control frames must jump the inventory payload queue: with one
+    // ordered connection, a queued batch would otherwise delay the reply that
+    // lets the next revision go out.
+    static bool ControlFramesOutrankPayloads()
+    {
+        TestSteamNetworkingMessages wire;
+        NetworkingServer server{ &wire, nullptr, nullptr, true, 0, false, 2000, true };
+        server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+        auto &session = server.m_clients.at(ClientId);
+        session.socket = 7;
+        session.deferProbe = false;
+        session.nextConnect = std::chrono::steady_clock::now() - std::chrono::seconds{ 1 };
+        auto &probe = server.m_socketsProbe;
+        probe.m_commands.clear();
+        server.Update(std::chrono::steady_clock::now());
+        if (probe.m_commands.empty() || !probe.m_commands.back().priority) return false;
+        probe.m_commands.clear();
+        server.SendMessage(ClientId, Ticket, sizeof(Ticket));
+        return !probe.m_commands.empty() && !probe.m_commands.back().priority;
+    }
 };
 
 // The connect extension stays readable in both directions: a v1 peer reports

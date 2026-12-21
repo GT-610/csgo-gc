@@ -340,9 +340,19 @@ void NetworkingSocketsProbe::ProcessCommands()
         m_commandBytes = 0;
     }
 
+    // Control first, then payload. Within each class the FIFO order is kept, so
+    // a retried batch still replays exactly once and in sequence.
+    for (int pass = 0; pass < 2; ++pass)
     for (const Command &command : commands)
     {
-        if (command.type == CommandType::Send || command.type == CommandType::Interrupt)
+        const bool isSend = command.type == CommandType::Send;
+        const bool isInterrupt = command.type == CommandType::Interrupt;
+        // Pass 0 sends the small control frames and interrupts; pass 1 sends
+        // inventory payloads and runs connect/disconnect exactly once.
+        if (isSend && command.priority != (pass == 0)) continue;
+        if (isInterrupt && pass != 0) continue;
+        if (!isSend && !isInterrupt && pass == 0) continue;
+        if (isSend || isInterrupt)
         {
             const auto it = m_serverConnections.find(command.steamId);
             if (it == m_serverConnections.end() || it->second != command.handle) continue;
@@ -817,14 +827,15 @@ std::vector<NetworkingSocketsProbe::SocketEvent> NetworkingSocketsProbe::Drain()
     return events;
 }
 
-EResult NetworkingSocketsProbe::QueueSend(uint64_t peer, HSteamNetConnection handle, const void *data, uint32_t size)
+EResult NetworkingSocketsProbe::QueueSend(uint64_t peer, HSteamNetConnection handle, const void *data,
+    uint32_t size, bool priority)
 {
     if (!handle) return k_EResultNoConnection;
     std::lock_guard lock{ m_commandMutex };
     if (size > InventorySync::MaxPacketBytes || m_commandBytes + size > InventorySync::MaxPendingBytes)
         return k_EResultLimitExceeded;
     const auto *bytes = static_cast<const uint8_t *>(data);
-    m_commands.push_back({ CommandType::Send, peer, 0, handle, { bytes, bytes + size } });
+    m_commands.push_back({ CommandType::Send, peer, 0, handle, priority, { bytes, bytes + size } });
     m_commandBytes += size;
     return k_EResultOK;
 }
@@ -853,8 +864,22 @@ void NetworkingSocketsProbe::ServiceSync(ProbeClock::time_point now)
         if (IsActive() && !m_bound && now >= m_bindDeadline) CloseClient();
         return;
     }
-    for (auto &[peer, dial] : m_dials)
-        if (!m_serverConnections.contains(peer) && now >= dial.retryAt) DialClient(peer);
+    // One dial per tick. A retry that already failed yields to a peer that has
+    // never connected, and a redial storm cannot rebuild every session at once.
+    const DialState *best = nullptr;
+    uint64_t bestPeer = 0;
+    for (const auto &entry : m_dials)
+    {
+        const auto &dial = entry.second;
+        if (m_serverConnections.contains(entry.first) || now < dial.retryAt) continue;
+        if (!best || dial.failures < best->failures
+            || (dial.failures == best->failures && dial.retryAt < best->retryAt))
+        {
+            best = &dial;
+            bestPeer = entry.first;
+        }
+    }
+    if (best) DialClient(bestPeer);
 }
 
 void NetworkingSocketsProbe::AllowIncoming(bool allow)

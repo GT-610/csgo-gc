@@ -6215,6 +6215,7 @@ int main(int argc, char **argv)
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
         { "ConnectExtensionNegotiatesTransports", SyncTests::ConnectExtensionNegotiatesTransports },
         { "UpgradeDialsOnlyAfterPeerOffer", SyncTests::UpgradeNegotiation::Run },
+        { "ControlFramesOutrankPayloads", SyncTests::UpgradeNegotiation::ControlFramesOutrankPayloads },
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
         { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
         { "SocketsTraceDistinguishesJoinSlots", SyncTests::SocketRecovery::AdmissionTrace },

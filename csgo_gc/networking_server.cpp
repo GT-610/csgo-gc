@@ -338,7 +338,10 @@ void NetworkingServer::MarkHealthy(ClientSession &session, std::chrono::steady_c
 EResult NetworkingServer::SendControl(uint64_t steamId, const ClientSession &session, const GCMessageWrite &message)
 {
     if (UseSockets(session))
-        return m_socketsProbe.QueueSend(steamId, session.socket, message.Data(), message.Size());
+        // Handshake and status are small control frames. Queue them ahead of
+        // any inventory payload so a large batch cannot delay the reply that
+        // unblocks it.
+        return m_socketsProbe.QueueSend(steamId, session.socket, message.Data(), message.Size(), true);
     return SendToUser(Op::Status, steamId, message.Data(), message.Size(), NetMessageHandshakeSendFlags);
 }
 
@@ -464,25 +467,14 @@ void NetworkingServer::SendStatus(uint64_t steamId, ClientSession &session, Stat
 
 void NetworkingServer::Update(std::chrono::steady_clock::time_point now)
 {
-    if (m_socketsProbe.ForcedSync())
-    {
-        // Sockets owns its own connection retry schedule. Messages keeps the
-        // deadline-ordered tidal budget below.
-        for (auto &[steamId, session] : m_clients)
-        {
-            if (!session.socket) continue;
-            if ((!session.cacheReady || session.transportRecoveryPending) && now >= session.nextConnect)
-                SendConnectMessage(steamId, session, now);
-            else if (session.cacheReady && session.protocol == Protocol::Versioned && now >= session.nextStatus)
-                SendStatus(steamId, session, StatusKind::Scheduled, now);
-        }
-        return;
-    }
     // Serve older deadlines first so a busy peer cannot starve a waiting one.
     std::vector<std::pair<std::chrono::steady_clock::time_point, uint64_t>> due;
     for (auto &[steamId, session] : m_clients)
     {
         session.backoff.Refill(now);
+        // A Sockets session cannot be handshaken before its connection exists;
+        // the dial itself is admitted one per tick by the probe.
+        if (UseSockets(session) && !session.socket) continue;
         // Update runs at the tail of RunCallbacks. A request raised during that
         // pass must cross the boundary, not just return from its own callback.
         const bool defer = std::exchange(session.deferProbe, false);

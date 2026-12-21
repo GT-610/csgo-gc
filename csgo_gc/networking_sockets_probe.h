@@ -74,7 +74,10 @@ public:
         std::vector<uint8_t> payload{};
     };
     std::vector<SocketEvent> Drain();
-    EResult QueueSend(uint64_t peer, HSteamNetConnection handle, const void *data, uint32_t size);
+    // Control frames (handshake, status) jump ahead of inventory payloads so a
+    // large batch never delays the small frame that unblocks it.
+    EResult QueueSend(uint64_t peer, HSteamNetConnection handle, const void *data, uint32_t size,
+        bool priority = false);
     void Interrupt(uint64_t peer, HSteamNetConnection handle);
 
     // Client worker only. A connected socket is provisional until ticket validation.
@@ -94,6 +97,7 @@ private:
         uint64_t steamId;
         uint64_t epoch{};
         HSteamNetConnection handle{};
+        bool priority{};
         std::vector<uint8_t> payload{};
     };
     struct PendingIncoming
