@@ -10,13 +10,31 @@ constexpr auto FastRetryDelay = std::chrono::seconds{ 2 };
 
 NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages,
     ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-    bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose, uint32_t redialDelayMs, bool sync)
+    bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose, uint32_t redialDelayMs, bool sync,
+    bool upgrade)
     : m_networkingMessages{ networkingMessages }
     , m_sessionRequest{ this, &NetworkingClient::OnSessionRequest }
     , m_sessionFailed{ this, &NetworkingClient::OnSessionFailed }
 {
-    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs, singleClose, redialDelayMs, sync);
+    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs, singleClose, redialDelayMs, sync, upgrade);
     m_batchDeltas = m_socketsProbe.SyncEnabled() && GetConfig().m_networkingSocketsProbeBatchDeltas;
+}
+
+void NetworkingClient::AnnounceSockets(uint32_t transports)
+{
+    if (!m_socketsProbe.UpgradeEnabled() || !m_cacheSyncId.IsValid()) return;
+    if (!(transports & InventorySync::TransportSockets)) return;
+    auto ready = InventorySync::BuildSocketsReady(m_cacheSyncId,
+        InventorySync::TransportMessages | InventorySync::TransportSockets);
+    // A stale or duplicate announcement is harmless; the server only dials after
+    // it validates this cache generation.
+    const auto result = SendRaw(ready.Data(), ready.Size(), NetMessageHandshakeSendFlags, true);
+    if (result != k_EResultOK)
+        Platform::Print("NetworkingClient: Sockets ready announcement failed: %d\n", static_cast<int>(result));
+    else
+        Platform::Print("NetworkingClient: announced Sockets capability to %llu (cache generation %llu, revision %llu)\n",
+            m_serverSteamId, m_cacheSyncId.generation, m_cacheRevision);
+    m_socketsProbe.AllowIncoming(true);
 }
 
 void NetworkingClient::ApplyTicketChanges()
@@ -64,7 +82,9 @@ void NetworkingClient::Tick(SharedGC &gc)
 
 bool NetworkingClient::RouteNetMessage(const EventData &event)
 {
-    if (!m_socketsProbe.SyncEnabled()) return false;
+    // Only claim the event when this session is actually served by Sockets.
+    // An upgrade-mode client keeps feeding Messages until the dial succeeds.
+    if (!UseSockets()) return false;
     SendHostEvent(event);
     return true;
 }
@@ -77,7 +97,7 @@ void NetworkingClient::SetNetworkingMessages(ISteamNetworkingMessages *networkin
 
 void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_point now)
 {
-    if (m_socketsProbe.SyncEnabled()) return;
+    if (m_socketsProbe.ForcedSync()) return;
     if (m_clearGCContext && gc)
     {
         gc->PostToGC(GCEvent::SOCacheRequest, 0, nullptr, 0, m_gcEventGeneration);
@@ -102,7 +122,7 @@ void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_poin
 void NetworkingClient::HandleIncomingMessage(ClientGC *gc, uint64_t steamId, const void *data, uint32_t size,
     std::chrono::steady_clock::time_point now)
 {
-    if (m_socketsProbe.SyncEnabled() || size > InventorySync::MaxPacketBytes) return;
+    if (m_socketsProbe.ForcedSync() || size > InventorySync::MaxPacketBytes) return;
     GCMessageRead message{ 0, data, size };
     if (!message.IsValid()) return;
     if (HandleMessage(gc, steamId, message, now)) return;
@@ -119,10 +139,14 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
         uint32_t ticketSize = message.ReadUint32();
         const void *ticket = message.ReadData(ticketSize);
         if (!message.IsValid() || !ticketSize) return true;
-        InventorySync::SyncId id;
-        auto extension = InventorySync::ReadConnectExtension(message, id);
+        InventorySync::ConnectExtension connect;
+        auto extension = InventorySync::ReadConnectExtension(message, connect);
         if (extension == InventorySync::ExtensionResult::Malformed) return true;
-        if (m_socketsProbe.SyncEnabled() && extension != InventorySync::ExtensionResult::Supported) return true;
+        // Forced sync has no Messages fallback, so a peer that cannot speak v2
+        // must not be half-upgraded. Upgrade mode accepts v1 and stays on
+        // Messages for that peer.
+        if (m_socketsProbe.ForcedSync() && extension != InventorySync::ExtensionResult::Supported) return true;
+        auto id = connect.id;
         bool validTicket = false;
         for (auto &[handle, auth] : m_tickets)
         {
@@ -172,6 +196,7 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
                     }
                     m_nextSend = std::min(m_nextSend, now + FastRetryDelay);
                 }
+                AnnounceSockets(connect.transports);
                 Pump(now);
                 return true;
             }
@@ -189,6 +214,7 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
         m_serverSteamId = steamId;
         if (m_socketsProbe.SyncEnabled()) m_socketsProbe.BindClient(steamId);
         else NetworkingSocketsProbe::SetClientExpectedPeer(steamId);
+        AnnounceSockets(connect.transports);
         ++m_gcEventGeneration;
         m_resync = false;
         m_clearGCContext = false;
@@ -316,7 +342,7 @@ InventorySync::Batch NetworkingClient::TakePendingBatch(bool full)
 void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId || !m_cacheSyncId.IsValid() || now < m_nextSend) return;
-    if (m_socketsProbe.SyncEnabled() && !m_socketsProbe.Bound()) return;
+    if (UseSockets() && !m_socketsProbe.Bound()) return;
     auto send = [&](const void *data, uint32_t size)
     {
         if (m_retryPending) m_backoff.Retried();
@@ -399,10 +425,10 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
     Pump(now);
 }
 
-EResult NetworkingClient::SendRaw(const void *data, uint32_t size, int flags)
+EResult NetworkingClient::SendRaw(const void *data, uint32_t size, int flags, bool overMessages)
 {
     if (!m_serverSteamId) return k_EResultNoConnection;
-    if (m_socketsProbe.SyncEnabled()) return m_socketsProbe.SendClient(m_serverSteamId, data, size);
+    if (!overMessages && UseSockets()) return m_socketsProbe.SendClient(m_serverSteamId, data, size);
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(m_serverSteamId);
     EResult result = m_networkingMessages->SendMessageToUser(identity, data, size,
@@ -427,7 +453,7 @@ void NetworkingClient::FlushOrdinary(std::chrono::steady_clock::time_point now)
 void NetworkingClient::SendMessage(const void *data, uint32_t size, std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId) return;
-    if (m_socketsProbe.SyncEnabled())
+    if (UseSockets())
     {
         SendRaw(data, size);
         return;
@@ -492,7 +518,7 @@ void NetworkingClient::RemoveTicket(uint32_t handle)
 
 void NetworkingClient::HandleSessionFailed(uint64_t steamId)
 {
-    if (m_socketsProbe.SyncEnabled() || !steamId || steamId != m_serverSteamId) return;
+    if (m_socketsProbe.ForcedSync() || !steamId || steamId != m_serverSteamId) return;
 
     ++m_transportGeneration;
     // A failure never refills the retry budget or moves the next probe earlier.

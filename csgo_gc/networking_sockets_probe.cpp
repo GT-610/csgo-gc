@@ -60,13 +60,17 @@ NetworkingSocketsProbe::~NetworkingSocketsProbe()
 
 void NetworkingSocketsProbe::Configure(ISteamNetworkingSockets *sockets,
     ISteamNetworkingUtils *utils, bool enabled, uint32_t pauseCallbacksMs, bool singleClose,
-    uint32_t redialDelayMs, bool sync)
+    uint32_t redialDelayMs, bool sync, bool upgrade)
 {
     assert(!m_started);
     m_sockets = sockets;
     m_utils = utils;
     m_enabled = enabled;
-    m_sync = enabled && sync;
+    // Forced sync owns the inventory transport outright. Upgrade mode runs the
+    // same connection lifecycle but leaves Messages serving every other peer.
+    m_forcedSync = enabled && sync;
+    m_upgrade = enabled && upgrade && !sync;
+    m_sync = enabled && (sync || upgrade);
     m_singleClose = enabled && singleClose;
     m_singleRedialDelay = std::chrono::milliseconds{ std::min(redialDelayMs, 30000u) };
     m_pauseCallbacksMs = std::min(pauseCallbacksMs, 120000u);

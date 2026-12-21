@@ -75,9 +75,9 @@ static InventorySync::SyncId ConnectId(const std::vector<uint8_t> &payload)
     GCMessageRead message{ 0, payload.data(), static_cast<uint32_t>(payload.size()) };
     uint32_t size = message.ReadUint32();
     message.ReadData(size);
-    InventorySync::SyncId id;
-    if (InventorySync::ReadConnectExtension(message, id) != InventorySync::ExtensionResult::Supported) return {};
-    return id;
+    InventorySync::ConnectExtension extension;
+    if (InventorySync::ReadConnectExtension(message, extension) != InventorySync::ExtensionResult::Supported) return {};
+    return extension.id;
 }
 
 static std::vector<uint8_t> Delta(uint64_t itemId = 1)
@@ -789,21 +789,86 @@ static bool ConnectExtensionPreservesLegacyPrefix()
     uint32_t ticketSize = oldReader.ReadUint32();
     const void *ticket = oldReader.ReadData(ticketSize);
     if (!oldReader.IsValid() || ticketSize != sizeof(Ticket) || memcmp(ticket, Ticket, ticketSize)) return false;
-    InventorySync::SyncId id;
-    if (InventorySync::ReadConnectExtension(oldReader, id) != InventorySync::ExtensionResult::Supported) return false;
+    InventorySync::ConnectExtension parsed;
+    if (InventorySync::ReadConnectExtension(oldReader, parsed) != InventorySync::ExtensionResult::Supported) return false;
     const size_t extensionStart = 18 + 4 + sizeof(Ticket);
     for (size_t size = extensionStart + 1; size < payload.size(); ++size)
     {
         GCMessageRead truncated{ 0, payload.data(), static_cast<uint32_t>(size) };
         truncated.ReadData(4 + sizeof(Ticket));
-        if (InventorySync::ReadConnectExtension(truncated, id) != InventorySync::ExtensionResult::Malformed) return false;
+        if (InventorySync::ReadConnectExtension(truncated, parsed) != InventorySync::ExtensionResult::Malformed) return false;
     }
     auto unknown = payload;
     uint32_t version = 99;
     memcpy(unknown.data() + extensionStart + 8, &version, sizeof(version));
     GCMessageRead future{ 0, unknown.data(), static_cast<uint32_t>(unknown.size()) };
     future.ReadData(4 + sizeof(Ticket));
-    return InventorySync::ReadConnectExtension(future, id) == InventorySync::ExtensionResult::Unsupported;
+    return InventorySync::ReadConnectExtension(future, parsed) == InventorySync::ExtensionResult::Unsupported;
+}
+
+// Upgrade mode must never dial a peer that has not offered Sockets, and must
+// dial as soon as a peer names the current cache generation. This is the whole
+// compatibility contract: an older client simply never sends the offer.
+struct UpgradeNegotiation
+{
+    static bool Run()
+    {
+    using namespace std::chrono_literals;
+    TestSteamNetworkingMessages wire;
+    NetworkingServer server{ &wire, nullptr, nullptr, true, 0, false, 2000, false, true };
+    server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+    AdvanceServerPasses(server);
+    auto &probe = server.m_socketsProbe;
+    if (!probe.UpgradeEnabled() || probe.ForcedSync()) return false;
+    probe.m_commands.clear();
+
+    // A legacy peer only ever answers the content of the handshake. It must
+    // keep its inventory over Messages and must not be dialled.
+    server.Update(std::chrono::steady_clock::now() + 10s);
+    if (!probe.m_commands.empty()) return false;
+
+    const auto id = server.CacheSyncId(ClientId);
+    auto ready = InventorySync::BuildSocketsReady(id,
+        InventorySync::TransportMessages | InventorySync::TransportSockets);
+    if (server.HandleIncomingMessage(ClientId, ready.Data(), ready.Size())) return false;
+    if (probe.m_commands.size() != 1
+        || probe.m_commands.front().type != NetworkingSocketsProbe::CommandType::Connect
+        || probe.m_commands.front().steamId != ClientId) return false;
+
+    // A stale generation must not trigger a second dial.
+        probe.m_commands.clear();
+        InventorySync::SyncId stale{ id.instance, id.generation - 1 };
+        auto late = InventorySync::BuildSocketsReady(stale, InventorySync::TransportSockets);
+        if (server.HandleIncomingMessage(ClientId, late.Data(), late.Size())) return false;
+        return probe.m_commands.empty();
+    }
+};
+
+// The connect extension stays readable in both directions: a v1 peer reports
+// Supported with no capabilities, and a v2 peer reports the Sockets bit.
+static bool ConnectExtensionNegotiatesTransports()
+{
+    GCMessageWrite v2{ k_EMsgNetworkConnect };
+    v2.WriteUint32(0);
+    InventorySync::WriteConnectExtension(v2, { 7, 9 },
+        InventorySync::TransportMessages | InventorySync::TransportSockets);
+    GCMessageRead reader{ 0, v2.Data(), v2.Size() };
+    reader.ReadUint32();
+    InventorySync::ConnectExtension parsed;
+    if (InventorySync::ReadConnectExtension(reader, parsed) != InventorySync::ExtensionResult::Supported) return false;
+    if (parsed.id != InventorySync::SyncId{ 7, 9 }
+        || parsed.transports != (InventorySync::TransportMessages | InventorySync::TransportSockets)) return false;
+
+    GCMessageWrite v1{ k_EMsgNetworkConnect };
+    v1.WriteUint32(0);
+    v1.WriteUint32(InventorySync::Magic);
+    v1.WriteUint32(InventorySync::ExtensionBytes);
+    v1.WriteUint32(InventorySync::VersionLegacy);
+    InventorySync::WriteId(v1, { 7, 9 });
+    GCMessageRead legacy{ 0, v1.Data(), v1.Size() };
+    legacy.ReadUint32();
+    if (InventorySync::ReadConnectExtension(legacy, parsed) != InventorySync::ExtensionResult::Supported) return false;
+    return parsed.id == InventorySync::SyncId{ 7, 9 } && parsed.transports == 0;
 }
 
 static bool InvalidSnapshotsDoNotStopHandshake()

@@ -17,7 +17,7 @@ public:
     NetworkingServer(ISteamNetworkingMessages *networkingMessages,
         ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
         bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000,
-        bool sync = false);
+        bool sync = false, bool upgrade = false);
     explicit NetworkingServer(ISteamNetworkingMessages *networkingMessages)
         : NetworkingServer(networkingMessages, nullptr, nullptr, false, 0) {}
 
@@ -54,7 +54,11 @@ public:
 private:
     using Op = ServerSteamTrace::Op;
     friend struct SyncTests::SocketRecovery;
+    friend struct SyncTests::UpgradeNegotiation;
     enum class Protocol { Unknown, Legacy, Versioned };
+    // Per-session transport. Upgrade mode starts every peer on Messages and
+    // moves only the sessions whose client offered to accept a Sockets dial.
+    enum class Transport { Messages, Sockets };
     enum class StatusKind { BatchAck, Scheduled };
     enum class DeltaFault { None, BeforeValidation, DropAck, BeforeAck };
     struct ClientSession
@@ -71,6 +75,8 @@ private:
         std::chrono::steady_clock::time_point nextStatus{};
         std::chrono::steady_clock::time_point nextResync{};
         NetRetry::TidalBudget::Lane lane{ NetRetry::TidalBudget::Lane::FirstConnect };
+        Transport transport{ Transport::Messages };
+        bool socketsRequested{};
         uint64_t transportGeneration{};
         uint64_t authEpoch{};
         HSteamNetConnection socket{};
@@ -85,6 +91,10 @@ private:
         NetRetry::OrdinaryQueue ordinary;
     };
 
+    bool UseSockets(const ClientSession &session) const
+    {
+        return m_socketsProbe.ForcedSync() || session.transport == Transport::Sockets;
+    }
     EResult SendControl(uint64_t steamId, const ClientSession &session, const GCMessageWrite &message);
     bool m_droppedSnapshot{};
     DeltaFault m_deltaFault{};

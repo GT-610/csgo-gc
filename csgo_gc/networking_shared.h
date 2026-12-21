@@ -21,4 +21,6 @@ enum ENetworkMsg : uint32_t
     k_EMsgNetworkInventoryBatch = (1u << 31) - 3,
     k_EMsgNetworkInventoryStatus = (1u << 31) - 4,
     k_EMsgNetworkInventoryResync = (1u << 31) - 5,
+    // client -> server: the peer can accept a Sockets inventory connection
+    k_EMsgNetworkSocketsReady = (1u << 31) - 6,
 };

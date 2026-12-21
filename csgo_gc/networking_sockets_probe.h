@@ -3,7 +3,7 @@
 #include <steam/isteamnetworkingsockets.h>
 #include <steam/isteamnetworkingutils.h>
 
-namespace SyncTests { struct SocketRecovery; }
+namespace SyncTests { struct SocketRecovery; struct UpgradeNegotiation; }
 
 class NetworkingSocketsProbe
 {
@@ -19,13 +19,17 @@ public:
 
     void Configure(ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
         bool enabled, uint32_t pauseCallbacksMs = 0, bool singleClose = false, uint32_t redialDelayMs = 2000,
-        bool sync = false);
+        bool sync = false, bool upgrade = false);
     bool Start();
     void Tick();
     void Stop();
     bool IsActive() const { return m_active.load(std::memory_order_acquire); }
     bool Enabled() const { return m_enabled; }
     bool SyncEnabled() const { return m_sync; }
+    // Upgrade mode keeps the Messages path alive for every peer and only moves
+    // a session to Sockets after that peer has offered to accept one.
+    bool UpgradeEnabled() const { return m_upgrade; }
+    bool ForcedSync() const { return m_forcedSync; }
     bool SingleCloseEnabled() const { return m_singleClose; }
     bool NormalCallbacksPaused() const;
     static bool ShouldPauseNormalCallbacks();
@@ -59,6 +63,7 @@ public:
 
 private:
     friend struct SyncTests::SocketRecovery;
+    friend struct SyncTests::UpgradeNegotiation;
     enum class CommandType { Connect, Disconnect, Send, Interrupt };
     struct Command
     {
@@ -140,6 +145,8 @@ private:
     };
     std::unordered_map<uint64_t, DialState> m_dials;
     bool m_sync{};
+    bool m_upgrade{};
+    bool m_forcedSync{};
     bool m_allowIncoming{};
     bool m_bound{};
     bool m_pauseStarted{};

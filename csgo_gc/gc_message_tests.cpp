@@ -6204,6 +6204,8 @@ int main(int argc, char **argv)
         { "SyncMissedStatusDoesNotSurviveFailedProbe", SyncTests::MissedStatusDoesNotSurviveFailedProbe },
         { "SyncCacheResetRequiresFullBaseline", SyncTests::CacheResetRequiresNewFullBaseline },
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
+        { "ConnectExtensionNegotiatesTransports", SyncTests::ConnectExtensionNegotiatesTransports },
+        { "UpgradeDialsOnlyAfterPeerOffer", SyncTests::UpgradeNegotiation::Run },
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
         { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
         { "SocketsTraceDistinguishesJoinSlots", SyncTests::SocketRecovery::AdmissionTrace },

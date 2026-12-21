@@ -180,7 +180,8 @@ public:
         HSteamPipe steamPipe, HSteamUser steamUser, Args &&...args)
         : m_networking{ networkingMessages, networkingSockets, networkingUtils,
             socketsProbeEnabled, pauseCallbacksMs, singleClose, redialDelayMs,
-            GetConfig().m_networkingSocketsProbeSync }
+            GetConfig().m_networkingSocketsProbeSync,
+            GetConfig().m_networkingSocketsProbeUpgrade }
         , m_gc{ std::forward<Args>(args)..., &m_networking }
         , m_steamPipe{ steamPipe }
         , m_steamUser{ steamUser }

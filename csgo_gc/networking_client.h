@@ -19,7 +19,7 @@ public:
     NetworkingClient(ISteamNetworkingMessages *networkingMessages,
         ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
         bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000,
-        bool sync = false);
+        bool sync = false, bool upgrade = false);
     explicit NetworkingClient(ISteamNetworkingMessages *networkingMessages)
         : NetworkingClient(networkingMessages, nullptr, nullptr, false, 0) {}
 
@@ -42,10 +42,21 @@ public:
 private:
     friend struct SyncTests::SocketRecovery;
     void ApplyTicketChanges();
+    // Tells a Sockets-capable server that this peer will accept a dial. Sent
+    // over Messages so a peer running an older build simply never answers.
+    void AnnounceSockets(uint32_t transports);
     void RemoveTicket(uint32_t handle);
     bool HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRead &message,
         std::chrono::steady_clock::time_point now);
-    EResult SendRaw(const void *data, uint32_t size, int flags = NetMessageHandshakeSendFlags);
+    // overMessages forces the Messages path even when this session has been
+    // upgraded, which is how the peer is told it may dial Sockets.
+    EResult SendRaw(const void *data, uint32_t size, int flags = NetMessageHandshakeSendFlags,
+        bool overMessages = false);
+    bool UseSockets() const
+    {
+        return m_socketsProbe.ForcedSync()
+            || (m_socketsProbe.UpgradeEnabled() && m_socketsProbe.Bound());
+    }
     void ClearPending();
     void RequestResync(const char *reason);
     // The server allocates distinct cache generations to concurrent clients.

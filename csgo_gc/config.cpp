@@ -39,6 +39,7 @@ GCConfig::GCConfig()
     m_mmProbe = config.GetNumber("mm_probe", m_mmProbe);
     m_networkingSocketsProbe = config.GetNumber("networking_sockets_probe", m_networkingSocketsProbe);
     m_networkingSocketsProbeSync = config.GetNumber("networking_sockets_probe_sync", false);
+    m_networkingSocketsProbeUpgrade = config.GetNumber("networking_sockets_probe_upgrade", false);
     m_networkingSocketsProbeBatchDeltas = config.GetNumber("networking_sockets_probe_batch_deltas", false);
     m_networkingSocketsProbeDropFirstSnapshot = config.GetNumber("networking_sockets_probe_drop_first_snapshot", false);
     m_networkingSocketsProbeDeltaFault = config.GetString("networking_sockets_probe_delta_fault");
