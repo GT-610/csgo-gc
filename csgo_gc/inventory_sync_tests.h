@@ -309,13 +309,13 @@ struct SocketRecovery
         deliver(800, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
         if (client.m_clientConnection != 700 || client.m_clientPeer != ServerId || client.m_bound
             || std::find(wire.accepted.begin(), wire.accepted.end(), 800) == wire.accepted.end()
-            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{800, 0}) == wire.closed.end()
-            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{700, 0}) != wire.closed.end()) return false;
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{ 800u, 0 }) == wire.closed.end()
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{ 700u, 0 }) != wire.closed.end()) return false;
         // Only a successful fresh accept retires the old provisional connection.
         deliver(850, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
         if (client.m_clientConnection != 850 || client.m_clientPeer != ServerId || client.m_bound
             || client.IsActive()
-            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{700, 0}) == wire.closed.end()) return false;
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{ 700u, 0 }) == wire.closed.end()) return false;
         // A fresh route can still complete the replaced handle. It must never
         // overwrite the replacement or receive inventory as a bound session.
         deliver(700, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connected; });
@@ -330,7 +330,7 @@ struct SocketRecovery
         deliver(950, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
         if (client.m_clientConnection != 850 || !client.IsActive() || client.m_bound
             || wire.closed.size() != closedBefore + 1
-            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{950, 0}) == wire.closed.end()) return false;
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{ 950u, 0 }) == wire.closed.end()) return false;
         deliver(850, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connected; });
         if (client.m_clientConnection != 850 || !client.IsActive()) return false;
         client.BindClient(ServerId);
@@ -339,7 +339,7 @@ struct SocketRecovery
         deliver(900, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
         if (client.m_clientConnection != 850 || !client.Bound() || !client.IsActive()
             || wire.closed.size() != closedBound + 1
-            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{900, 0}) == wire.closed.end()) return false;
+            || std::find(wire.closed.begin(), wire.closed.end(), std::pair{ 900u, 0 }) == wire.closed.end()) return false;
         deliver(850, [&] { live.m_eState = k_ESteamNetworkingConnectionState_ProblemDetectedLocally; });
         if (client.m_clientConnection || client.m_bound || client.IsActive()) return false;
         deliver(900, [&] { live.m_eState = k_ESteamNetworkingConnectionState_Connecting; });
