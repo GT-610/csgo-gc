@@ -7,6 +7,7 @@
 #include "item_utils.h"
 #include "keyvalue.h"
 #include "random.h"
+#include "service_state.h"
 #include "souvenir.h"
 
 #include <bit>
@@ -151,6 +152,21 @@ Inventory::Inventory(uint64_t steamId)
     , m_playerXp{ m_configuredPlayerXp }
     , m_version{ InitialInventoryVersion() }
 {
+    m_storagePath = InventoryFilePath;
+
+    const ServiceState &service = ServiceState::Instance();
+    if (service.ProfileActive())
+    {
+        m_serverInventory = true;
+        m_storagePath = "csgo_gc/inventory_server.txt";
+        const std::string data = service.InventoryData();
+        if (!data.empty())
+        {
+            ReadFromString(data);
+        }
+        return;
+    }
+
     ReadFromFile();
 }
 
@@ -430,8 +446,8 @@ CSOEconItem &Inventory::CreateItem(uint32_t defIndex, ItemOrigin origin, Unackno
 
 void Inventory::ReadFromFile()
 {
-    KeyValue inventoryKey{ "inventory" };
-    KeyValueFileResult result = inventoryKey.ParseFromFileDetailed(InventoryFilePath);
+    KeyValue inventoryKey{ \"inventory\" };
+    const KeyValueFileResult result = inventoryKey.ParseFromFileDetailed(m_storagePath.c_str());
     if (result == KeyValueFileResult::NotFound)
     {
         return;
@@ -441,13 +457,33 @@ void Inventory::ReadFromFile()
     {
         m_saveEnabled = false;
 
-        const char *reason = result == KeyValueFileResult::Empty ? "file is empty"
-            : result == KeyValueFileResult::ReadError ? "file could not be read"
-            : "file has invalid KeyValues syntax";
-        Platform::Print("Inventory: refusing to overwrite %s because %s\n", InventoryFilePath, reason);
+        const char *reason = result == KeyValueFileResult::Empty ? \"file is empty\"
+            : result == KeyValueFileResult::ReadError ? \"file could not be read\"
+            : \"file has invalid KeyValues syntax\";
+        Platform::Print(\"Inventory: refusing to overwrite %s because %s\n\", m_storagePath.c_str(), reason);
         return;
     }
 
+    LoadFromKeyValue(inventoryKey);
+}
+
+void Inventory::ReadFromString(const std::string &data)
+{
+    KeyValue inventoryKey{ \"inventory\" };
+    const KeyValueFileResult result = inventoryKey.ParseFromString(data);
+    if (result != KeyValueFileResult::Success)
+    {
+        m_saveEnabled = false;
+        Platform::Print(\"Inventory: refusing to overwrite %s because server inventory is invalid\n\",
+            m_storagePath.c_str());
+        return;
+    }
+
+    LoadFromKeyValue(inventoryKey);
+}
+
+void Inventory::LoadFromKeyValue(const KeyValue &inventoryKey)
+{
     const KeyValue *playerState = inventoryKey.GetSubkey("player_state");
     if (playerState
         && playerState->GetSubkey("configured_level")
@@ -694,12 +730,12 @@ void Inventory::ReadItem(const KeyValue &itemKey, CSOEconItem &item) const
         }
     }
 }
-
+}
 bool Inventory::WriteToFile() const
 {
     if (!m_saveEnabled)
     {
-        Platform::Print("Inventory: save skipped to preserve unreadable %s\n", InventoryFilePath);
+        Platform::Print("Inventory: save skipped to preserve unreadable %s\n", m_storagePath.c_str());
         return false;
     }
 
@@ -782,9 +818,9 @@ bool Inventory::WriteToFile() const
         }
     }
 
-    if (!inventoryKey.WriteToFile(InventoryFilePath))
+    if (!inventoryKey.WriteToFile(m_storagePath.c_str()))
     {
-        Platform::Print("Inventory: failed to save %s; original file was preserved\n", InventoryFilePath);
+        Platform::Print("Inventory: failed to save %s; original file was preserved\n", m_storagePath.c_str());
         return false;
     }
 

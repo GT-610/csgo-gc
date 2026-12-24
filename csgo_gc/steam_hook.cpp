@@ -21,6 +21,8 @@
 #include "panorama.h"
 #include "platform.h"
 #include "rcon_server.h"
+#include "service_client.h"
+#include "service_state.h"
 #include "saved_item_shuffles.h"
 #include <funchook.h>
 #include <ctime>
@@ -755,6 +757,10 @@ public:
                 ReportUnavailableGCInterface(STEAMUSER_INTERFACE_VERSION);
                 return;
             }
+
+            // #174/#175: resolve server profile and update policy before the GC and
+            // inventory are constructed. Startup-only (MVP) so no background thread.
+            ServiceClient::Initialize(steamId);
 
             s_clientGC = new GCWrapper<ClientGC, NetworkingClient>{
                 networkingMessages, pipe, user, steamId };

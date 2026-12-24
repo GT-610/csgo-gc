@@ -46,6 +46,9 @@ add_library(csgo_gc SHARED
 
     rcon_server.cpp
     saved_item_shuffles.cpp
+    service_client.cpp
+    service_http.cpp
+    service_state.cpp
     souvenir.cpp
     steam_hook.cpp
     voice_init_guard.cpp
@@ -103,6 +106,8 @@ target_link_libraries(legacy_tournaments PRIVATE csgo_gc_protobufs)
 
 target_link_libraries(csgo_gc PRIVATE
     legacy_tournaments
+    MbedTLS::mbedtls
+    MbedTLS::mbedx509
     MbedTLS::mbedcrypto
     csgo_gc_protobufs
     funchook-static
@@ -111,7 +116,7 @@ target_link_libraries(csgo_gc PRIVATE
     Threads::Threads)
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
-    target_link_libraries(csgo_gc PRIVATE ws2_32)
+    target_link_libraries(csgo_gc PRIVATE ws2_32 crypt32 winhttp)
 endif()
 
 # apple message box
@@ -129,7 +134,7 @@ endif()
 if (BUILD_TESTING)
     add_executable(gcmm_native_tests gcmm_native_tests.cpp gcmm_reservation.cpp config.cpp keyvalue.cpp)
     target_precompile_headers(gcmm_native_tests PRIVATE stdafx.h)
-    target_link_libraries(gcmm_native_tests PRIVATE MbedTLS::mbedcrypto csgo_gc_protobufs Threads::Threads)
+    target_link_libraries(gcmm_native_tests PRIVATE MbedTLS::mbedtls MbedTLS::mbedx509 MbedTLS::mbedcrypto csgo_gc_protobufs Threads::Threads)
     if (MSVC)
         target_compile_definitions(gcmm_native_tests PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()
@@ -168,6 +173,8 @@ if (BUILD_TESTING)
         keyvalue.cpp
         networking_client.cpp
         networking_server.cpp
+        service_http.cpp
+        service_state.cpp
         souvenir.cpp)
 
     target_precompile_headers(gc_message_tests PRIVATE stdafx.h)
@@ -186,7 +193,7 @@ if (BUILD_TESTING)
     endif()
 
     if (CMAKE_SYSTEM_NAME STREQUAL "Windows")
-        target_link_libraries(gc_message_tests PRIVATE ws2_32)
+        target_link_libraries(gc_message_tests PRIVATE ws2_32 crypt32 winhttp)
     endif()
 
     add_test(NAME gc_message_tests COMMAND gc_message_tests)

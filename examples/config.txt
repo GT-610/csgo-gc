@@ -34,6 +34,43 @@
 // remove keys, cases, stickers, etc. after they've been used
 "destroy_used_items"	"1"
 
+// launcher-side: 1 (default) loads csgo_gc.dll and installs the local GC.
+// 0 skips loading the GC (vanilla mode). Command-line flags /gc and /nogc
+// override this value.
+"enable_csgo_gc"	"1"
+
+// local GC version reported to updates_server (#175). Keep in sync with your deployment.
+"version"	"1"
+
+// global updates server (#175). empty = offline mode (no update check).
+// When configured, startup fetches the required version from this URL.
+// - if local version < required version: shows "Update the game to continue playing" and blocks matchmaking.
+// - if the server is unreachable: shows the CS:GO connection error banner and blocks everything.
+// Response: JSON {"version":N} or a plain integer.
+"updates_server"
+{
+	"url"	""
+}
+
+// profile/inventory servers (#174). When configured, the selected server provides
+// prime_status, ranks, player_level/xp, cmd_*, vac_banned and inventory.
+// - if the selected server is unreachable: connection error banner and blocks everything.
+// - when no servers are configured: local config.txt / inventory.txt are used (offline mode).
+// Profile response JSON fields: prime_status, vac_banned, cmd_friendly, cmd_teaching,
+// cmd_leader, player_level, player_cur_xp, ranks{competitive_rank, competitive_wins,
+// wingman_rank, wingman_wins, dangerzone_rank, dangerzone_wins}, inventory_url (optional).
+// Inventory endpoint returns a VDF inventory (same format as csgo_gc/inventory.txt).
+"servers"
+{
+	// "main"
+	// {
+	// 	"url"			"https://example.invalid/profile"   // {steamid} placeholder supported
+	// 	"inventory_url"	"https://example.invalid/inventory" // optional if profile JSON contains inventory_url
+	// 	"token"			""                                  // optional Bearer token
+	// 	"priority"		"0"                                 // lower = preferred
+	// }
+}
+
 // steam related options
 
 // specifies what app id to use for the game. csgo/steam.inf is automatically modified if necessary, and the SteamAppId

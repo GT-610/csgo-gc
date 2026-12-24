@@ -3,6 +3,8 @@
 #include "keyvalue.h"
 #include "random.h"
 
+#include <utility>
+
 constexpr const char *ConfigFilePath = "csgo_gc/config.txt";
 
 const GCConfig &GetConfig()
@@ -114,6 +116,50 @@ GCConfig::GCConfig()
     m_commendedLeader = config.GetNumber("cmd_leader", m_commendedLeader);
     m_level = config.GetNumber("player_level", m_level);
     m_xp = config.GetNumber("player_cur_xp", m_xp);
+
+    m_gcVersion = config.GetNumber("version", m_gcVersion);
+
+    if (const KeyValue *updates = config.GetSubkey("updates_server"))
+    {
+        m_updatesServerUrl = std::string{ updates->GetString("url") };
+    }
+
+    if (const KeyValue *servers = config.GetSubkey("servers"))
+    {
+        for (const KeyValue &entry : *servers)
+        {
+            ServerEntry server;
+            server.name = std::string{ entry.Name() };
+            server.url = std::string{ entry.GetString("url") };
+            server.inventoryUrl = std::string{ entry.GetString("inventory_url") };
+            server.token = std::string{ entry.GetString("token") };
+            server.priority = entry.GetNumber("priority", 0);
+            if (!server.url.empty())
+            {
+                m_servers.push_back(std::move(server));
+            }
+        }
+    }
+}
+
+// Startup-only: called before GC threads and Inventory exist, so all existing
+// GetConfig().m_* readers automatically observe the selected server's profile.
+void ApplyServiceProfile(const ServiceProfile &profile)
+{
+    GCConfig &config = const_cast<GCConfig &>(GetConfig());
+    config.m_primeStatus = profile.primeStatus;
+    config.m_vacBanned = profile.vacBanned;
+    config.m_commendedFriendly = profile.commendedFriendly;
+    config.m_commendedTeaching = profile.commendedTeaching;
+    config.m_commendedLeader = profile.commendedLeader;
+    config.m_level = profile.level;
+    config.m_xp = profile.xp;
+    config.m_competitiveRank = profile.competitiveRank;
+    config.m_competitiveWins = profile.competitiveWins;
+    config.m_wingmanRank = profile.wingmanRank;
+    config.m_wingmanWins = profile.wingmanWins;
+    config.m_dangerZoneRank = profile.dangerZoneRank;
+    config.m_dangerZoneWins = profile.dangerZoneWins;
 }
 
 void GCConfig::PrintDiagnostics() const

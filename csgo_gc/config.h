@@ -4,11 +4,35 @@
 #include "item_schema.h" // rarity constants
 #include "music_kit.h"
 
+#include <string>
+#include <vector>
+
 struct RarityWeight
 {
     uint32_t rarity;
     float weight;
 };
+
+// Account presentation values supplied by a selected server (#174). Applied
+// once at startup before the GC worker and Inventory are constructed.
+struct ServiceProfile
+{
+    bool primeStatus{ true };
+    bool vacBanned{ false };
+    int commendedFriendly{ 0 };
+    int commendedTeaching{ 0 };
+    int commendedLeader{ 0 };
+    int level{ 0 };
+    int xp{ 0 };
+    RankId competitiveRank{ RankNone };
+    int competitiveWins{ 0 };
+    RankId wingmanRank{ RankNone };
+    int wingmanWins{ 0 };
+    DangerZoneRankId dangerZoneRank{ DangerZoneRankNone };
+    int dangerZoneWins{ 0 };
+};
+
+void ApplyServiceProfile(const ServiceProfile &profile);
 
 // for Platform::Print calls
 enum LogOutput
@@ -89,6 +113,22 @@ public:
     int m_commendedLeader{ 0 };
     int m_level{ 0 };
     int m_xp{ 0 };
+
+    // #175: local GC version, compared against updates_server's required version.
+    uint32_t m_gcVersion{ 1 };
+    // Empty means offline mode with no update checks.
+    std::string m_updatesServerUrl;
+
+    // #174: selected servers providing this account's profile and inventory.
+    struct ServerEntry
+    {
+        std::string name;
+        std::string url;
+        std::string inventoryUrl;
+        std::string token;
+        int priority{ 0 };
+    };
+    std::vector<ServerEntry> m_servers;
 
 private:
     friend const GCConfig &GetConfig();

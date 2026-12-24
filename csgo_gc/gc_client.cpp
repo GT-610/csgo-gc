@@ -10,6 +10,7 @@
 #include "music_kit.h"
 #include "networking_shared.h"
 #include "random.h"
+#include "service_state.h"
 
 #include <cerrno>
 #include <cmath>
@@ -1961,8 +1962,15 @@ void ClientGC::BuildMatchmakingHello(CMsgGCCStrike15_v2_MatchmakingGC2ClientHell
 
     message.mutable_global_stats()->set_main_post_url("");
 
-    // Do not set required_appid_version fields: archived clients interpret them as a minimum build
-    // and show "Game update required" when the advertised version is newer than their own.
+    // #175: when updates_server says the local GC version is outdated, advertise
+    // a required_appid_version newer than the final legacy client build (1575) so
+    // the client shows "Update the game to continue playing" and blocks MM.
+    if (const uint32_t forcedVersion = ServiceState::Instance().ForcedAppIdVersion())
+    {
+        message.mutable_global_stats()->set_required_appid_version(forcedVersion);
+    }
+    // Otherwise leave required_appid_version unset: archived clients treat it as a
+    // minimum build and show an update prompt when it is newer than their own.
     message.mutable_global_stats()->set_pricesheet_version(PriceSheetVersion);
     message.mutable_global_stats()->set_twitch_streams_version(2);
     message.mutable_global_stats()->set_active_tournament_eventid(20);
@@ -2144,6 +2152,16 @@ void ClientGC::OnClientHello(GCMessageRead &messageRead)
     // the real gc sends this a bit later when it has more info to put on it
     // however we have everything at our fingertips so send it right away
     SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello, mmHello);
+
+    // #174/#175: when a configured service is unreachable, report no GC session so
+    // the client shows the top connection error banner and stays blocked.
+    if (ServiceState::Instance().ConnectionError())
+    {
+        CMsgConnectionStatus status;
+        status.set_status(GCConnectionStatus_NO_SESSION);
+        SendMessageToGame(false, k_EMsgGCClientConnectionStatus, status);
+        Platform::Print("Service: configured server unreachable, reported NO_SESSION\n");
+    }
 
     // send all ranks here as well, it's a bit back and forth with real gc
     SendRankUpdate();

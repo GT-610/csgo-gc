@@ -3,6 +3,7 @@
 #include "gc_message.h"
 #include "gcmm_reservation.h"
 #include "mm_probe.h"
+#include "service_state.h"
 
 #include <limits>
 
@@ -163,6 +164,7 @@ void ClientGC::OnWorkerDeadline()
 std::string ClientGC::RconGCMMClaim(const RconRequest &request)
 {
     if (!GetConfig().m_gcmmEnabled) return "ERR disabled GCMM is disabled";
+    if (ServiceState::Instance().Blocked()) return "ERR blocked service unavailable or update required";
     Arguments args;
     if (auto error = ArgumentsFor(request.args, {"search_id", "nonce", "lease", "ttl_ms"}, args); !error.empty()) return error;
     uint64_t search{}, lease{}, ttlMs{110000};
@@ -208,6 +210,11 @@ void ClientGC::HandleMatchmakingStart(GCMessageRead &messageRead)
 {
     CMsgGCCStrike15_v2_MatchmakingStart request;
     if (!messageRead.ReadProtobuf(request) || !GetConfig().m_gcmmEnabled) return;
+    if (ServiceState::Instance().Blocked())
+    {
+        Platform::Print("GCMM: matchmaking start blocked by service policy\n");
+        return;
+    }
     std::unordered_set<uint32_t> accounts;
     bool includesLocal = false;
     for (uint32_t account : request.account_ids())
@@ -250,6 +257,7 @@ void ClientGC::HandleMatchmakingStop(GCMessageRead &messageRead)
 std::string ClientGC::RconGCMMReserve(const RconRequest &request)
 {
     if (!GetConfig().m_gcmmEnabled) return "ERR disabled GCMM is disabled";
+    if (ServiceState::Instance().Blocked()) return "ERR blocked service unavailable or update required";
     Arguments args;
     if (auto error = ArgumentsFor(request.args, {"search_id", "reservationid", "match_id", "accounts", "ip", "port",
         "serverid", "map", "game_type", "server_address", "server_version", "nonce", "lease"}, args); !error.empty()) return error;
@@ -316,6 +324,7 @@ std::string ClientGC::RconGCMMReserve(const RconRequest &request)
 std::string ClientGC::RconGCMMCommit(const RconRequest &request)
 {
     if (!GetConfig().m_gcmmEnabled) return "ERR disabled GCMM is disabled";
+    if (ServiceState::Instance().Blocked()) return "ERR blocked service unavailable or update required";
     Arguments args;
     if (auto error = ArgumentsFor(request.args, {"search_id", "reservationid", "match_id", "nonce", "lease"}, args); !error.empty()) return error;
     uint64_t search{}, cookie{}, match{};
@@ -360,3 +369,5 @@ std::string ClientGC::RconGCMMCancel(const RconRequest &request)
     if (m_gcmmPhase != GCMMPhase::Idle) CancelGCMMSearch();
     return RconGCMMStatus({});
 }
+
+
