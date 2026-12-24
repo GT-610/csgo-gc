@@ -1383,6 +1383,7 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
 
 void ClientGC::HandlePartyRegister(GCMessageRead &messageRead)
 {
+    if (ServiceState::Instance().Blocked()) return;
     CMsgGCCStrike15_v2_Party_Register request;
     if (!messageRead.ReadProtobuf(request))
     {
@@ -1419,6 +1420,7 @@ void ClientGC::IgnorePartyUnregister(GCMessageRead &messageRead)
 
 void ClientGC::HandlePartySearch(GCMessageRead &messageRead)
 {
+    if (ServiceState::Instance().Blocked()) return;
     CMsgGCCStrike15_v2_Party_Search request;
     if (!messageRead.ReadProtobuf(request) || messageRead.JobId() == JobIdInvalid)
     {
