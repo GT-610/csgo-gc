@@ -1,3 +1,5 @@
+#include "gc_launch_options.h"
+
 #include <windows.h>
 #include <wchar.h>
 #include <array>
@@ -180,6 +182,14 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         _wputenv_s(L"PATH", replacePath.c_str());
     }
 
+    // Decide whether to load csgo_gc before touching its DLL. In vanilla mode
+    // we skip InstallGC entirely, so no Steam hooks, RCON or steam.inf rewrite.
+    std::string filteredCmdLine{ lpCmdLine ? lpCmdLine : "" };
+    const GCLaunch::Options launchOptions = GCLaunch::ParseWindowsCommandLine(filteredCmdLine);
+    const bool loadGc = launchOptions.gcOverride >= 0
+        ? launchOptions.gcOverride != 0
+        : GCLaunch::ReadEnableCsgoGcDefault("csgo_gc/config.txt") != 0;
+
     _snwprintf_s(modulePath, std::size(modulePath), L"%ls\\bin\\" GC_LIB_DIR "\\" LAUNCHER_LIB GC_LIB_SUFFIX GC_LIB_EXTENSION, baseDir);
     void *LauncherMain = LoadModuleAndFindSymbol(modulePath, SYMBOL_NAME);
     if (!LauncherMain)
@@ -188,24 +198,27 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         return 1;
     }
 
-    _snwprintf_s(modulePath, std::size(modulePath), L"%ls\\csgo_gc\\" GC_LIB_DIR "\\"
-                                                    "csgo_gc" GC_LIB_EXTENSION,
-        baseDir);
-    InstallGC_t InstallGC = (InstallGC_t)LoadModuleAndFindSymbol(modulePath, "InstallGC");
-    if (!InstallGC)
+    if (loadGc)
     {
-        // LoadModuleAndFindSymbol told us why
-        return 1;
+        _snwprintf_s(modulePath, std::size(modulePath), L"%ls\\csgo_gc\\" GC_LIB_DIR "\\"
+                                                        "csgo_gc" GC_LIB_EXTENSION,
+            baseDir);
+        InstallGC_t InstallGC = (InstallGC_t)LoadModuleAndFindSymbol(modulePath, "InstallGC");
+        if (!InstallGC)
+        {
+            // LoadModuleAndFindSymbol told us why
+            return 1;
+        }
+
+#if defined(DEDICATED)
+        InstallGC(true);
+#else
+        InstallGC(false);
+#endif
     }
 
 #if defined(DEDICATED)
-    InstallGC(true);
-#else
-    InstallGC(false);
-#endif
-
-#if defined(DEDICATED)
-    return reinterpret_cast<OldLauncherMain_t>(LauncherMain)(hInstance, hPrevInstance, lpCmdLine, nShowCmd);
+    return reinterpret_cast<OldLauncherMain_t>(LauncherMain)(hInstance, hPrevInstance, filteredCmdLine.data(), nShowCmd);
 #else
     if (!HasSupportedLauncherMainSignature(LauncherMain))
     {
@@ -213,6 +226,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
         return 1;
     }
 
-    return reinterpret_cast<NewLauncherMain_t>(LauncherMain)(true, hInstance, hPrevInstance, lpCmdLine, nShowCmd);
+    return reinterpret_cast<NewLauncherMain_t>(LauncherMain)(true, hInstance, hPrevInstance, filteredCmdLine.data(), nShowCmd);
 #endif
 }

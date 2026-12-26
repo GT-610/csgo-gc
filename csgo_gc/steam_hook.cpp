@@ -19,6 +19,7 @@
 #include "mm_probe.h"
 #include "watch_passthrough.h"
 #include "gcmm_native.h"
+#include "update_check.h"
 #include "panorama.h"
 #include "platform.h"
 #include "rcon_server.h"
@@ -778,6 +779,8 @@ public:
                 ? static_cast<ISteamNetworkingUtils *>(s_actualSteamClient->GetISteamGenericInterface(
                     user, pipe, STEAMNETWORKINGUTILS_INTERFACE_VERSION))
                 : nullptr;
+
+            UpdateCheck::Instance().Run();
             s_clientGC = new GCWrapper<ClientGC, NetworkingClient>{
                 networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled, pipe, user, steamId };
             s_rconServer.RegisterClient(&s_clientGC->m_gc);

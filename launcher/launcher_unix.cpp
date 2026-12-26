@@ -1,8 +1,12 @@
+#include "gc_launch_options.h"
+
 #include <stdio.h>
 #include <stdarg.h>
 #include <string.h>
 #include <stdlib.h>
 #include <dlfcn.h>
+#include <string>
+#include <vector>
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -92,6 +96,12 @@ int main(int argc, char **argv)
         }
     }
 
+    std::vector<std::string> filteredArgs;
+    const GCLaunch::Options launchOptions = GCLaunch::ParseArguments(argc, argv, filteredArgs);
+    const bool loadGc = launchOptions.gcOverride >= 0
+        ? launchOptions.gcOverride != 0
+        : GCLaunch::ReadEnableCsgoGcDefault("csgo_gc/config.txt") != 0;
+
     const char *modulePath = "bin/" GC_LIB_DIR "/" LAUNCHER_LIB GC_LIB_SUFFIX GC_LIB_EXTENSION;
     LauncherMain_t LauncherMain = (LauncherMain_t)LoadModuleAndFindSymbol(modulePath, SYMBOL_NAME);
     if (!LauncherMain)
@@ -100,20 +110,31 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    modulePath = "csgo_gc/" GC_LIB_DIR "/"
-                 "csgo_gc" GC_LIB_EXTENSION;
-    InstallGC_t InstallGC = (InstallGC_t)LoadModuleAndFindSymbol(modulePath, "InstallGC");
-    if (!InstallGC)
+    if (loadGc)
     {
-        // LoadModuleAndFindSymbol told us why
-        return 1;
-    }
+        modulePath = "csgo_gc/" GC_LIB_DIR "/"
+                     "csgo_gc" GC_LIB_EXTENSION;
+        InstallGC_t InstallGC = (InstallGC_t)LoadModuleAndFindSymbol(modulePath, "InstallGC");
+        if (!InstallGC)
+        {
+            // LoadModuleAndFindSymbol told us why
+            return 1;
+        }
 
 #if defined(DEDICATED)
-    InstallGC(true);
+        InstallGC(true);
 #else
-    InstallGC(false);
+        InstallGC(false);
 #endif
+    }
 
-    return LauncherMain(argc, argv);
+    std::vector<char *> forwardedArgs;
+    forwardedArgs.reserve(filteredArgs.size() + 1);
+    for (std::string &arg : filteredArgs)
+    {
+        forwardedArgs.push_back(arg.data());
+    }
+    forwardedArgs.push_back(nullptr);
+
+    return LauncherMain(static_cast<int>(filteredArgs.size()), forwardedArgs.data());
 }

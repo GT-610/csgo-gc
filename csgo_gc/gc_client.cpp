@@ -10,6 +10,7 @@
 #include "music_kit.h"
 #include "networking_shared.h"
 #include "random.h"
+#include "update_check.h"
 
 #include <cerrno>
 #include <cmath>
@@ -1382,6 +1383,16 @@ void ClientGC::HandleMessage(uint32_t type, const void *data, uint32_t size)
 
 void ClientGC::HandlePartyRegister(GCMessageRead &messageRead)
 {
+    if (UpdateCheck::Instance().Blocked())
+    {
+        if (UpdateCheck::Instance().ConnectionError())
+        {
+            CMsgConnectionStatus status;
+            status.set_status(GCConnectionStatus_NO_SESSION);
+            SendMessageToGame(false, k_EMsgGCClientConnectionStatus, status);
+        }
+        return;
+    }
     CMsgGCCStrike15_v2_Party_Register request;
     if (!messageRead.ReadProtobuf(request))
     {
@@ -1418,6 +1429,16 @@ void ClientGC::IgnorePartyUnregister(GCMessageRead &messageRead)
 
 void ClientGC::HandlePartySearch(GCMessageRead &messageRead)
 {
+    if (UpdateCheck::Instance().Blocked())
+    {
+        if (UpdateCheck::Instance().ConnectionError())
+        {
+            CMsgConnectionStatus status;
+            status.set_status(GCConnectionStatus_NO_SESSION);
+            SendMessageToGame(false, k_EMsgGCClientConnectionStatus, status);
+        }
+        return;
+    }
     CMsgGCCStrike15_v2_Party_Search request;
     if (!messageRead.ReadProtobuf(request) || messageRead.JobId() == JobIdInvalid)
     {
@@ -1961,8 +1982,10 @@ void ClientGC::BuildMatchmakingHello(CMsgGCCStrike15_v2_MatchmakingGC2ClientHell
 
     message.mutable_global_stats()->set_main_post_url("");
 
-    // Do not set required_appid_version fields: archived clients interpret them as a minimum build
-    // and show "Game update required" when the advertised version is newer than their own.
+    if (const uint32_t forcedVersion = UpdateCheck::Instance().ForcedAppIdVersion())
+    {
+        message.mutable_global_stats()->set_required_appid_version(forcedVersion);
+    }
     message.mutable_global_stats()->set_pricesheet_version(PriceSheetVersion);
     message.mutable_global_stats()->set_twitch_streams_version(2);
     message.mutable_global_stats()->set_active_tournament_eventid(20);
@@ -2139,11 +2162,27 @@ void ClientGC::OnClientHello(GCMessageRead &messageRead)
     CMsgClientWelcome clientWelcome;
     BuildClientWelcome(clientWelcome, hello, csWelcome, mmHello);
 
+    if (UpdateCheck::Instance().ConnectionError() && !m_updateBlockReported)
+    {
+        m_updateBlockReported = true;
+        CMsgConnectionStatus status;
+        status.set_status(GCConnectionStatus_NO_SESSION);
+        SendMessageToGame(false, k_EMsgGCClientConnectionStatus, status);
+        Platform::Print("Updates: sent NO_SESSION\n");
+    }
+
     SendMessageToGame(false, k_EMsgGCClientWelcome, clientWelcome);
 
     // the real gc sends this a bit later when it has more info to put on it
     // however we have everything at our fingertips so send it right away
     SendMessageToGame(false, k_EMsgGCCStrike15_v2_MatchmakingGC2ClientHello, mmHello);
+
+    if (UpdateCheck::Instance().ConnectionError())
+    {
+        CMsgConnectionStatus status;
+        status.set_status(GCConnectionStatus_NO_SESSION);
+        SendMessageToGame(false, k_EMsgGCClientConnectionStatus, status);
+    }
 
     // send all ranks here as well, it's a bit back and forth with real gc
     SendRankUpdate();
