@@ -175,6 +175,7 @@ private:
     std::unordered_set<uint64_t> m_gameServerEquippedItems;
     std::atomic<int32_t> m_localUserId{};
     std::atomic<int32_t> m_cachedMusicKitMVPs{ -1 };
+    bool m_updateBlockReported{};
 
     // microtransactions, we only have one going at a time
     uint64_t m_transactionId{};

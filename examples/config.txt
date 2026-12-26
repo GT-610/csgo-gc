@@ -34,6 +34,18 @@
 // remove keys, cases, stickers, etc. after they've been used
 "destroy_used_items"	"1"
 
+// launcher-side: 1 (default) loads csgo_gc.dll and installs the local GC.
+// 0 skips loading the GC (vanilla mode). Command-line flags -gc and -nogc
+// (also /gc and /nogc) override this value.
+"enable_csgo_gc"	"1"
+
+// Local GC version used by updates_server manifest check.
+"version"	"1"
+
+// URL to manifest.json. When configured, startup checks manifest version and
+// blocks when unreachable or outdated.
+"updates_server"	""
+
 // steam related options
 
 // specifies what app id to use for the game. csgo/steam.inf is automatically modified if necessary, and the SteamAppId

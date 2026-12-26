@@ -59,6 +59,9 @@ public:
     // coordinator through the separately configured Source RCON listener.
     bool m_gcmmEnabled{ false };
 
+    uint32_t m_version{ 1 };
+    std::string m_updatesServer;
+
     std::string m_rconBindAddress{ "127.0.0.1" };
     uint16_t m_rconPort{ 37016 };
     std::string m_rconPassword;

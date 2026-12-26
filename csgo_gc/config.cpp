@@ -31,6 +31,8 @@ GCConfig::GCConfig()
     }
 
     m_logOutput = config.GetNumber("log_output", m_logOutput);
+    m_version = config.GetNumber("version", m_version);
+    m_updatesServer = config.GetString("updates_server", m_updatesServer);
 
     m_appIdOverride = config.GetNumber("appid_override", m_appIdOverride);
     m_showCsgoGCServersOnly = config.GetNumber("show_csgo_gc_servers_only", m_showCsgoGCServersOnly);
