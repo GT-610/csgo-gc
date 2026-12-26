@@ -18,6 +18,7 @@
 #include "mm_probe.h"
 #include "watch_passthrough.h"
 #include "gcmm_native.h"
+#include "update_check.h"
 #include "panorama.h"
 #include "platform.h"
 #include "rcon_server.h"
@@ -755,6 +756,8 @@ public:
                 ReportUnavailableGCInterface(STEAMUSER_INTERFACE_VERSION);
                 return;
             }
+
+            UpdateCheck::Instance().Run();
 
             s_clientGC = new GCWrapper<ClientGC, NetworkingClient>{
                 networkingMessages, pipe, user, steamId };

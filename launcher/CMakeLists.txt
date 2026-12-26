@@ -43,6 +43,13 @@ if (WIN32 OR (IS_32BIT AND NOT APPLE))
     launcher_target(srcds ON)
 endif()
 
+if (BUILD_TESTING)
+    add_executable(gc_launch_options_tests gc_launch_options_tests.cpp)
+    target_compile_features(gc_launch_options_tests PRIVATE cxx_std_20)
+    add_test(NAME gc_launch_options COMMAND gc_launch_options_tests)
+    set_tests_properties(gc_launch_options PROPERTIES TIMEOUT 15)
+endif()
+
 if (WIN32 AND BUILD_TESTING)
     add_executable(windows_gc_load_test windows_gc_load_test.cpp)
     add_dependencies(windows_gc_load_test csgo_gc)
