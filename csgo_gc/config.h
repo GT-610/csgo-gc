@@ -49,8 +49,9 @@ public:
     // Experimental Issue #192 NetworkingSockets probe. Off by default.
     bool m_networkingSocketsProbe{ false };
     bool m_networkingSocketsProbeSync{}; // Both peers must opt in. No Messages fallback.
-    // Keep Messages serving every peer and move one session to Sockets only
-    // after that peer offers to accept it. Safe to run on a live server.
+    // Server: keep Messages serving every peer and move one session to Sockets
+    // only after that peer offers to accept it. Probe-enabled clients answer
+    // automatically; this switch is not required on the player side.
     bool m_networkingSocketsProbeUpgrade{};
     bool m_networkingSocketsProbeBatchDeltas{}; // Client: pack adjacent queued SO deltas without waiting.
     bool m_networkingSocketsProbeDropFirstSnapshot{}; // Server fault injection before validation.

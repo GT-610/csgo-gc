@@ -117,23 +117,29 @@ void NetworkingServer::DrainSockets(SharedGC &gc)
             SendConnectMessage(event.peer, session, now);
             continue;
         }
-        if (event.handle != session.socket) continue;
+        // A synchronous ConnectP2P failure in upgrade mode publishes a Closed
+        // event with handle 0 (no SDK handle ever existed).
+        if (event.handle != session.socket
+            && !(event.type == Type::Closed && !event.handle && m_socketsProbe.UpgradeEnabled())) continue;
         if (event.type == Type::Closed)
         {
             session.socket = 0;
             session.transportGeneration = ++m_nextTransportGeneration;
             if (!m_socketsProbe.ForcedSync())
             {
-                // A failed dial is not a cache failure. Fall back to Messages and
-                // let the normal handshake carry this peer again.
+                // A failed socket is not a cache failure. Fall back to Messages
+                // and let this peer offer an upgrade again later.
                 session.transport = Transport::Messages;
                 session.connectAttempts = 0;
+                session.socketsRequested = false;
                 session.nextConnect = std::chrono::steady_clock::now();
                 Platform::Print("NetworkingServer: %llu fell back to Messages after losing its Sockets session (cache generation %llu, revision %llu)\n",
                     event.peer, session.cacheSyncId.generation, session.cacheRevision);
             }
             continue;
         }
+        // While a session is served over Sockets, Messages can still carry a
+        // stale Ready announcement. Never accept it on the same socket.
         const auto size = static_cast<uint32_t>(event.payload.size());
         GCMessageRead message{ 0, event.payload.data(), size };
         if (!message.IsValid()) continue;
@@ -160,6 +166,14 @@ void NetworkingServer::InterruptSocket(uint64_t steamId, ClientSession &session)
     m_socketsProbe.Interrupt(steamId, session.socket);
     session.socket = 0;
     session.transportGeneration = ++m_nextTransportGeneration;
+    if (!m_socketsProbe.ForcedSync())
+    {
+        // The socket is already marked dead locally; route control and status
+        // replies over Messages immediately instead of queueing them to handle 0
+        // until the peer's close event arrives.
+        session.transport = Transport::Messages;
+        session.socketsRequested = false;
+    }
 }
 
 bool NetworkingServer::InjectDeltaFault(uint64_t steamId, ClientSession &session,
@@ -251,7 +265,7 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
             InventorySync::Trace("duplicate", batch.revision, size);
             // A replay over the new Sockets connection shows the peer can send
             // inventory again. Messages keeps its own recovery state here.
-            if (m_socketsProbe.SyncEnabled()) session.transportRecoveryPending = false;
+            if (m_socketsProbe.SyncEnabled() && UseSockets(session)) session.transportRecoveryPending = false;
             SendStatus(steamId, session, StatusKind::BatchAck);
             return false;
         }
@@ -538,8 +552,10 @@ void NetworkingServer::ClientConnected(uint64_t steamId, const void *ticket, uin
     session.socketsRequested = false;
     session.injectedDeltaFaults = 0;
     // The first handshake is driven by Update, not by this callback: Steam
-    // invokes it from the auth hook, and nothing may send from there.
-    m_socketsProbe.ConnectToClient(steamId, session.authEpoch);
+    // invokes it from the auth hook, and nothing may send from there. Upgrade
+    // mode waits for the peer's Ready offer; forced/diagnostic probes retain
+    // their original dial-on-auth behavior.
+    if (!m_socketsProbe.UpgradeEnabled()) m_socketsProbe.ConnectToClient(steamId, session.authEpoch);
 }
 
 void NetworkingServer::ClientDisconnected(uint64_t steamId)

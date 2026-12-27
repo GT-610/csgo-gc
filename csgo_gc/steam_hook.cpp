@@ -2189,13 +2189,11 @@ static void StartPanoramaWatch()
 static void Hk_SteamAPI_RunCallbacks()
 {
     if (NetworkingSocketsProbe::ShouldPauseNormalCallbacks()) return;
-    // The GC worker owns the NetworkingSockets pump while the probe runs. Skip
-    // this pass rather than enter the interface from two threads; game-facing
-    // callbacks are only delayed by one frame. With the probe off this is a
-    // no-op and the stock pump is unchanged.
+    // The GC worker owns the NetworkingSockets pump while the probe runs. Only
+    // serialize Og_SteamAPI_RunCallbacks itself: skipping or locking the entire
+    // function also stalls Messages refresh, GC frames, MicroTxn timers and host
+    // events. With the probe off this is a no-op and the stock pump is unchanged.
     const bool serializedPump = NetworkingSocketsProbe::PumpSerialized();
-    NetworkingSocketsProbe::HostPumpLock pumpLock;
-    if (serializedPump && !pumpLock) return;
 
     const auto callbackPassStarted = std::chrono::steady_clock::now();
     std::optional<uint64_t> transactionToAuthorize;
@@ -2214,7 +2212,15 @@ static void Hk_SteamAPI_RunCallbacks()
 
     const bool traceCallbacks = GetConfig().m_networkingSyncTrace;
     const auto pumpAt = traceCallbacks ? InventorySync::TraceClock::now() : InventorySync::TraceClock::time_point{};
-    Og_SteamAPI_RunCallbacks();
+    if (serializedPump)
+    {
+        NetworkingSocketsProbe::HostPumpLock pumpLock;
+        if (pumpLock) Og_SteamAPI_RunCallbacks();
+    }
+    else
+    {
+        Og_SteamAPI_RunCallbacks();
+    }
     if (traceCallbacks)
     {
         static thread_local InventorySync::PumpTrace client;
@@ -2343,15 +2349,21 @@ static void Hk_SteamAPI_RunCallbacks()
 static void Hk_SteamGameServer_RunCallbacks()
 {
     const bool serializedPump = NetworkingSocketsProbe::PumpSerialized();
-    NetworkingSocketsProbe::HostPumpLock pumpLock;
-    if (serializedPump && !pumpLock) return;
     // Steam callbacks can release or replace s_serverGC. Keep the outer trace
     // independent of its lifetime and of any calls nested inside the pump.
     static thread_local ServerSteamTrace callbackTrace;
     auto &pump = callbackTrace.Begin(ServerSteamTrace::Op::Callbacks, 0);
     const bool traceCallbacks = GetConfig().m_networkingSyncTrace;
     const auto pumpAt = traceCallbacks ? InventorySync::TraceClock::now() : InventorySync::TraceClock::time_point{};
-    Og_SteamGameServer_RunCallbacks();
+    if (serializedPump)
+    {
+        NetworkingSocketsProbe::HostPumpLock pumpLock;
+        if (pumpLock) Og_SteamGameServer_RunCallbacks();
+    }
+    else
+    {
+        Og_SteamGameServer_RunCallbacks();
+    }
     callbackTrace.Finish(pump, 0);
     if (traceCallbacks)
     {

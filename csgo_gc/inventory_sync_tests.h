@@ -13,10 +13,35 @@ struct TestSteamNetworkingSockets final : ISteamNetworkingSockets
     std::vector<HSteamNetConnection> accepted;
     EResult acceptResult{ k_EResultOK };
     std::unordered_map<HSteamNetConnection, EResult> perHandleAccept;
+    std::vector<std::vector<uint8_t>> sent;
+    EResult sendResult{ k_EResultOK };
+    std::deque<SteamNetworkingMessage_t *> incoming;
+    unsigned polls{};
+    HSteamNetConnection lastHandle{};
+    HSteamNetPollGroup group{};
+    std::unordered_set<HSteamNetConnection> members;
+    bool failAssignment{};
+    bool dialFails{};
+
+    int Receive(HSteamNetConnection handle, SteamNetworkingMessage_t **out, int capacity)
+    {
+        ++polls;
+        int n = 0;
+        for (auto it = incoming.begin(); it != incoming.end() && n < capacity;)
+        {
+            if (handle ? (*it)->m_conn == handle : members.contains((*it)->m_conn))
+            {
+                out[n++] = *it;
+                it = incoming.erase(it);
+            }
+            else ++it;
+        }
+        return n;
+    }
     HSteamListenSocket CreateListenSocketIP(const SteamNetworkingIPAddr &, int, const SteamNetworkingConfigValue_t *) override { return 0; }
     HSteamNetConnection ConnectByIPAddress(const SteamNetworkingIPAddr &, int, const SteamNetworkingConfigValue_t *) override { return 0; }
     HSteamListenSocket CreateListenSocketP2P(int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
-    HSteamNetConnection ConnectP2P(const SteamNetworkingIdentity &, int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
+    HSteamNetConnection ConnectP2P(const SteamNetworkingIdentity &, int, int, const SteamNetworkingConfigValue_t *) override { return dialFails ? k_HSteamNetConnection_Invalid : ++lastHandle; }
     EResult AcceptConnection(HSteamNetConnection h) override
     {
         accepted.push_back(h);
@@ -29,10 +54,17 @@ struct TestSteamNetworkingSockets final : ISteamNetworkingSockets
     int64 GetConnectionUserData(HSteamNetConnection) override { return 0; }
     void SetConnectionName(HSteamNetConnection, const char *) override {}
     bool GetConnectionName(HSteamNetConnection, char *, int) override { return false; }
-    EResult SendMessageToConnection(HSteamNetConnection, const void *, uint32, int, int64 *) override { return k_EResultNoConnection; }
+    EResult SendMessageToConnection(HSteamNetConnection, const void *data, uint32 size, int, int64 *) override
+    {
+        auto bytes = static_cast<const uint8_t *>(data);
+        std::lock_guard lock{ sendMutex };
+        sent.emplace_back(bytes, bytes + size);
+        return sendResult;
+    }
+    std::mutex sendMutex;
     void SendMessages(int, SteamNetworkingMessage_t *const *, int64 *) override {}
     EResult FlushMessagesOnConnection(HSteamNetConnection) override { return k_EResultNoConnection; }
-    int ReceiveMessagesOnConnection(HSteamNetConnection, SteamNetworkingMessage_t **, int) override { return 0; }
+    int ReceiveMessagesOnConnection(HSteamNetConnection h, SteamNetworkingMessage_t **out, int n) override { return Receive(h, out, n); }
     bool GetConnectionInfo(HSteamNetConnection, SteamNetConnectionInfo_t *) override { return false; }
     bool GetQuickConnectionStatus(HSteamNetConnection, SteamNetworkingQuickConnectionStatus *) override { return false; }
     int GetDetailedConnectionStatus(HSteamNetConnection, char *, int) override { return 0; }
@@ -41,10 +73,22 @@ struct TestSteamNetworkingSockets final : ISteamNetworkingSockets
     bool GetIdentity(SteamNetworkingIdentity *) override { return false; }
     ESteamNetworkingAvailability InitAuthentication() override { return k_ESteamNetworkingAvailability_CannotTry; }
     ESteamNetworkingAvailability GetAuthenticationStatus(SteamNetAuthenticationStatus_t *) override { return k_ESteamNetworkingAvailability_CannotTry; }
-    HSteamNetPollGroup CreatePollGroup() override { return 0; }
-    bool DestroyPollGroup(HSteamNetPollGroup) override { return false; }
-    bool SetConnectionPollGroup(HSteamNetConnection, HSteamNetPollGroup) override { return false; }
-    int ReceiveMessagesOnPollGroup(HSteamNetPollGroup, SteamNetworkingMessage_t **, int) override { return 0; }
+    HSteamNetPollGroup CreatePollGroup() override { return group = 17; }
+    bool DestroyPollGroup(HSteamNetPollGroup g) override
+    {
+        if (!g || g != group) return false;
+        group = 0;
+        members.clear();
+        return true;
+    }
+    bool SetConnectionPollGroup(HSteamNetConnection h, HSteamNetPollGroup g) override
+    {
+        return !failAssignment && g && g == group && members.insert(h).second;
+    }
+    int ReceiveMessagesOnPollGroup(HSteamNetPollGroup g, SteamNetworkingMessage_t **out, int n) override
+    {
+        return g && g == group ? Receive(0, out, n) : -1;
+    }
     bool ReceivedRelayAuthTicket(const void *, int, SteamDatagramRelayAuthTicket *) override { return false; }
     int FindRelayAuthTicketForServer(const SteamNetworkingIdentity &, int, SteamDatagramRelayAuthTicket *) override { return 0; }
     HSteamNetConnection ConnectToHostedDedicatedServer(const SteamNetworkingIdentity &, int, int, const SteamNetworkingConfigValue_t *) override { return 0; }
@@ -92,6 +136,27 @@ static std::vector<uint8_t> Delta(uint64_t itemId = 1)
     object.set_version(17);
     object.set_object_data(item.SerializeAsString());
     return Bytes(GCMessageWrite{ k_ESOMsg_Update, object });
+}
+
+static std::vector<uint8_t> PaintedCache(uint64_t owner, float kit = 180.f)
+{
+    CSOEconItem sentinel;
+    sentinel.set_id(1000);
+    sentinel.set_def_index(7);
+    auto *slot = sentinel.add_equipped_state();
+    slot->set_new_class(2);
+    slot->set_new_slot(15);
+    auto *paint = sentinel.add_attribute();
+    paint->set_def_index(ItemSchema::AttributeTexturePrefab);
+    paint->set_value_bytes(&kit, sizeof(kit));
+    CMsgSOCacheSubscribed cache;
+    cache.set_version(1);
+    cache.mutable_owner_soid()->set_type(SoIdTypeSteamId);
+    cache.mutable_owner_soid()->set_id(owner);
+    auto *items = cache.add_objects();
+    items->set_type_id(SOTypeItem);
+    items->add_object_data(sentinel.SerializeAsString());
+    return Bytes(GCMessageWrite{ k_ESOMsg_CacheSubscribed, cache });
 }
 
 struct Fixture
@@ -498,24 +563,7 @@ struct SocketRecovery
             return server.CacheSyncId(ClientId) == id;
         };
         if (!connect()) return false;
-        CSOEconItem sentinel;
-        sentinel.set_id(1000);
-        sentinel.set_def_index(7);
-        auto *slot = sentinel.add_equipped_state();
-        slot->set_new_class(2);
-        slot->set_new_slot(15);
-        auto *paint = sentinel.add_attribute();
-        paint->set_def_index(ItemSchema::AttributeTexturePrefab);
-        const float kit = 180.f;
-        paint->set_value_bytes(&kit, sizeof(kit));
-        CMsgSOCacheSubscribed cache;
-        cache.set_version(1);
-        cache.mutable_owner_soid()->set_type(SoIdTypeSteamId);
-        cache.mutable_owner_soid()->set_id(ClientId);
-        auto *items = cache.add_objects();
-        items->set_type_id(SOTypeItem);
-        items->add_object_data(sentinel.SerializeAsString());
-        const auto snapshot = Bytes(GCMessageWrite{ k_ESOMsg_CacheSubscribed, cache });
+        const auto snapshot = PaintedCache(ClientId);
         InventorySync::Batch batch{ id, 0, 1, true, { snapshot } };
         if (!receive(Bytes(InventorySync::BuildBatch(batch)), handle) || !status(1) || delivered != batch.messages)
             return false;
@@ -553,6 +601,213 @@ struct SocketRecovery
                 || server.m_clients.at(ClientId).transportRecoveryPending) return false;
         }
         return delivered.front() == snapshot && !unused.receiveCalls && unused.sentPayloads.empty();
+    }
+
+    // Drop only the first application ACK for each new delta on a healthy
+    // connection. Drive the actual client timer, not an immediate test replay.
+    static bool LostAckTiming()
+    {
+        using namespace std::chrono_literals;
+        using Probe = NetworkingSocketsProbe;
+        TestSteamNetworkingMessages unused;
+        TestSteamNetworkingSockets wire;
+        NetworkingClient client{ &unused, &wire, nullptr, true, 0, false, 2000, true };
+        NetworkingServer server{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        ServerGC gc;
+        auto now = std::chrono::steady_clock::now();
+        server.ClientConnected(ClientId, Ticket, sizeof(Ticket), now);
+        auto &probe = server.m_socketsProbe;
+        auto &session = server.m_clients.at(ClientId);
+        probe.m_commands.clear();
+        probe.m_events.push_back({ Probe::EventType::Connected, ClientId, session.authEpoch, 1 });
+        server.DrainSockets(gc);
+        client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+        client.ApplyTicketChanges();
+        client.m_socketsProbe.m_clientConnection = 1;
+        client.m_socketsProbe.m_clientPeer = ServerId;
+        client.m_socketsProbe.m_active = true;
+        auto takeControl = [&]
+        {
+            if (probe.m_commands.size() != 1 || probe.m_commands.front().type != Probe::CommandType::Send) return false;
+            auto raw = std::move(probe.m_commands.front().payload);
+            probe.m_commands.clear();
+            probe.m_commandBytes = 0;
+            GCMessageRead read{ 0, raw.data(), static_cast<uint32_t>(raw.size()) };
+            return client.HandleMessage(nullptr, ServerId, read, now);
+        };
+        if (!takeControl() || !client.m_socketsProbe.Bound()) return false;
+        server.m_deltaFault = NetworkingServer::DeltaFault::DropAck;
+        server.m_deltaFaultCount = 8;
+        std::vector<std::vector<uint8_t>> expected{ PaintedCache(ClientId) }, delivered;
+        for (unsigned i = 0; i < 9; ++i) expected.push_back(Delta(i + 1));
+        for (const auto &payload : expected)
+            client.SendHostEvent({ static_cast<int>(HostEvent::NetMessage), ServerId, payload, client.m_gcEventGeneration }, now);
+        std::chrono::milliseconds worst{};
+        for (size_t i = 0; i < expected.size(); ++i)
+        {
+            if (wire.sent.size() != 1) return false;
+            auto raw = std::move(wire.sent.back());
+            wire.sent.clear();
+            const auto size = static_cast<uint32_t>(raw.size());
+            if (!server.HandleIncomingMessage(ClientId, raw.data(), size)) return false;
+            auto events = ValidateServerPayload(gc, ClientId, session.cacheSyncId.generation, raw.data(), size);
+            if (!events) return false;
+            for (const auto &event : *events)
+                if (event.type == static_cast<int>(HostEvent::ValidatedNetMessage))
+                    server.DeliverValidatedEvent(event, [&](uint32_t, std::vector<uint8_t> &&payload)
+                        { delivered.push_back(std::move(payload)); });
+            if (session.cacheRevision != i + 1 || delivered.size() != i + 1) return false;
+            if (i && i <= server.m_deltaFaultCount)
+            {
+                if (!probe.m_commands.empty()) return false;
+                const auto deadline = client.m_nextSend;
+                worst = std::max(worst, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now));
+                client.Pump(deadline - 1ms);
+                if (!wire.sent.empty()) return false;
+                now = deadline;
+                client.m_backoff.Refill(now);
+                client.Pump(now);
+                if (wire.sent.size() != 1 || wire.sent.front() != raw
+                    || server.HandleIncomingMessage(ClientId, raw.data(), size)) return false;
+                wire.sent.clear();
+            }
+            now += 50ms;
+            if (!takeControl() || client.m_cacheRevision != i + 1) return false;
+        }
+        std::printf("Sockets: 8 first ACKs omitted, max client retry deadline = %lld ms, deliveries = %zu\n",
+            static_cast<long long>(worst.count()), delivered.size());
+        if (worst > 1s || delivered != expected || !wire.sent.empty() || !wire.closed.empty()
+            || !unused.sentPayloads.empty() || !client.m_inFlight.empty() || client.m_pendingBytes) return false;
+
+        // An SDK refusal and then sustained silence are NOT progress. A stale
+        // status cannot grant another fast send or release a later revision.
+        wire.sendResult = k_EResultLimitExceeded;
+        client.SendHostEvent({ static_cast<int>(HostEvent::NetMessage), ServerId, Delta(11), client.m_gcEventGeneration }, now);
+        if (wire.sent.size() != 1 || client.m_nextSend < now + 1500ms) return false;
+        wire.sendResult = k_EResultOK;
+        for (unsigned retry = 1; retry <= 5; ++retry)
+        {
+            now = client.m_nextSend;
+            client.Pump(now);
+            const auto next = client.m_nextSend;
+            auto stale = InventorySync::BuildStatus({ session.cacheSyncId, session.cacheRevision, true });
+            GCMessageRead read{ 0, stale.Data(), stale.Size() };
+            if (!client.HandleMessage(nullptr, ServerId, read, now) || client.m_nextSend != next
+                || next < now + 3s || wire.sent.size() != retry + 1 || wire.sent.back() != wire.sent.front()) return false;
+        }
+        return client.m_nextSend >= now + 45s && client.m_cacheRevision == expected.size();
+    }
+
+    struct Incoming : SteamNetworkingMessage_t
+    {
+        Incoming() = default;
+        std::vector<uint8_t> body;
+        int releases{};
+
+        void Queue(TestSteamNetworkingSockets &wire, HSteamNetConnection handle, std::vector<uint8_t> payload)
+        {
+            m_conn = handle;
+            body = std::move(payload);
+            m_pData = body.data();
+            m_cbSize = static_cast<int>(body.size());
+            m_pfnRelease = [](SteamNetworkingMessage_t *m) { ++static_cast<Incoming *>(m)->releases; };
+            wire.incoming.push_back(this);
+        }
+    };
+
+    static bool PollGroupBoundaries()
+    {
+        using Probe = NetworkingSocketsProbe;
+        TestSteamNetworkingSockets wire;
+        Probe probe{ Probe::Role::Server };
+        probe.Configure(&wire, nullptr, true, 0, false, 2000, true);
+        probe.ConnectToClient(ClientId, 1);
+        probe.ProcessCommands();
+        if (!wire.group || !wire.members.contains(1)) return false;
+        Incoming packets[7]{};
+        for (unsigned i = 0; i < 5; ++i)
+            packets[i].Queue(wire, 1, std::vector<uint8_t>(InventorySync::MaxPacketBytes, static_cast<uint8_t>(i)));
+        probe.ReceiveMessages();
+        if (wire.incoming.size() != 1 || packets[4].releases || probe.m_eventBytes != InventorySync::MaxPendingBytes) return false;
+        auto first = probe.Drain();
+        if (first.size() != 4) return false;
+        for (unsigned i = 0; i < 4; ++i)
+            if (first[i].payload != packets[i].body || packets[i].releases != 1) return false;
+        // Emulate a late packet still in the group after the old handle retired.
+        probe.DisconnectClient(ClientId);
+        probe.ConnectToClient(ClientId, 2);
+        probe.ProcessCommands();
+        packets[5].Queue(wire, 2, PaintedCache(ClientId));
+        probe.ReceiveMessages();
+        auto next = probe.Drain();
+        if (next.size() != 1 || next[0].epoch != 2 || next[0].payload != packets[5].body
+            || packets[4].releases != 1 || packets[5].releases != 1) return false;
+        wire.failAssignment = true;
+        probe.ConnectToClient(ClientId + 1, 3);
+        probe.ProcessCommands();
+        if (wire.group || !wire.members.empty()) return false;
+        packets[5].Queue(wire, 2, PaintedCache(ClientId));
+        packets[6].Queue(wire, 3, PaintedCache(ClientId + 1));
+        probe.ReceiveMessages();
+        next = probe.Drain();
+        return next.size() == 2 && next[0].peer != next[1].peer && packets[5].releases == 2
+            && packets[6].releases == 1 && wire.incoming.empty();
+    }
+
+    static bool ConcurrentJoins()
+    {
+        using Probe = NetworkingSocketsProbe;
+        TestSteamNetworkingMessages unused;
+        TestSteamNetworkingSockets wire;
+        NetworkingServer server{ &unused, &wire, nullptr, true, 0, false, 2000, true };
+        auto &probe = server.m_socketsProbe;
+        ServerGC gc;
+        constexpr unsigned peers = 32;
+        Incoming packets[peers]{};
+        for (unsigned i = 0; i < peers; ++i)
+            server.ClientConnected(ClientId + i, Ticket, sizeof(Ticket));
+        if (wire.lastHandle || wire.polls || !wire.sent.empty()) return false; // host only queued work
+        probe.ProcessCommands();
+        if (wire.lastHandle != peers) return false;
+        probe.ReceiveMessages();
+        const auto idle = wire.polls;
+        for (unsigned i = 0; i < peers; ++i)
+        {
+            const auto peer = ClientId + i;
+            const auto handle = probe.m_serverConnections.at(peer);
+            probe.Publish(Probe::EventType::Connected, peer, handle);
+            packets[i].Queue(wire, handle, Bytes(InventorySync::BuildBatch({ server.CacheSyncId(peer), 0, 1, true,
+                { PaintedCache(peer, 180.f + i) } })));
+        }
+        server.DrainSockets(gc);
+        if (probe.m_commands.size() != peers || !wire.sent.empty()) return false;
+        probe.ProcessCommands();
+        if (wire.sent.size() != peers) return false;
+        // A busy host has not drained the preceding wave. Reliable messages
+        // should stay in Steam, not be released and silently lost at Publish.
+        const auto filler = Delta();
+        for (int i = 0; i < 256; ++i)
+            probe.Publish(Probe::EventType::Payload, ClientId, 1, filler.data(), static_cast<uint32_t>(filler.size()));
+        probe.ReceiveMessages();
+        const auto remaining = wire.incoming.size();
+        std::printf("Sockets: %u peers, idle SDK receive calls = %u, retained while full = %zu\n", peers, idle, remaining);
+        if (probe.Drain().size() != 256 || remaining != peers || idle != 1) return false;
+        probe.ReceiveMessages();
+        if (!wire.incoming.empty()) return false;
+        auto events = CollectServerEvents(gc, [&] { server.DrainSockets(gc); });
+        if (!events) return false;
+        std::unordered_set<uint64_t> delivered;
+        for (const auto &event : *events)
+        {
+            if (event.type != static_cast<int>(HostEvent::ValidatedNetMessage)) continue;
+            if (event.id < ClientId || event.id >= ClientId + peers) return false;
+            const auto expected = PaintedCache(event.id, 180.f + static_cast<float>(event.id - ClientId));
+            if (!server.DeliverValidatedEvent(event, [&](uint32_t, std::vector<uint8_t> &&payload)
+                { if (payload == expected) delivered.insert(event.id); })) return false;
+        }
+        for (const auto &msg : packets) if (msg.releases != 1) return false;
+        return delivered.size() == peers && probe.m_commands.size() == peers && wire.sent.size() == peers
+            && unused.sentPayloads.empty() && !unused.receiveCalls;
     }
 
     static bool LateDeltaStatus()
@@ -811,16 +1066,215 @@ static bool ConnectExtensionPreservesLegacyPrefix()
 // compatibility contract: an older client simply never sends the offer.
 struct UpgradeNegotiation
 {
+    // Upgrade sessions run Update on the host thread and Tick on the GC worker.
+    // Both touch m_pending / m_pendingBytes / m_inFlight and ticket changes.
+    // Hammer them concurrently and verify the byte accounting never drifts.
+    static bool ConcurrentHostAndWorkerStayConsistent()
+    {
+        TestSteamNetworkingMessages wire;
+        TestSteamNetworkingSockets sockets;
+        NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        client.m_serverSteamId = ServerId;
+        client.m_cacheSyncId = { 77, 1 };
+        client.m_socketsProbe.m_clientConnection = 1;
+        client.m_socketsProbe.m_clientPeer = ServerId;
+        client.m_socketsProbe.m_bound.store(true, std::memory_order_release);
+        client.SetAuthTicket(7, Ticket, sizeof(Ticket));
+
+        // A tiny valid protobuf SOCache-like payload (private frames are fine:
+        // SendHostEvent only requires protobuf + SOCache type when batching).
+        std::vector<uint8_t> delta(64, 0x2A);
+        EventData hostEvent{ static_cast<int>(HostEvent::NetMessage), ServerId, delta };
+        hostEvent.generation = client.m_gcEventGeneration;
+
+        std::atomic<bool> stop{ false };
+        std::atomic<int> failures{ 0 };
+        ServerGC gc;
+        std::thread worker{ [&] {
+            while (!stop.load(std::memory_order_acquire))
+            {
+                client.Tick(gc);
+                std::this_thread::yield();
+            }
+        } };
+        const auto start = std::chrono::steady_clock::now();
+        uint32_t handle = 100;
+        while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds{ 250 })
+        {
+            hostEvent.generation = client.m_gcEventGeneration;
+            // Also feed valid music-kit state frames (non-protobuf private path)
+            // and ticket churn through their public entry points.
+            if ((handle & 3) == 0)
+            {
+                uint8_t frame[] = { 0, 0, 0, 0, 0 };
+                // k_EMsgNetworkMusicKitMVPState with a minimal header.
+                client.SendMessage(frame, sizeof(frame), std::chrono::steady_clock::now());
+            }
+            else
+            {
+                client.SendMessage(delta.data(), static_cast<uint32_t>(delta.size()), std::chrono::steady_clock::now());
+            }
+            client.SetAuthTicket(handle, Ticket, sizeof(Ticket));
+            if (handle % 5 == 0) client.ClearAuthTicket(handle);
+            if (handle % 16 == 0) client.HandleSessionFailed(ServerId);
+            ++handle;
+        }
+        stop.store(true, std::memory_order_release);
+        worker.join();
+
+        std::lock_guard<std::recursive_mutex> lock{ client.m_stateMutex };
+        size_t pendingBytes = 0;
+        auto copy = client.m_pending;
+        while (!copy.empty()) { pendingBytes += copy.front().size(); copy.pop(); }
+        if (pendingBytes != client.m_pendingBytes) failures.store(1);
+        client.m_socketsProbe.Stop();
+        return failures.load() == 0;
+    }
+    // After a Sockets session closes, the session falls back to Messages and
+    // must be able to upgrade again on a fresh client offer (not stay latched
+    // on socketsRequested, nor redial behind the offer gate).
+    static bool ReupgradesAfterSocketClose()
+    {
+        TestSteamNetworkingMessages wire;
+        TestSteamNetworkingSockets sockets;
+        NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        ServerGC gc;
+        server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+        AdvanceServerPasses(server);
+        auto &probe = server.m_socketsProbe;
+        const auto id = server.CacheSyncId(ClientId);
+        auto ready = InventorySync::BuildSocketsReady(id, InventorySync::TransportSockets);
+        // SocketsReady is handled internally by NetworkingServer and returns
+        // false ("do not forward to GC"), so assert the dial side effects.
+        server.HandleIncomingMessage(ClientId, ready.Data(), ready.Size());
+        probe.ProcessCommands();
+        if (sockets.lastHandle != 1) return false;
+        auto &session = server.m_clients.at(ClientId);
+        const auto epoch = session.authEpoch;
+        probe.m_events.push_back({ NetworkingSocketsProbe::EventType::Connected, ClientId, epoch, 1 });
+        server.DrainSockets(gc);
+        if (session.transport != NetworkingServer::Transport::Sockets || !session.socket) return false;
+
+        // Connection drops: back to Messages, no unrequested background redial,
+        // and a fresh Ready offer starts a new dial.
+        probe.m_events.push_back({ NetworkingSocketsProbe::EventType::Closed, ClientId, epoch, 1 });
+        server.DrainSockets(gc);
+        AdvanceServerPasses(server);
+        probe.ProcessCommands();
+        if (session.transport != NetworkingServer::Transport::Messages || session.socket
+            || session.socketsRequested || sockets.lastHandle != 1)
+        {
+            return false;
+        }
+
+        server.HandleIncomingMessage(ClientId, ready.Data(), ready.Size());
+        probe.ProcessCommands();
+        return sockets.lastHandle == 2 && probe.m_dials.at(ClientId).epoch == epoch;
+    }
+
+    static bool FailedUpgradeDialReleasesOfferSlot()
+    {
+        TestSteamNetworkingMessages wire;
+        TestSteamNetworkingSockets sockets;
+        sockets.dialFails = true;
+        NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        ServerGC gc;
+        server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+        auto &probe = server.m_socketsProbe;
+        const auto id = server.CacheSyncId(ClientId);
+        auto ready = InventorySync::BuildSocketsReady(id, InventorySync::TransportSockets);
+        server.HandleIncomingMessage(ClientId, ready.Data(), ready.Size());
+        if (!server.m_clients.at(ClientId).socketsRequested) return false;
+        probe.ProcessCommands();
+        server.DrainSockets(gc);
+        return !server.m_clients.at(ClientId).socketsRequested
+            && server.m_clients.at(ClientId).transport == NetworkingServer::Transport::Messages;
+    }
+
+    // A locally injected socket interruption must switch status replies to
+    // Messages immediately, even before the SDK posts the Closed event.
+    static bool InterruptSwitchesStatusToMessages()
+    {
+        TestSteamNetworkingMessages wire;
+        TestSteamNetworkingSockets sockets;
+        NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        ServerGC gc;
+        server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+        auto &probe = server.m_socketsProbe;
+        const auto epoch = server.m_clients.at(ClientId).authEpoch;
+        probe.m_events.push_back({ NetworkingSocketsProbe::EventType::Connected, ClientId, epoch, 1 });
+        server.DrainSockets(gc);
+        auto &session = server.m_clients.at(ClientId);
+        if (session.transport != NetworkingServer::Transport::Sockets || !session.socket) return false;
+        wire.sentPayloads.clear();
+        server.InterruptSocket(ClientId, session);
+        server.SendStatus(ClientId, session, NetworkingServer::StatusKind::BatchAck);
+        if (session.transport != NetworkingServer::Transport::Messages || session.socket
+            || wire.sentPayloads.size() != 1 || session.socketsRequested) return false;
+        // While socketless, a Messages replayed ACK path must not send to a stale handle.
+        return wire.closedSteamIds.empty();
+    }
+
+    // An upgrade-mode client still receives and answers the initial Messages
+    // handshake. Rejecting SteamNetworkingMessagesSessionRequest because the
+    // Sockets worker is enabled made that bootstrap impossible.
+    static bool AcceptsMessagesSessionInUpgrade()
+    {
+        TestSteamNetworkingMessages wire;
+        NetworkingClient client{ &wire, nullptr, nullptr, true, 0, false, 2000, false, false };
+        SteamNetworkingIdentity serverIdentity;
+        CSteamID gsSteamId{ 90100000000000001ull };
+        serverIdentity.SetSteamID(gsSteamId);
+        SteamNetworkingMessagesSessionRequest_t request{};
+        request.m_identityRemote = serverIdentity;
+        client.OnSessionRequest(&request);
+        return wire.acceptedSteamIds == std::vector<uint64_t>{ 90100000000000001ull };
+    }
+
+    // The player-facing configuration is just networking_sockets_probe=1.
+    // Receiving a server offer must announce readiness over Messages and leave
+    // the client ready to accept the subsequent Sockets dial, without making
+    // the client forced-Sockets (which would disable its Messages fallback).
+    static bool ClientAnswersWithProbeOnly()
+    {
+        TestSteamNetworkingMessages wire;
+        NetworkingClient client{ &wire, nullptr, nullptr, true, 0, false, 2000, false, false };
+        client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+        client.ApplyTicketChanges();
+        const InventorySync::SyncId id{ 42, 1 };
+        GCMessageWrite connect{ k_EMsgNetworkConnect };
+        connect.WriteUint32(sizeof(Ticket));
+        connect.WriteData(Ticket, sizeof(Ticket));
+        InventorySync::WriteConnectExtension(connect, id,
+            InventorySync::TransportMessages | InventorySync::TransportSockets);
+        GCMessageRead read{ 0, connect.Data(), connect.Size() };
+        const auto now = std::chrono::steady_clock::now();
+        if (!client.HandleMessage(nullptr, ServerId, read, now)) return false;
+        if (wire.sentPayloads.size() != 1) return false;
+        GCMessageRead sent{ 0, wire.sentPayloads[0].data(), static_cast<uint32_t>(wire.sentPayloads[0].size()) };
+        InventorySync::SyncId announced;
+        uint32_t transports{};
+        return InventorySync::ReadSocketsReady(sent, announced, transports)
+            && announced == id && transports == (InventorySync::TransportMessages | InventorySync::TransportSockets)
+            && client.m_socketsProbe.SyncEnabled() && !client.m_socketsProbe.ForcedSync()
+            && client.m_socketsProbe.UpgradeEnabled() && client.m_socketsProbe.m_allowIncoming
+            && !client.UseSockets();
+    }
+
     static bool Run()
     {
     using namespace std::chrono_literals;
     TestSteamNetworkingMessages wire;
-    NetworkingServer server{ &wire, nullptr, nullptr, true, 0, false, 2000, false, true };
+    TestSteamNetworkingSockets sockets;
+    NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
     server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
     AdvanceServerPasses(server);
     auto &probe = server.m_socketsProbe;
     if (!probe.UpgradeEnabled() || probe.ForcedSync()) return false;
-    probe.m_commands.clear();
+    // Execute queued work as the worker would. Authentication alone must not
+    // dial, create a connection, or spend dial state in upgrade mode.
+    probe.ProcessCommands();
+    if (sockets.lastHandle || sockets.polls || !probe.m_serverConnections.empty() || !probe.m_dials.empty()) return false;
 
     // A legacy peer only ever answers the content of the handshake. It must
     // keep its inventory over Messages and must not be dialled.
@@ -836,7 +1290,8 @@ struct UpgradeNegotiation
         || probe.m_commands.front().steamId != ClientId) return false;
 
     // A stale generation must not trigger a second dial.
-        probe.m_commands.clear();
+        probe.ProcessCommands();
+        if (sockets.lastHandle != 1 || probe.m_commands.size() || sockets.polls) return false;
         InventorySync::SyncId stale{ id.instance, id.generation - 1 };
         auto late = InventorySync::BuildSocketsReady(stale, InventorySync::TransportSockets);
         if (server.HandleIncomingMessage(ClientId, late.Data(), late.Size())) return false;

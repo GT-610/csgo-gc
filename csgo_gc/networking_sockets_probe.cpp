@@ -12,6 +12,7 @@ constexpr uint8_t ProbePong = 2;
 constexpr auto PingInterval = std::chrono::seconds{ 2 };
 constexpr auto PingExpiry = std::chrono::seconds{ 30 };
 constexpr auto SingleCloseDelay = std::chrono::seconds{ 8 };
+constexpr size_t MaxQueuedEvents = 256;
 constexpr int SingleCloseReason = k_ESteamNetConnectionEnd_AppException_Min + 47;
 using ProbeClock = std::chrono::steady_clock;
 // Serialises ISteamNetworkingSockets::RunCallbacks between the GC worker and
@@ -72,8 +73,12 @@ void NetworkingSocketsProbe::Configure(ISteamNetworkingSockets *sockets,
     // Forced sync owns the inventory transport outright. Upgrade mode runs the
     // same connection lifecycle but leaves Messages serving every other peer.
     m_forcedSync = enabled && sync;
-    m_upgrade = enabled && upgrade && !sync;
-    m_sync = enabled && (sync || upgrade);
+    // A player opts in with the probe switch alone and must still be able to
+    // answer an upgraded server's offer. Clients without forced sync therefore
+    // run the upgrade-capable worker; servers retain their separate switch so
+    // enabling a diagnostic probe does not offer Sockets to every player.
+    m_upgrade = enabled && !sync && (upgrade || m_role == Role::Client);
+    m_sync = m_forcedSync || m_upgrade;
     m_singleClose = enabled && singleClose;
     m_singleRedialDelay = std::chrono::milliseconds{ std::min(redialDelayMs, 30000u) };
     m_pauseCallbacksMs = std::min(pauseCallbacksMs, 120000u);
@@ -197,6 +202,8 @@ void NetworkingSocketsProbe::Stop()
     }
     for (const auto &[peer, connection] : m_serverConnections)
         m_sockets->CloseConnection(connection, 0, "probe stopped", false);
+    if (m_pollGroup) m_sockets->DestroyPollGroup(std::exchange(m_pollGroup, 0));
+    m_pollGroupFailed = false;
     m_serverConnections.clear();
     m_serverPeers.clear();
     m_dials.clear();
@@ -407,11 +414,26 @@ void NetworkingSocketsProbe::DialClient(uint64_t steamId)
     if (connection == k_HSteamNetConnection_Invalid)
     {
         Log("ConnectP2P failed", steamId);
+        if (m_upgrade)
+        {
+            // No SDK Closed callback will follow a failed ConnectP2P call.
+            // Tell the server immediately so it releases socketsRequested and
+            // keeps serving this session over Messages.
+            Publish(EventType::Closed, steamId, 0);
+            return;
+        }
         if (m_sync) Retry(steamId);
         return;
     }
     m_serverConnections[steamId] = connection;
     m_serverPeers[connection] = steamId;
+    if (m_sync && !m_pollGroupFailed)
+    {
+        if (!m_pollGroup) m_pollGroup = m_sockets->CreatePollGroup();
+        if (!m_pollGroup || !m_sockets->SetConnectionPollGroup(connection, m_pollGroup))
+            DisablePollGroup();
+        else InventorySync::TraceTransport("group_join");
+    }
     TraceSocket("dial", connection);
     Log("server initiated P2P connection", steamId, connection);
 }
@@ -745,17 +767,58 @@ void NetworkingSocketsProbe::AcceptIncoming(HSteamNetConnection connection, uint
                : "accepted authenticated game-server P2P probe", peer, connection);
 }
 
+void NetworkingSocketsProbe::DisablePollGroup()
+{
+    // Keep all peers on one receive path even when attaching a later
+    // connection fails. Destroying the group does not close the connections.
+    if (m_pollGroup) m_sockets->DestroyPollGroup(std::exchange(m_pollGroup, 0));
+    m_pollGroupFailed = true;
+    Log("poll group unavailable; polling individual Sockets connections");
+}
+
+int NetworkingSocketsProbe::ReceiveCapacity(int requested)
+{
+    if (!m_sync || m_role != Role::Server) return requested;
+    // The worker is the sole producer. The host can only free capacity while
+    // we're in Steam. Never hold this mutex across a Steam call, or consume
+    // reliable messages that we cannot publish to a temporarily stalled host.
+    std::lock_guard lock{ m_eventMutex };
+    if (m_events.size() >= MaxQueuedEvents) return 0;
+    // Payloads are bounded individually but may be as large as MaxPacketBytes.
+    // Reserve for the worst-case accepted message rather than average traffic.
+    const size_t packets = (InventorySync::MaxPendingBytes - m_eventBytes) / InventorySync::MaxPacketBytes;
+    return static_cast<int>(std::min({ static_cast<size_t>(requested), MaxQueuedEvents - m_events.size(), packets }));
+}
+
 void NetworkingSocketsProbe::ReceiveMessages()
 {
-    auto receive = [this](HSteamNetConnection connection, uint64_t peer)
+    auto receive = [this](HSteamNetConnection single, uint64_t singlePeer)
     {
         SteamNetworkingMessage_t *messages[8]{};
-        int count = 0;
-        for (int round = 0; round < 4 && (count = m_sockets->ReceiveMessagesOnConnection(connection, messages, 8)) > 0; ++round)
+        for (int left = 32; left > 0;)
         {
+            const int capacity = ReceiveCapacity(std::min(left, 8));
+            if (!capacity) break;
+            const int count = m_pollGroup ? m_sockets->ReceiveMessagesOnPollGroup(m_pollGroup, messages, capacity)
+                                          : m_sockets->ReceiveMessagesOnConnection(single, messages, capacity);
+            if (count < 0 && m_pollGroup) DisablePollGroup();
+            if (count <= 0) break;
+            left -= count;
             for (int i = 0; i < count; ++i)
             {
                 SteamNetworkingMessage_t *message = messages[i];
+                const auto connection = m_pollGroup ? message->m_conn : single;
+                auto peer = singlePeer;
+                if (m_pollGroup)
+                {
+                    const auto it = m_serverPeers.find(connection);
+                    if (it == m_serverPeers.end())
+                    {
+                        message->Release();
+                        continue;
+                    }
+                    peer = it->second;
+                }
                 if (message->GetSize() == sizeof(ProbeFrame))
                 {
                     ProbeFrame frame{};
@@ -787,12 +850,17 @@ void NetworkingSocketsProbe::ReceiveMessages()
                 }
                 message->Release();
             }
+            if (count < capacity) break;
         }
     };
 
     if (m_role == Role::Client)
     {
         if (m_clientConnection && (!m_sync || IsActive())) receive(m_clientConnection, m_clientPeer);
+    }
+    else if (m_pollGroup)
+    {
+        if (!m_serverConnections.empty()) receive(0, 0);
     }
     else
     {
@@ -807,7 +875,7 @@ void NetworkingSocketsProbe::Publish(EventType type, uint64_t peer, HSteamNetCon
     std::lock_guard lock{ m_eventMutex };
     // Never drop lifecycle events behind a burst of payloads. Unacknowledged
     // batches and handshakes can be retried if the game thread stalls.
-    if (type == EventType::Payload && (m_events.size() >= 256 || m_eventBytes + size > InventorySync::MaxPendingBytes)) return;
+    if (type == EventType::Payload && (m_events.size() >= MaxQueuedEvents || m_eventBytes + size > InventorySync::MaxPendingBytes)) return;
     auto &event = m_events.emplace_back(SocketEvent{ type, peer,
         m_role == Role::Server ? m_dials.at(peer).epoch : 0, handle });
     if (size)
@@ -866,6 +934,9 @@ void NetworkingSocketsProbe::ServiceSync(ProbeClock::time_point now)
     }
     // One dial per tick. A retry that already failed yields to a peer that has
     // never connected, and a redial storm cannot rebuild every session at once.
+    // Upgrade sessions redial only on a fresh Ready offer; they have a working
+    // Messages fallback and must not keep a closed socket redialing behind it.
+    if (m_upgrade) return;
     const DialState *best = nullptr;
     uint64_t bestPeer = 0;
     for (const auto &entry : m_dials)

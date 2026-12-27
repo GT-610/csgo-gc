@@ -58,8 +58,11 @@ void NetworkingClient::ApplyTicketChanges()
 void NetworkingClient::Tick(SharedGC &gc)
 {
     if (!m_socketsProbe.SyncEnabled()) return m_socketsProbe.Tick();
-    ApplyTicketChanges();
     m_socketsProbe.Tick();
+    // Never hold m_stateMutex across the SDK RunCallbacks pump. Keep pump and
+    // client state locking strictly separate so neither thread can invert them.
+    std::lock_guard lock{ m_stateMutex };
+    ApplyTicketChanges();
     const auto now = std::chrono::steady_clock::now();
     if (std::exchange(m_clearGCContext, false))
         gc.PostToGC(GCEvent::SOCacheRequest, 0, nullptr, 0, m_gcEventGeneration);
@@ -101,6 +104,8 @@ void NetworkingClient::SetNetworkingMessages(ISteamNetworkingMessages *networkin
 void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_point now)
 {
     if (m_socketsProbe.ForcedSync()) return;
+    std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
+    if (m_socketsProbe.SyncEnabled()) lock.lock();
     if (m_clearGCContext && gc)
     {
         gc->PostToGC(GCEvent::SOCacheRequest, 0, nullptr, 0, m_gcEventGeneration);
@@ -126,6 +131,8 @@ void NetworkingClient::HandleIncomingMessage(ClientGC *gc, uint64_t steamId, con
     std::chrono::steady_clock::time_point now)
 {
     if (m_socketsProbe.ForcedSync() || size > InventorySync::MaxPacketBytes) return;
+    std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
+    if (m_socketsProbe.SyncEnabled()) lock.lock();
     GCMessageRead message{ 0, data, size };
     if (!message.IsValid()) return;
     if (HandleMessage(gc, steamId, message, now)) return;
@@ -273,8 +280,13 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
                 m_cacheSyncId.instance, m_cacheSyncId.generation, m_cacheRevision);
             if (m_cacheRevision == 1) m_socketsProbe.ArmSingleClose(steamId);
         }
-        if (m_socketsProbe.SyncEnabled())
+        if (UseSockets())
+        {
             m_lastCommittedSocketsBatch = std::move(m_inFlight);
+            // Only a new commit proves forward progress. Isolated ACK losses
+            // on different revisions must not consume one outage's budget.
+            m_backoff = {};
+        }
         m_inFlight.clear();
         m_retryPending = false;
         m_backoff.Healthy(now);
@@ -348,11 +360,18 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
     if (UseSockets() && !m_socketsProbe.Bound()) return;
     auto send = [&](const void *data, uint32_t size)
     {
+        const bool firstBatchSend = UseSockets() && !m_retryPending && !m_inFlight.empty();
         if (m_retryPending) m_backoff.Retried();
         const auto result = SendRaw(data, size);
         if (result != k_EResultOK) m_backoff.Interrupted();
         m_retryPending = true;
-        m_nextSend = now + m_backoff.Delay(RetrySeed());
+        // One early replay for a small, accepted Sockets envelope. Never
+        // accelerate a saturated SDK send queue, a resync, a Messages fallback,
+        // or repeated silence after the first retry.
+        const auto delay = firstBatchSend && result == k_EResultOK && size <= 16 * 1024
+            ? NetRetry::Jitter(std::chrono::milliseconds{ 600 }, RetrySeed(), 1)
+            : m_backoff.Delay(RetrySeed());
+        m_nextSend = now + delay;
         return result;
     };
     if (m_resync)
@@ -394,6 +413,8 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 
 void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady_clock::time_point now)
 {
+    std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
+    if (m_socketsProbe.SyncEnabled()) lock.lock();
     if (!m_serverSteamId || event.id != m_serverSteamId || event.generation != m_gcEventGeneration) return;
     GCMessageRead message{ 0, event.buffer.data(), static_cast<uint32_t>(event.buffer.size()) };
     if (!message.IsValid()) return;
@@ -456,6 +477,8 @@ void NetworkingClient::FlushOrdinary(std::chrono::steady_clock::time_point now)
 void NetworkingClient::SendMessage(const void *data, uint32_t size, std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId) return;
+    std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
+    if (m_socketsProbe.SyncEnabled()) lock.lock();
     if (UseSockets())
     {
         SendRaw(data, size);
@@ -522,6 +545,7 @@ void NetworkingClient::RemoveTicket(uint32_t handle)
 void NetworkingClient::HandleSessionFailed(uint64_t steamId)
 {
     if (m_socketsProbe.ForcedSync() || !steamId || steamId != m_serverSteamId) return;
+    std::lock_guard lock{ m_stateMutex };
 
     ++m_transportGeneration;
     // A failure never refills the retry budget or moves the next probe earlier.
@@ -538,7 +562,12 @@ void NetworkingClient::HandleSessionFailed(uint64_t steamId)
 
 void NetworkingClient::OnSessionRequest(SteamNetworkingMessagesSessionRequest_t *param)
 {
-    if (!m_socketsProbe.SyncEnabled() && param->m_identityRemote.GetSteamID().BGameServerAccount())
+    // Upgrade mode keeps serving inventory over Messages until Sockets is
+    // actually bound (and falls back to Messages afterwards). Only forced sync
+    // refuses Messages sessions. Previously SyncEnabled() also matched upgrade
+    // mode, so a probe-enabled client never accepted the server's Messages
+    // bootstrap and every session died with "App did not respond".
+    if (!m_socketsProbe.ForcedSync() && param->m_identityRemote.GetSteamID().BGameServerAccount())
         m_networkingMessages->AcceptSessionWithUser(param->m_identityRemote);
 }
 

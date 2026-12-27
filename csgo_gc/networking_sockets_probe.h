@@ -132,6 +132,8 @@ private:
     void DialClient(uint64_t steamId);
     void AcceptIncoming(HSteamNetConnection connection, uint64_t peer,
         std::chrono::steady_clock::time_point callbackAt);
+    void DisablePollGroup();
+    int ReceiveCapacity(int requested);
     void ReceiveMessages();
     void Publish(EventType type, uint64_t peer, HSteamNetConnection handle,
         const void *data = nullptr, uint32_t size = 0);
@@ -149,6 +151,8 @@ private:
     bool m_pauseOnClose{};
     uint32_t m_redialTimeoutMs{};
     HSteamListenSocket m_listenSocket{};
+    HSteamNetPollGroup m_pollGroup{};
+    bool m_pollGroupFailed{};
     HSteamNetConnection m_clientConnection{};
     uint64_t m_clientPeer{};
     // Worker-only, bounded even when the SDK never reports a final None event.
@@ -175,7 +179,7 @@ private:
     bool m_upgrade{};
     bool m_forcedSync{};
     bool m_allowIncoming{};
-    bool m_bound{};
+    std::atomic<bool> m_bound{};
     bool m_pauseStarted{};
     std::chrono::steady_clock::time_point m_bindDeadline{};
     std::vector<PendingIncoming> m_pendingIncoming;

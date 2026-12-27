@@ -41,6 +41,7 @@ public:
 
 private:
     friend struct SyncTests::SocketRecovery;
+    friend struct SyncTests::UpgradeNegotiation;
     void ApplyTicketChanges();
     // Tells a Sockets-capable server that this peer will accept a dial. Sent
     // over Messages so a peer running an older build simply never answers.
@@ -94,6 +95,11 @@ private:
     std::vector<std::pair<uint32_t, std::vector<uint8_t>>> m_ticketChanges;
 
     NetRetry::OrdinaryQueue m_ordinary;
+    // Guards cache revision, pending/in-flight envelopes, tickets and generation
+    // counters when an upgrade session runs the host Update and the GC worker Tick
+    // concurrently. Never hold this while calling m_socketsProbe.Tick(), which takes
+    // the host callback pump mutex.
+    std::recursive_mutex m_stateMutex;
 
     STEAM_CALLBACK(NetworkingClient, OnSessionRequest,
         SteamNetworkingMessagesSessionRequest_t, m_sessionRequest);
