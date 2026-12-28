@@ -6226,6 +6226,7 @@ int main(int argc, char **argv)
         { "StaleDialClosureIgnored", SyncTests::UpgradeNegotiation::StaleDialClosureIgnored },
         { "CancelAuthBlocksSendsUntilApplied", SyncTests::UpgradeNegotiation::CancelAuthBlocksSendsUntilApplied },
         { "CancelGateSurvivesOlderBatch", SyncTests::UpgradeNegotiation::CancelGateSurvivesOlderBatch },
+        { "CancelDuringHandshakeBlocksAfterPublish", SyncTests::UpgradeNegotiation::CancelDuringHandshakeBlocksAfterPublish },
         { "UnrelatedTicketCancelKeepsTraffic", SyncTests::UpgradeNegotiation::UnrelatedTicketCancelPreservesActiveTraffic },
         { "CancelledEventReleasesBacklogSlot", SyncTests::UpgradeNegotiation::CancelledEventReleasesBacklogSlot },
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },

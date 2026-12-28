@@ -1360,7 +1360,77 @@ struct UpgradeNegotiation
         if (!client.m_ticketRevocationPending.load()) return false;
         if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultNoConnection) return false;
         client.ApplyTicketChanges();
+        if (client.m_ticketRevocationPending.load() || client.m_serverSteamId) return false;
+
+        // Interleaving window: ticket peer is associated before m_serverSteamId
+        // is published, and cancellation lands inside that window.
+        client.SetAuthTicket(4, Ticket, sizeof(Ticket));
+        client.ApplyTicketChanges();
+        client.m_tickets[4].steamId = ServerId;
+        {
+            std::lock_guard lock{ client.m_ticketMutex };
+            client.m_ticketPeers[4] = ServerId;
+        }
+        client.m_serverSteamId = 0;
+        client.ClearAuthTicket(4);
+        if (!client.m_ticketRevocationPending.load()) return false;
+        client.PublishServer(ServerId);
+        if (!client.m_ticketRevocationPending.load()) return false;
+        if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultNoConnection) return false;
+        client.ApplyTicketChanges();
         return !client.m_ticketRevocationPending.load() && !client.m_serverSteamId;
+    }
+
+    // Cancellation during the first-handshake window, both before ticket-peer
+    // association and after association before server publication, must still
+    // block sends once the server is published until removal is applied.
+    static bool CancelDuringHandshakeBlocksAfterPublish()
+    {
+        // (a) Cancellation lands before ticket-peer association.
+        {
+            TestSteamNetworkingMessages wire;
+            TestSteamNetworkingSockets sockets;
+            NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+            client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+            client.ApplyTicketChanges();
+            client.ClearAuthTicket(1);
+            if (client.m_ticketRevocationPending.load()) return false; // peer unknown, nothing published
+
+            GCMessageWrite connect{ k_EMsgNetworkConnect };
+            connect.WriteUint32(sizeof(Ticket));
+            connect.WriteData(Ticket, sizeof(Ticket));
+            InventorySync::WriteConnectExtension(connect, { 77, 1 },
+                InventorySync::TransportMessages | InventorySync::TransportSockets);
+            GCMessageRead read{ 0, connect.Data(), connect.Size() };
+            client.HandleMessage(nullptr, ServerId, read, std::chrono::steady_clock::now());
+            if (client.m_serverSteamId.load() != ServerId || !client.m_ticketRevocationPending.load()) return false;
+            if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultNoConnection) return false;
+            // AnnounceSockets inside the handshake must also be gated.
+            if (!wire.sentPayloads.empty()) return false;
+            client.ApplyTicketChanges();
+            if (client.m_ticketRevocationPending.load() || client.m_serverSteamId) return false;
+        }
+        // (b) Cancellation lands after peer association, before server publication.
+        {
+            TestSteamNetworkingMessages wire;
+            TestSteamNetworkingSockets sockets;
+            NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+            client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+            client.ApplyTicketChanges();
+            client.m_tickets[1].steamId = ServerId;
+            {
+                std::lock_guard lock{ client.m_ticketMutex };
+                client.m_ticketPeers[1] = ServerId;
+            }
+            client.m_serverSteamId = 0;
+            client.ClearAuthTicket(1);
+            client.PublishServer(ServerId);
+            if (!client.m_ticketRevocationPending.load()) return false;
+            if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultNoConnection) return false;
+            client.ApplyTicketChanges();
+            if (client.m_ticketRevocationPending.load() || client.m_serverSteamId) return false;
+        }
+        return true;
     }
 
     // A batch detached before a newer cancellation must not acknowledge that
@@ -1459,25 +1529,56 @@ struct UpgradeNegotiation
         }
         client.m_serverSteamId = ServerId;
         client.m_cacheSyncId = { 43, 1 };
-        const uint64_t generation = client.m_gcEventGeneration;
-        EventData event{ static_cast<int>(HostEvent::NetMessage), ServerId, Delta(601), generation };
-        if (client.RouteNetMessage(event)) return false;
+        const uint64_t oldGeneration = client.m_gcEventGeneration;
+        EventData oldEvent{ static_cast<int>(HostEvent::NetMessage), ServerId, Delta(601), oldGeneration };
+        if (client.RouteNetMessage(oldEvent)) return false;
         if (client.m_hostQueuedNetMessages.load() != 1) return false;
 
+        // Cancel before draining the old event: the backlog slot must still be
+        // released when the host later delivers it.
         client.ClearAuthTicket(1);
         if (!client.m_ticketRevocationPending.load()) return false;
-        client.SendHostEvent(event);
-        if (client.m_hostQueuedNetMessages.load() != 0) return false;
         client.ApplyTicketChanges();
+        client.SendHostEvent(oldEvent);
+        if (client.m_hostQueuedNetMessages.load() != 0) return false;
 
+        // Reauthorize and queue a new snapshot on the host, plus an old
+        // still-undelivered event from before the session reset.
         client.SetAuthTicket(3, Ticket, sizeof(Ticket));
         client.ApplyTicketChanges();
         client.m_tickets[3].steamId = ServerId;
+        {
+            std::lock_guard lock{ client.m_ticketMutex };
+            client.m_ticketPeers[3] = ServerId;
+        }
         client.m_serverSteamId = ServerId;
         client.m_cacheSyncId = { 44, 1 };
+        client.m_waitingSnapshot = true;
+        client.m_gcEventGeneration++;
+        CMsgSOCacheSubscribed snapshot;
+        snapshot.set_version(1);
+        EventData newSnapshot{ static_cast<int>(HostEvent::NetMessage), ServerId,
+            Bytes(GCMessageWrite{ k_ESOMsg_CacheSubscribed, snapshot }), client.m_gcEventGeneration };
+        client.m_hostQueuedNetMessages.fetch_add(1, std::memory_order_release); // old queued event
+        if (client.RouteNetMessage(newSnapshot)) return false; // queues behind old slot (count = 2)
+        if (client.m_hostQueuedNetMessages.load() != 2) return false;
+
+        // Old event arrives first and fails its generation check after releasing
+        // its own slot; the new snapshot's slot must still be counted.
+        client.SendHostEvent(oldEvent);
+        if (client.m_hostQueuedNetMessages.load() != 1 || client.m_waitingSnapshot != true) return false;
+
+        // With Sockets now bound, a later delta must NOT bypass the queued snapshot.
         client.m_socketsProbe.m_bound.store(true, std::memory_order_release);
         EventData next{ static_cast<int>(HostEvent::NetMessage), ServerId, Delta(602), client.m_gcEventGeneration };
-        return client.RouteNetMessage(next) && client.m_hostQueuedNetMessages.load() == 0;
+        if (client.RouteNetMessage(next)) return false; // must queue on host behind snapshot
+        if (client.m_hostQueuedNetMessages.load() != 2 || !client.m_pending.empty() || !client.m_inFlight.empty())
+            return false;
+
+        // Once the snapshot drains, the backlog empties and deltas flow cleanly.
+        client.SendHostEvent(newSnapshot);
+        client.SendHostEvent(next);
+        return client.m_hostQueuedNetMessages.load() == 0 && !client.m_waitingSnapshot;
     }
 
     // An SDK refusal for a full queue must not drop the frame: it stays first

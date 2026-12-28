@@ -64,16 +64,45 @@ void NetworkingClient::ApplyDetachedTicketChanges(uint64_t batchSeq,
         if (!ticket.empty()) m_tickets[handle].buffer = std::move(ticket);
     }
     if (!changes.empty()) m_socketsProbe.AllowIncoming(!m_tickets.empty());
-    // Only acknowledge revocations queued at or before this batch was detached.
+    // Only acknowledge cancellations queued at or before this batch was detached.
     // A cancellation posted after the detach keeps the gate closed until its
     // own removal is applied.
     std::lock_guard lock{ m_ticketMutex };
-    for (auto it = m_activeRevocationSeqs.begin(); it != m_activeRevocationSeqs.end();)
+    for (auto it = m_pendingCancellations.begin(); it != m_pendingCancellations.end();)
     {
-        if (it->second <= batchSeq) it = m_activeRevocationSeqs.erase(it);
+        if (it->second <= batchSeq) it = m_pendingCancellations.erase(it);
         else ++it;
     }
-    m_ticketRevocationPending.store(!m_activeRevocationSeqs.empty(), std::memory_order_release);
+    RefreshRevocationGateLocked();
+}
+
+void NetworkingClient::PublishServer(uint64_t steamId)
+{
+    // Publish and reconcile the gate in one critical section, so a cancellation
+    // recorded before or during this handshake is already gating before any
+    // caller can send to steamId.
+    std::lock_guard lock{ m_ticketMutex };
+    m_serverSteamId.store(steamId, std::memory_order_release);
+    RefreshRevocationGateLocked();
+}
+
+void NetworkingClient::RefreshRevocationGateLocked()
+{
+    const uint64_t server = m_serverSteamId.load(std::memory_order_acquire);
+    bool blocked = false;
+    for (const auto &[handle, seq] : m_pendingCancellations)
+    {
+        const auto peer = m_ticketPeers.find(handle);
+        const uint64_t bound = (peer != m_ticketPeers.end()) ? peer->second : 0;
+        // While no server is published yet, a cancellation of a ticket already
+        // bound to some server pre-arms the gate for that binding.
+        if (server ? (bound == server) : (bound != 0))
+        {
+            blocked = true;
+            break;
+        }
+    }
+    m_ticketRevocationPending.store(blocked, std::memory_order_release);
 }
 
 void NetworkingClient::Tick(SharedGC &gc)
@@ -196,6 +225,7 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
                 {
                     std::lock_guard lock{ m_ticketMutex };
                     m_ticketPeers[handle] = steamId;
+                    RefreshRevocationGateLocked();
                 }
                 validTicket = true;
                 break;
@@ -258,7 +288,7 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
         m_failureRecorded = false;
         m_cacheSyncId = id;
         if (m_serverSteamId != steamId) ++m_transportGeneration;
-        m_serverSteamId = steamId;
+        PublishServer(steamId);
         if (m_socketsProbe.SyncEnabled()) m_socketsProbe.BindClient(steamId);
         else NetworkingSocketsProbe::SetClientExpectedPeer(steamId);
         AnnounceSockets(connect.transports);
@@ -570,15 +600,10 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
     if (m_socketsProbe.SyncEnabled())
     {
         std::lock_guard lock{ m_ticketMutex };
-        const auto peer = m_ticketPeers.find(handle);
-        // Removing an unbound or unrelated ticket does not reset the active
-        // session (see RemoveTicket); only gate sends to the affected server.
-        const uint64_t server = m_serverSteamId.load(std::memory_order_acquire);
         const uint64_t seq = ++m_ticketChangeSeq;
         m_ticketChanges.push_back({ handle, {} });
-        if (server && peer != m_ticketPeers.end() && peer->second == server)
-            m_activeRevocationSeqs[handle] = seq;
-        m_ticketRevocationPending.store(!m_activeRevocationSeqs.empty(), std::memory_order_release);
+        m_pendingCancellations[handle] = seq;
+        RefreshRevocationGateLocked();
         return;
     }
     RemoveTicket(handle);
@@ -597,7 +622,6 @@ void NetworkingClient::RemoveTicket(uint32_t handle)
         {
             m_serverSteamId = 0;
             m_cacheSyncId = {};
-            m_hostQueuedNetMessages.store(0, std::memory_order_release);
             m_retiredInstances.clear();
             ClearPending();
             m_backoff = {};

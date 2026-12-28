@@ -50,6 +50,10 @@ private:
     // over Messages so a peer running an older build simply never answers.
     void AnnounceSockets(uint32_t transports);
     void RemoveTicket(uint32_t handle);
+    void PublishServer(uint64_t steamId);
+    // Called with m_ticketMutex held: recomputes the outbound send gate from
+    // unapplied cancellations and the active server.
+    void RefreshRevocationGateLocked();
     bool HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRead &message,
         std::chrono::steady_clock::time_point now);
     // overMessages forces the Messages path even when this session has been
@@ -108,8 +112,10 @@ private:
     // Guarded by m_ticketMutex. Sequence numbers prevent a batch detached
     // before a newer cancellation from clearing that cancellation's gate, and
     // m_ticketPeers scopes cancellation suppression to the affected session.
+    // Every unapplied cancellation is recorded here (even if its ticket peer is
+    // not yet associated), then reconciled at association and publication.
     uint64_t m_ticketChangeSeq{};
-    std::unordered_map<uint32_t, uint64_t> m_activeRevocationSeqs;
+    std::unordered_map<uint32_t, uint64_t> m_pendingCancellations;
     std::unordered_map<uint32_t, uint64_t> m_ticketPeers;
 
     NetRetry::OrdinaryQueue m_ordinary;
