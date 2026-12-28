@@ -77,6 +77,7 @@ private:
         NetRetry::TidalBudget::Lane lane{ NetRetry::TidalBudget::Lane::FirstConnect };
         Transport transport{ Transport::Messages };
         bool socketsRequested{};
+        uint64_t dialAttempt{};
         uint64_t transportGeneration{};
         uint64_t authEpoch{};
         HSteamNetConnection socket{};

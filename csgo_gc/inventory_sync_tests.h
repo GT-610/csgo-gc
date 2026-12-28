@@ -1307,6 +1307,31 @@ struct UpgradeNegotiation
         return probe.m_commands.empty();
     }
 
+    // A closure from an earlier dial attempt must not release the slot of a
+    // newer pending attempt; only the matching attempt may.
+    static bool StaleDialClosureIgnored()
+    {
+        TestSteamNetworkingMessages wire;
+        TestSteamNetworkingSockets sockets;
+        NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        ServerGC gc;
+        server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
+        auto &probe = server.m_socketsProbe;
+        const auto id = server.CacheSyncId(ClientId);
+        auto ready = InventorySync::BuildSocketsReady(id, InventorySync::TransportSockets);
+        server.HandleIncomingMessage(ClientId, ready.Data(), ready.Size());
+        auto &session = server.m_clients.at(ClientId);
+        if (!session.socketsRequested || !session.dialAttempt) return false;
+        probe.m_events.push_back({ NetworkingSocketsProbe::EventType::Closed, ClientId,
+            session.authEpoch, 42 });
+        server.DrainSockets(gc);
+        if (!session.socketsRequested) return false;
+        probe.m_events.push_back({ NetworkingSocketsProbe::EventType::Closed, ClientId,
+            session.authEpoch, 42, {}, session.dialAttempt });
+        server.DrainSockets(gc);
+        return !session.socketsRequested && session.transport == NetworkingServer::Transport::Messages;
+    }
+
     // An SDK refusal for a full queue must not drop the frame: it stays first
     // in line and everything queued behind it on that connection waits too.
     static bool RefusedSendRetained()

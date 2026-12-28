@@ -125,7 +125,8 @@ void NetworkingServer::DrainSockets(SharedGC &gc)
             // dial is still pending, so closures from retired attempts cannot
             // release a newer offer slot.
             const bool pendingUpgradeDial = m_socketsProbe.UpgradeEnabled()
-                && session.socket == 0 && session.socketsRequested;
+                && session.socket == 0 && session.socketsRequested
+                && event.attempt == session.dialAttempt;
             if (event.handle != session.socket && !pendingUpgradeDial) continue;
             session.socket = 0;
             session.transportGeneration = ++m_nextTransportGeneration;
@@ -232,7 +233,8 @@ bool NetworkingServer::HandleIncomingMessage(uint64_t steamId, const void *data,
             || !(transports & InventorySync::TransportSockets) || session.socket || session.socketsRequested)
             return false;
         session.socketsRequested = true;
-        m_socketsProbe.ConnectToClient(steamId, session.authEpoch);
+        ++session.dialAttempt;
+        m_socketsProbe.ConnectToClient(steamId, session.authEpoch, session.dialAttempt);
         Platform::Print("NetworkingServer: %llu offered Sockets transport (cache generation %llu, revision %llu); dialling\n",
             steamId, session.cacheSyncId.generation, session.cacheRevision);
         return false;
@@ -555,6 +557,7 @@ void NetworkingServer::ClientConnected(uint64_t steamId, const void *ticket, uin
     session.socket = 0;
     session.transport = Transport::Messages;
     session.socketsRequested = false;
+    session.dialAttempt = 0;
     session.injectedDeltaFaults = 0;
     // The first handshake is driven by Update, not by this callback: Steam
     // invokes it from the auth hook, and nothing may send from there. Upgrade

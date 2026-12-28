@@ -6223,6 +6223,7 @@ int main(int argc, char **argv)
         { "UpgradeConcurrentHostWorkerConsistent", SyncTests::UpgradeNegotiation::ConcurrentHostAndWorkerStayConsistent },
         { "ControlFramesOutrankPayloads", SyncTests::UpgradeNegotiation::ControlFramesOutrankPayloads },
         { "RefusedSendRetained", SyncTests::UpgradeNegotiation::RefusedSendRetained },
+        { "StaleDialClosureIgnored", SyncTests::UpgradeNegotiation::StaleDialClosureIgnored },
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
         { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
         { "SocketsTraceDistinguishesJoinSlots", SyncTests::SocketRecovery::AdmissionTrace },

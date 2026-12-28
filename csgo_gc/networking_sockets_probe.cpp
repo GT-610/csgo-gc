@@ -269,11 +269,12 @@ bool NetworkingSocketsProbe::ShouldPauseNormalCallbacks()
     return until && SteadyClockNanoseconds() < until;
 }
 
-void NetworkingSocketsProbe::ConnectToClient(uint64_t steamId, uint64_t epoch)
+void NetworkingSocketsProbe::ConnectToClient(uint64_t steamId, uint64_t epoch, uint64_t attempt)
 {
     if (m_role != Role::Server || !steamId || !m_enabled) return;
     std::lock_guard lock{ m_commandMutex };
     m_commands.push_back({ CommandType::Connect, steamId, epoch });
+    m_commands.back().attempt = attempt;
 }
 
 void NetworkingSocketsProbe::DisconnectClient(uint64_t steamId)
@@ -349,8 +350,12 @@ void NetworkingSocketsProbe::ProcessCommands()
     {
         std::lock_guard lock{ m_commandMutex };
         commands.swap(m_commands);
-        m_commandBytes = 0;
+        // m_commandBytes stays charged for the detached commands until they
+        // are sent or retired, so concurrent producers cannot spend the same
+        // budget again.
     }
+    size_t detachedBytes = 0;
+    for (const auto &command : commands) detachedBytes += command.payload.size();
 
     // Sends the SDK refused for a full queue keep their place for a later
     // tick. Anything queued behind them on the same connection waits too, so
@@ -415,19 +420,22 @@ void NetworkingSocketsProbe::ProcessCommands()
             // peer per tick, so a join burst cannot dial everybody at once.
             m_dials[command.steamId] = { command.epoch };
             m_dials[command.steamId].offered = true;
+            m_dials[command.steamId].attempt = command.attempt;
             continue;
         }
         DialClient(command.steamId);
     }
 
-    if (!carried.empty())
+    size_t carriedBytes = 0;
+    for (const auto &command : carried) carriedBytes += command.payload.size();
     {
         std::lock_guard lock{ m_commandMutex };
-        size_t bytes = 0;
-        for (const auto &command : carried) bytes += command.payload.size();
-        m_commands.insert(m_commands.begin(),
-            std::make_move_iterator(carried.begin()), std::make_move_iterator(carried.end()));
-        m_commandBytes += bytes;
+        if (!carried.empty())
+            m_commands.insert(m_commands.begin(),
+                std::make_move_iterator(carried.begin()), std::make_move_iterator(carried.end()));
+        // Sends that succeeded or were dropped no longer hold a reservation;
+        // carried ones kept theirs the whole time.
+        m_commandBytes -= detachedBytes - carriedBytes;
     }
 }
 
@@ -917,8 +925,19 @@ void NetworkingSocketsProbe::Publish(EventType type, uint64_t peer, HSteamNetCon
     // Never drop lifecycle events behind a burst of payloads. Unacknowledged
     // batches and handshakes can be retried if the game thread stalls.
     if (type == EventType::Payload && (m_events.size() >= MaxQueuedEvents || m_eventBytes + size > InventorySync::MaxPendingBytes)) return;
-    auto &event = m_events.emplace_back(SocketEvent{ type, peer,
-        m_role == Role::Server ? m_dials.at(peer).epoch : 0, handle });
+    uint64_t epoch = 0;
+    uint64_t attempt = 0;
+    if (m_role == Role::Server)
+    {
+        const auto dial = m_dials.find(peer);
+        if (dial != m_dials.end())
+        {
+            epoch = dial->second.epoch;
+            attempt = dial->second.attempt;
+        }
+    }
+    auto &event = m_events.emplace_back(SocketEvent{ type, peer, epoch, handle });
+    event.attempt = attempt;
     if (size)
     {
         const auto *bytes = static_cast<const uint8_t *>(data);

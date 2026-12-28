@@ -425,8 +425,13 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 
 void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady_clock::time_point now)
 {
+    std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
     if (m_socketsProbe.SyncEnabled())
     {
+        // Release the backlog slot only after taking the state lock. If we
+        // decremented first, a worker event could see an empty backlog, route
+        // directly and be handled before this older event.
+        lock.lock();
         auto queued = m_hostQueuedNetMessages.load(std::memory_order_acquire);
         while (queued &&
             !m_hostQueuedNetMessages.compare_exchange_weak(queued, queued - 1,
@@ -434,8 +439,6 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
         {
         }
     }
-    std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
-    if (m_socketsProbe.SyncEnabled()) lock.lock();
     if (!m_serverSteamId || event.id != m_serverSteamId || event.generation != m_gcEventGeneration) return;
     GCMessageRead message{ 0, event.buffer.data(), static_cast<uint32_t>(event.buffer.size()) };
     if (!message.IsValid()) return;

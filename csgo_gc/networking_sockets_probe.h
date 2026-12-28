@@ -58,7 +58,7 @@ public:
     };
 
     // These queue work for the owning GC worker; they never call Steam on the caller thread.
-    void ConnectToClient(uint64_t steamId, uint64_t epoch = 0);
+    void ConnectToClient(uint64_t steamId, uint64_t epoch = 0, uint64_t attempt = 0);
     void DisconnectClient(uint64_t steamId);
     void ArmSingleClose(uint64_t steamId);
     static void SetClientExpectedPeer(uint64_t steamId);
@@ -72,6 +72,9 @@ public:
         uint64_t epoch;
         HSteamNetConnection handle;
         std::vector<uint8_t> payload{};
+        // Identifies the dial attempt that produced this event, so a stale
+        // closure cannot be mistaken for the current offer.
+        uint64_t attempt{};
     };
     std::vector<SocketEvent> Drain();
     // Control frames (handshake, status) jump ahead of inventory payloads so a
@@ -99,6 +102,7 @@ private:
         HSteamNetConnection handle{};
         bool priority{};
         std::vector<uint8_t> payload{};
+        uint64_t attempt{};
     };
     struct PendingIncoming
     {
@@ -180,6 +184,7 @@ private:
         // A fresh offer is admitted once. Upgrade peers never redial on their
         // own; they wait for another offer after a failure or a close.
         bool offered{};
+        uint64_t attempt{};
     };
     std::unordered_map<uint64_t, DialState> m_dials;
     bool m_sync{};
