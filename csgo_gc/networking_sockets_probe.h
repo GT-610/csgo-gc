@@ -162,6 +162,10 @@ private:
     std::unordered_map<HSteamNetConnection, uint64_t> m_serverPeers;
     std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_lastPingByPeer;
     std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> m_sentPings;
+    // Guards the client-side connection/admission fields below. The worker
+    // updates them from Tick() while the game thread may call AllowIncoming,
+    // BindClient or SendClient during a handshake or a Messages send.
+    std::recursive_mutex m_clientMutex;
     std::mutex m_commandMutex;
     std::vector<Command> m_commands;
     size_t m_commandBytes{};
@@ -173,6 +177,9 @@ private:
         uint64_t epoch;
         unsigned failures{};
         std::chrono::steady_clock::time_point retryAt{};
+        // A fresh offer is admitted once. Upgrade peers never redial on their
+        // own; they wait for another offer after a failure or a close.
+        bool offered{};
     };
     std::unordered_map<uint64_t, DialState> m_dials;
     bool m_sync{};

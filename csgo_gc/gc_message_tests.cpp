@@ -6222,6 +6222,7 @@ int main(int argc, char **argv)
         { "UpgradeFailedDialReleasesOfferSlot", SyncTests::UpgradeNegotiation::FailedUpgradeDialReleasesOfferSlot },
         { "UpgradeConcurrentHostWorkerConsistent", SyncTests::UpgradeNegotiation::ConcurrentHostAndWorkerStayConsistent },
         { "ControlFramesOutrankPayloads", SyncTests::UpgradeNegotiation::ControlFramesOutrankPayloads },
+        { "RefusedSendRetained", SyncTests::UpgradeNegotiation::RefusedSendRetained },
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
         { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
         { "SocketsTraceDistinguishesJoinSlots", SyncTests::SocketRecovery::AdmissionTrace },

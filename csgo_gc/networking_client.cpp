@@ -90,9 +90,17 @@ bool NetworkingClient::RouteNetMessage(const EventData &event)
 {
     // Only claim the event when this session is actually served by Sockets.
     // An upgrade-mode client keeps feeding Messages until the dial succeeds.
-    if (!UseSockets()) return false;
-    SendHostEvent(event);
-    return true;
+    if (!m_socketsProbe.SyncEnabled()) return false;
+    if (UseSockets() && m_hostQueuedNetMessages.load(std::memory_order_acquire) == 0)
+    {
+        SendHostEvent(event);
+        return true;
+    }
+    // Events are already waiting in the host queue. Route this one behind
+    // them so a switch to Sockets cannot deliver a delta before the snapshot
+    // that the worker produced a moment earlier.
+    m_hostQueuedNetMessages.fetch_add(1, std::memory_order_release);
+    return false;
 }
 
 void NetworkingClient::SetNetworkingMessages(ISteamNetworkingMessages *networkingMessages)
@@ -113,7 +121,7 @@ void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_poin
     }
     if (m_tickets.empty() && !m_serverSteamId) return;
     SteamNetworkingMessage_t *message;
-    while (m_networkingMessages->ReceiveMessagesOnChannel(NetMessageChannel, &message, 1))
+    while (m_networkingMessages.load()->ReceiveMessagesOnChannel(NetMessageChannel, &message, 1))
     {
         if (message->m_cbSize >= 0)
             HandleIncomingMessage(gc, message->m_identityPeer.GetSteamID64(), message->GetData(),
@@ -181,11 +189,15 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
                 if (m_socketsProbe.SyncEnabled() && !m_socketsProbe.Bound())
                 {
                     m_socketsProbe.BindClient(steamId);
-                    ++m_transportGeneration;
-                    m_nextSend = {};
-                    m_backoff = {};
-                    m_retryPending = false;
-                    m_refreshMusicKitState = true;
+                    // A repeated handshake that could not bind (the connection
+                    // is not up yet) must not touch the retry state. Even a
+                    // successful bind keeps the budget: a repeated handshake
+                    // is not a completed sync.
+                    if (m_socketsProbe.Bound())
+                    {
+                        ++m_transportGeneration;
+                        m_refreshMusicKitState = true;
+                    }
                 }
                 if (m_cacheRevision)
                     Platform::Print("NetworkingClient: same-cache handshake from %llu (transport generation %llu, cache generation %llu, revision %llu)\n",
@@ -413,6 +425,15 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 
 void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady_clock::time_point now)
 {
+    if (m_socketsProbe.SyncEnabled())
+    {
+        auto queued = m_hostQueuedNetMessages.load(std::memory_order_acquire);
+        while (queued &&
+            !m_hostQueuedNetMessages.compare_exchange_weak(queued, queued - 1,
+                std::memory_order_acq_rel))
+        {
+        }
+    }
     std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
     if (m_socketsProbe.SyncEnabled()) lock.lock();
     if (!m_serverSteamId || event.id != m_serverSteamId || event.generation != m_gcEventGeneration) return;
@@ -455,7 +476,7 @@ EResult NetworkingClient::SendRaw(const void *data, uint32_t size, int flags, bo
     if (!overMessages && UseSockets()) return m_socketsProbe.SendClient(m_serverSteamId, data, size);
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(m_serverSteamId);
-    EResult result = m_networkingMessages->SendMessageToUser(identity, data, size,
+    EResult result = m_networkingMessages.load()->SendMessageToUser(identity, data, size,
         flags, NetMessageChannel);
     if (result != k_EResultOK)
         Platform::Print("NetworkingClient: send to %llu failed: %d\n", m_serverSteamId, static_cast<int>(result));
@@ -470,7 +491,7 @@ void NetworkingClient::FlushOrdinary(std::chrono::steady_clock::time_point now)
     })) return;
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(m_serverSteamId);
-    m_networkingMessages->CloseSessionWithUser(identity);
+    m_networkingMessages.load()->CloseSessionWithUser(identity);
     HandleSessionFailed(m_serverSteamId);
 }
 
@@ -522,7 +543,7 @@ void NetworkingClient::RemoveTicket(uint32_t handle)
     {
         SteamNetworkingIdentity identity;
         identity.SetSteamID64(it->second.steamId);
-        if (!m_socketsProbe.SyncEnabled()) m_networkingMessages->CloseChannelWithUser(identity, NetMessageChannel);
+        if (!m_socketsProbe.SyncEnabled()) m_networkingMessages.load()->CloseChannelWithUser(identity, NetMessageChannel);
         if (it->second.steamId == m_serverSteamId)
         {
             m_serverSteamId = 0;
@@ -568,7 +589,7 @@ void NetworkingClient::OnSessionRequest(SteamNetworkingMessagesSessionRequest_t 
     // mode, so a probe-enabled client never accepted the server's Messages
     // bootstrap and every session died with "App did not respond".
     if (!m_socketsProbe.ForcedSync() && param->m_identityRemote.GetSteamID().BGameServerAccount())
-        m_networkingMessages->AcceptSessionWithUser(param->m_identityRemote);
+        m_networkingMessages.load()->AcceptSessionWithUser(param->m_identityRemote);
 }
 
 void NetworkingClient::OnSessionFailed(SteamNetworkingMessagesSessionFailed_t *param)

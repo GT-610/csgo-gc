@@ -157,6 +157,10 @@ void NetworkingSocketsProbe::Tick()
         static thread_local InventorySync::PumpTrace worker;
         worker.Finish("worker_gap", "worker_call", m_previousPumpAt);
     }
+    // Everything below reads or writes connection and admission state that the
+    // game thread also touches through AllowIncoming/BindClient/SendClient.
+    // Never take this lock across the RunCallbacks pump above.
+    std::lock_guard<std::recursive_mutex> clientLock{ m_clientMutex };
     ProcessStatusChanges();
     ProcessCommands();
     const auto now = std::chrono::steady_clock::now();
@@ -193,6 +197,7 @@ void NetworkingSocketsProbe::Tick()
 void NetworkingSocketsProbe::Stop()
 {
     if (!m_started || m_stopping) return;
+    std::lock_guard<std::recursive_mutex> clientLock{ m_clientMutex };
     m_stopping = true;
 
     if (m_role == Role::Client && m_clientConnection)
@@ -347,10 +352,16 @@ void NetworkingSocketsProbe::ProcessCommands()
         m_commandBytes = 0;
     }
 
+    // Sends the SDK refused for a full queue keep their place for a later
+    // tick. Anything queued behind them on the same connection waits too, so
+    // order is preserved and the payload is not lost.
+    std::vector<Command> carried;
+    std::unordered_set<HSteamNetConnection> blocked;
+
     // Control first, then payload. Within each class the FIFO order is kept, so
     // a retried batch still replays exactly once and in sequence.
     for (int pass = 0; pass < 2; ++pass)
-    for (const Command &command : commands)
+    for (auto &command : commands)
     {
         const bool isSend = command.type == CommandType::Send;
         const bool isInterrupt = command.type == CommandType::Interrupt;
@@ -370,8 +381,21 @@ void NetworkingSocketsProbe::ProcessCommands()
                 Retry(command.steamId);
                 continue;
             }
+            if (blocked.contains(command.handle))
+            {
+                carried.push_back(std::move(command));
+                continue;
+            }
             auto result = m_sockets->SendMessageToConnection(command.handle, command.payload.data(),
                 static_cast<uint32_t>(command.payload.size()), k_nSteamNetworkingSend_Reliable, nullptr);
+            if (result == k_EResultLimitExceeded)
+            {
+                // The SDK queue is full right now, not permanently. Hold this
+                // command and everything behind it on this connection.
+                blocked.insert(command.handle);
+                carried.push_back(std::move(command));
+                continue;
+            }
             if (result != k_EResultOK) Log("Sockets send failed", command.steamId, command.handle);
             continue;
         }
@@ -385,8 +409,25 @@ void NetworkingSocketsProbe::ProcessCommands()
 
         if (m_serverConnections.contains(command.steamId))
             ClosePeer(command.steamId, "replacing probe connection for new auth session");
-        if (m_sync) m_dials[command.steamId] = { command.epoch };
+        if (m_sync)
+        {
+            // Queue the initial dial like any retry: ServiceSync admits one
+            // peer per tick, so a join burst cannot dial everybody at once.
+            m_dials[command.steamId] = { command.epoch };
+            m_dials[command.steamId].offered = true;
+            continue;
+        }
         DialClient(command.steamId);
+    }
+
+    if (!carried.empty())
+    {
+        std::lock_guard lock{ m_commandMutex };
+        size_t bytes = 0;
+        for (const auto &command : carried) bytes += command.payload.size();
+        m_commands.insert(m_commands.begin(),
+            std::make_move_iterator(carried.begin()), std::make_move_iterator(carried.end()));
+        m_commandBytes += bytes;
     }
 }
 
@@ -934,14 +975,14 @@ void NetworkingSocketsProbe::ServiceSync(ProbeClock::time_point now)
     }
     // One dial per tick. A retry that already failed yields to a peer that has
     // never connected, and a redial storm cannot rebuild every session at once.
-    // Upgrade sessions redial only on a fresh Ready offer; they have a working
-    // Messages fallback and must not keep a closed socket redialing behind it.
-    if (m_upgrade) return;
+    // Upgrade sessions dial only on a fresh Ready offer and never redial on
+    // their own; they keep a working Messages fallback.
     const DialState *best = nullptr;
     uint64_t bestPeer = 0;
     for (const auto &entry : m_dials)
     {
         const auto &dial = entry.second;
+        if (m_upgrade && !dial.offered) continue;
         if (m_serverConnections.contains(entry.first) || now < dial.retryAt) continue;
         if (!best || dial.failures < best->failures
             || (dial.failures == best->failures && dial.retryAt < best->retryAt))
@@ -950,17 +991,25 @@ void NetworkingSocketsProbe::ServiceSync(ProbeClock::time_point now)
             bestPeer = entry.first;
         }
     }
-    if (best) DialClient(bestPeer);
+    if (best)
+    {
+        // Consume the offer before dialling so a synchronous failure cannot
+        // make the next tick dial it again without a new offer.
+        m_dials[bestPeer].offered = false;
+        DialClient(bestPeer);
+    }
 }
 
 void NetworkingSocketsProbe::AllowIncoming(bool allow)
 {
+    std::lock_guard<std::recursive_mutex> clientLock{ m_clientMutex };
     m_allowIncoming = allow;
     if (!allow) CloseClient();
 }
 
 void NetworkingSocketsProbe::BindClient(uint64_t peer)
 {
+    std::lock_guard<std::recursive_mutex> clientLock{ m_clientMutex };
     m_bound = IsActive() && peer == m_clientPeer;
     TraceSocket("bind", m_clientConnection, m_bound);
     InventorySync::TraceTransport("bind", m_bound);
@@ -969,6 +1018,7 @@ void NetworkingSocketsProbe::BindClient(uint64_t peer)
 
 void NetworkingSocketsProbe::CloseClient()
 {
+    std::lock_guard<std::recursive_mutex> clientLock{ m_clientMutex };
     if (m_clientConnection) TraceSocket("release", m_clientConnection, m_bound);
     if (m_clientConnection) m_sockets->CloseConnection(m_clientConnection, 0, "game ticket unavailable", false);
     m_clientConnection = 0;
@@ -979,6 +1029,7 @@ void NetworkingSocketsProbe::CloseClient()
 
 EResult NetworkingSocketsProbe::SendClient(uint64_t peer, const void *data, uint32_t size)
 {
+    std::lock_guard<std::recursive_mutex> clientLock{ m_clientMutex };
     if (!m_bound || !IsActive() || m_clientPeer != peer) return k_EResultNoConnection;
     return m_sockets->SendMessageToConnection(m_clientConnection, data, size, k_nSteamNetworkingSend_Reliable, nullptr);
 }

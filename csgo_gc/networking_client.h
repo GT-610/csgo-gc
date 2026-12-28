@@ -66,7 +66,8 @@ private:
     void Pump(std::chrono::steady_clock::time_point now);
     void FlushOrdinary(std::chrono::steady_clock::time_point now);
 
-    ISteamNetworkingMessages *m_networkingMessages;
+    // Refreshed from the game thread while the worker may still send Messages.
+    std::atomic<ISteamNetworkingMessages *> m_networkingMessages;
     NetworkingSocketsProbe m_socketsProbe{ NetworkingSocketsProbe::Role::Client };
     uint64_t m_serverSteamId{};
     uint64_t m_transportGeneration{};
@@ -88,6 +89,10 @@ private:
     bool m_failureRecorded{};
     bool m_waitingSnapshot{};
     bool m_resync{};
+    // Events handed to the host queue before the socket bound; a direct-routed
+    // event must not overtake them.
+    std::atomic<uint32_t> m_hostQueuedNetMessages{};
+
     bool m_clearGCContext{};
     bool m_refreshMusicKitState{};
     std::unordered_map<uint32_t, AuthTicket> m_tickets;

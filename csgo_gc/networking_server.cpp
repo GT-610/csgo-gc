@@ -117,12 +117,16 @@ void NetworkingServer::DrainSockets(SharedGC &gc)
             SendConnectMessage(event.peer, session, now);
             continue;
         }
-        // A synchronous ConnectP2P failure in upgrade mode publishes a Closed
-        // event with handle 0 (no SDK handle ever existed).
-        if (event.handle != session.socket
-            && !(event.type == Type::Closed && !event.handle && m_socketsProbe.UpgradeEnabled())) continue;
         if (event.type == Type::Closed)
         {
+            // An upgrade dial that fails before Connected publishes a Closed
+            // for a handle the session never stored (including handle 0 when
+            // ConnectP2P itself failed). Accept that only while the offered
+            // dial is still pending, so closures from retired attempts cannot
+            // release a newer offer slot.
+            const bool pendingUpgradeDial = m_socketsProbe.UpgradeEnabled()
+                && session.socket == 0 && session.socketsRequested;
+            if (event.handle != session.socket && !pendingUpgradeDial) continue;
             session.socket = 0;
             session.transportGeneration = ++m_nextTransportGeneration;
             if (!m_socketsProbe.ForcedSync())
@@ -138,6 +142,7 @@ void NetworkingServer::DrainSockets(SharedGC &gc)
             }
             continue;
         }
+        if (event.handle != session.socket) continue;
         // While a session is served over Sockets, Messages can still carry a
         // stale Ready announcement. Never accept it on the same socket.
         const auto size = static_cast<uint32_t>(event.payload.size());

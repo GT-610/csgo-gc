@@ -723,6 +723,7 @@ struct SocketRecovery
         probe.Configure(&wire, nullptr, true, 0, false, 2000, true);
         probe.ConnectToClient(ClientId, 1);
         probe.ProcessCommands();
+        probe.ServiceSync(std::chrono::steady_clock::now());
         if (!wire.group || !wire.members.contains(1)) return false;
         Incoming packets[7]{};
         for (unsigned i = 0; i < 5; ++i)
@@ -737,6 +738,7 @@ struct SocketRecovery
         probe.DisconnectClient(ClientId);
         probe.ConnectToClient(ClientId, 2);
         probe.ProcessCommands();
+        probe.ServiceSync(std::chrono::steady_clock::now());
         packets[5].Queue(wire, 2, PaintedCache(ClientId));
         probe.ReceiveMessages();
         auto next = probe.Drain();
@@ -745,6 +747,7 @@ struct SocketRecovery
         wire.failAssignment = true;
         probe.ConnectToClient(ClientId + 1, 3);
         probe.ProcessCommands();
+        probe.ServiceSync(std::chrono::steady_clock::now());
         if (wire.group || !wire.members.empty()) return false;
         packets[5].Queue(wire, 2, PaintedCache(ClientId));
         packets[6].Queue(wire, 3, PaintedCache(ClientId + 1));
@@ -768,6 +771,8 @@ struct SocketRecovery
             server.ClientConnected(ClientId + i, Ticket, sizeof(Ticket));
         if (wire.lastHandle || wire.polls || !wire.sent.empty()) return false; // host only queued work
         probe.ProcessCommands();
+        // Initial dials are admitted one peer per tick.
+        for (unsigned i = 0; i < peers; ++i) probe.ServiceSync(std::chrono::steady_clock::now());
         if (wire.lastHandle != peers) return false;
         probe.ReceiveMessages();
         const auto idle = wire.polls;
@@ -1148,6 +1153,7 @@ struct UpgradeNegotiation
         // false ("do not forward to GC"), so assert the dial side effects.
         server.HandleIncomingMessage(ClientId, ready.Data(), ready.Size());
         probe.ProcessCommands();
+        probe.ServiceSync(std::chrono::steady_clock::now());
         if (sockets.lastHandle != 1) return false;
         auto &session = server.m_clients.at(ClientId);
         const auto epoch = session.authEpoch;
@@ -1169,6 +1175,7 @@ struct UpgradeNegotiation
 
         server.HandleIncomingMessage(ClientId, ready.Data(), ready.Size());
         probe.ProcessCommands();
+        probe.ServiceSync(std::chrono::steady_clock::now());
         return sockets.lastHandle == 2 && probe.m_dials.at(ClientId).epoch == epoch;
     }
 
@@ -1186,6 +1193,7 @@ struct UpgradeNegotiation
         server.HandleIncomingMessage(ClientId, ready.Data(), ready.Size());
         if (!server.m_clients.at(ClientId).socketsRequested) return false;
         probe.ProcessCommands();
+        probe.ServiceSync(std::chrono::steady_clock::now());
         server.DrainSockets(gc);
         return !server.m_clients.at(ClientId).socketsRequested
             && server.m_clients.at(ClientId).transport == NetworkingServer::Transport::Messages;
@@ -1291,11 +1299,35 @@ struct UpgradeNegotiation
 
     // A stale generation must not trigger a second dial.
         probe.ProcessCommands();
+        probe.ServiceSync(std::chrono::steady_clock::now());
         if (sockets.lastHandle != 1 || probe.m_commands.size() || sockets.polls) return false;
         InventorySync::SyncId stale{ id.instance, id.generation - 1 };
         auto late = InventorySync::BuildSocketsReady(stale, InventorySync::TransportSockets);
         if (server.HandleIncomingMessage(ClientId, late.Data(), late.Size())) return false;
         return probe.m_commands.empty();
+    }
+
+    // An SDK refusal for a full queue must not drop the frame: it stays first
+    // in line and everything queued behind it on that connection waits too.
+    static bool RefusedSendRetained()
+    {
+        using Probe = NetworkingSocketsProbe;
+        TestSteamNetworkingSockets wire;
+        Probe probe{ Probe::Role::Server };
+        probe.Configure(&wire, nullptr, true, 0, false, 2000, true);
+        probe.m_serverConnections[ClientId] = 1;
+        probe.m_serverPeers[1] = ClientId;
+        probe.m_dials[ClientId] = { 1 };
+        const uint8_t payload[]{ 1, 2, 3 };
+        if (probe.QueueSend(ClientId, 1, payload, sizeof(payload)) != k_EResultOK
+            || probe.QueueSend(ClientId, 1, payload, sizeof(payload)) != k_EResultOK) return false;
+        wire.sendResult = k_EResultLimitExceeded;
+        probe.ProcessCommands();
+        // The refused frame and the one behind it are both still pending.
+        if (probe.m_commands.size() != 2 || wire.sent.size() != 1) return false;
+        wire.sendResult = k_EResultOK;
+        probe.ProcessCommands();
+        return probe.m_commands.empty() && wire.sent.size() == 3;
     }
 
     // Small control frames must jump the inventory payload queue: with one

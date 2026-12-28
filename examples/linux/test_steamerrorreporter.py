@@ -1,11 +1,25 @@
 """Run with python3 -m unittest discover -s examples/linux on Linux."""
 
+import errno
 import os
 from pathlib import Path
 import socket
 import subprocess
 import tempfile
 import unittest
+
+
+def ipv6_loopback_usable():
+    if not socket.has_ipv6:
+        return False
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as probe:
+            probe.bind(("::1", 0))
+    except OSError as exc:
+        if exc.errno in (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL, errno.EPROTONOSUPPORT):
+            return False
+        raise
+    return True
 
 
 class ReporterTest(unittest.TestCase):
@@ -68,6 +82,6 @@ class ReporterTest(unittest.TestCase):
     def test_ipv4(self):
         self.check_udp(socket.AF_INET, '127.0.0.1')
 
-    @unittest.skipUnless(socket.has_ipv6, 'IPv6 unavailable')
+    @unittest.skipUnless(ipv6_loopback_usable(), 'IPv6 loopback unavailable')
     def test_ipv6(self):
         self.check_udp(socket.AF_INET6, '::1')
