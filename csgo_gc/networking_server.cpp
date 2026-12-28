@@ -119,15 +119,16 @@ void NetworkingServer::DrainSockets(SharedGC &gc)
         }
         if (event.type == Type::Closed)
         {
-            // An upgrade dial that fails before Connected publishes a Closed
-            // for a handle the session never stored (including handle 0 when
-            // ConnectP2P itself failed). Accept that only while the offered
-            // dial is still pending, so closures from retired attempts cannot
-            // release a newer offer slot.
+            // A bound socket closes by handle. A dial that fails before
+            // Connected publishes a Closed for a handle the session never
+            // stored (including handle 0 when ConnectP2P itself failed); accept
+            // that only for the attempt that is still pending, so a closure
+            // from a retired attempt cannot release a newer offer slot.
+            const bool boundClose = session.socket != 0 && event.handle == session.socket;
             const bool pendingUpgradeDial = m_socketsProbe.UpgradeEnabled()
                 && session.socket == 0 && session.socketsRequested
                 && event.attempt == session.dialAttempt;
-            if (event.handle != session.socket && !pendingUpgradeDial) continue;
+            if (!boundClose && !pendingUpgradeDial) continue;
             session.socket = 0;
             session.transportGeneration = ++m_nextTransportGeneration;
             if (!m_socketsProbe.ForcedSync())
@@ -137,6 +138,10 @@ void NetworkingServer::DrainSockets(SharedGC &gc)
                 session.transport = Transport::Messages;
                 session.connectAttempts = 0;
                 session.socketsRequested = false;
+                // A ready cache would otherwise skip CONNECT entirely, leaving
+                // any earlier Messages-side ordinary gate closed. Make one
+                // Messages CONNECT due so a healthy ACK can reopen it.
+                session.transportRecoveryPending = session.cacheReady;
                 session.nextConnect = std::chrono::steady_clock::now();
                 Platform::Print("NetworkingServer: %llu fell back to Messages after losing its Sockets session (cache generation %llu, revision %llu)\n",
                     event.peer, session.cacheSyncId.generation, session.cacheRevision);
@@ -450,6 +455,8 @@ void NetworkingServer::SendStatus(uint64_t steamId, ClientSession &session, Stat
         const auto result = SendControl(steamId, session, message);
         Platform::Print("NetworkingServer: Sockets status peer=%llu handle=%u instance=%llu generation=%llu revision=%llu queue_result=%d\n",
             steamId, session.socket, session.cacheSyncId.instance, session.cacheSyncId.generation, session.cacheRevision, int(result));
+        if (kind == StatusKind::BatchAck && result == k_EResultOK)
+            MarkHealthy(session, now);
         session.nextStatus = now + ConnectRetryIdleDelay;
         return;
     }

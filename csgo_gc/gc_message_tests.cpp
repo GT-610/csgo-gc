@@ -6224,6 +6224,7 @@ int main(int argc, char **argv)
         { "ControlFramesOutrankPayloads", SyncTests::UpgradeNegotiation::ControlFramesOutrankPayloads },
         { "RefusedSendRetained", SyncTests::UpgradeNegotiation::RefusedSendRetained },
         { "StaleDialClosureIgnored", SyncTests::UpgradeNegotiation::StaleDialClosureIgnored },
+        { "CancelAuthBlocksSendsUntilApplied", SyncTests::UpgradeNegotiation::CancelAuthBlocksSendsUntilApplied },
         { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
         { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
         { "SocketsTraceDistinguishesJoinSlots", SyncTests::SocketRecovery::AdmissionTrace },

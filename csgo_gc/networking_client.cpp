@@ -47,12 +47,16 @@ void NetworkingClient::ApplyTicketChanges()
         std::lock_guard lock{ m_ticketMutex };
         changes.swap(m_ticketChanges);
     }
+    // A cancel may land after this swap; the flag it set must survive until
+    // the change it queued is actually applied.
+    if (changes.empty()) return;
     for (auto &[handle, ticket] : changes)
     {
         RemoveTicket(handle);
         if (!ticket.empty()) m_tickets[handle].buffer = std::move(ticket);
     }
     m_socketsProbe.AllowIncoming(!m_tickets.empty());
+    m_ticketRevocationPending.store(false, std::memory_order_release);
 }
 
 void NetworkingClient::Tick(SharedGC &gc)
@@ -369,6 +373,7 @@ InventorySync::Batch NetworkingClient::TakePendingBatch(bool full)
 void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId || !m_cacheSyncId.IsValid() || now < m_nextSend) return;
+    if (m_ticketRevocationPending.load(std::memory_order_acquire)) return;
     if (UseSockets() && !m_socketsProbe.Bound()) return;
     auto send = [&](const void *data, uint32_t size)
     {
@@ -425,6 +430,7 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 
 void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady_clock::time_point now)
 {
+    if (m_ticketRevocationPending.load(std::memory_order_acquire)) return;
     std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
     if (m_socketsProbe.SyncEnabled())
     {
@@ -476,6 +482,7 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
 EResult NetworkingClient::SendRaw(const void *data, uint32_t size, int flags, bool overMessages)
 {
     if (!m_serverSteamId) return k_EResultNoConnection;
+    if (m_ticketRevocationPending.load(std::memory_order_acquire)) return k_EResultNoConnection;
     if (!overMessages && UseSockets()) return m_socketsProbe.SendClient(m_serverSteamId, data, size);
     SteamNetworkingIdentity identity;
     identity.SetSteamID64(m_serverSteamId);
@@ -501,6 +508,7 @@ void NetworkingClient::FlushOrdinary(std::chrono::steady_clock::time_point now)
 void NetworkingClient::SendMessage(const void *data, uint32_t size, std::chrono::steady_clock::time_point now)
 {
     if (!m_serverSteamId) return;
+    if (m_ticketRevocationPending.load(std::memory_order_acquire)) return;
     std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
     if (m_socketsProbe.SyncEnabled()) lock.lock();
     if (UseSockets())
@@ -534,7 +542,14 @@ void NetworkingClient::SetAuthTicket(uint32_t handle, const void *data, uint32_t
 
 void NetworkingClient::ClearAuthTicket(uint32_t handle)
 {
-    if (m_socketsProbe.SyncEnabled()) return SetAuthTicket(handle, nullptr, 0);
+    if (m_socketsProbe.SyncEnabled())
+    {
+        // The worker applies the removal on its next tick. Stop sending to the
+        // previously authorised server in the meantime instead of waiting for
+        // it; the worker's generation bump then invalidates queued work too.
+        m_ticketRevocationPending.store(true, std::memory_order_release);
+        return SetAuthTicket(handle, nullptr, 0);
+    }
     RemoveTicket(handle);
 }
 

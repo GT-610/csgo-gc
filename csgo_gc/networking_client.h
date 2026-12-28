@@ -92,6 +92,10 @@ private:
     // Events handed to the host queue before the socket bound; a direct-routed
     // event must not overtake them.
     std::atomic<uint32_t> m_hostQueuedNetMessages{};
+    // CancelAuthTicket runs on the game thread but ticket state is applied by
+    // the worker. Block outbound traffic from the moment the cancel is posted
+    // until that revocation has been applied.
+    std::atomic<bool> m_ticketRevocationPending{};
 
     bool m_clearGCContext{};
     bool m_refreshMusicKitState{};

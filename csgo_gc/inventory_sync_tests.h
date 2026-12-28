@@ -1194,6 +1194,9 @@ struct UpgradeNegotiation
         if (!server.m_clients.at(ClientId).socketsRequested) return false;
         probe.ProcessCommands();
         probe.ServiceSync(std::chrono::steady_clock::now());
+        // The real failed-dial path must stamp the closure with this attempt.
+        if (probe.m_events.empty()
+            || probe.m_events.back().attempt != server.m_clients.at(ClientId).dialAttempt) return false;
         server.DrainSockets(gc);
         return !server.m_clients.at(ClientId).socketsRequested
             && server.m_clients.at(ClientId).transport == NetworkingServer::Transport::Messages;
@@ -1326,10 +1329,34 @@ struct UpgradeNegotiation
             session.authEpoch, 42 });
         server.DrainSockets(gc);
         if (!session.socketsRequested) return false;
+        // A stale handle-0 closure must not match either: the attempt stamp is
+        // what decides an unbound closure, not just the missing handle.
         probe.m_events.push_back({ NetworkingSocketsProbe::EventType::Closed, ClientId,
-            session.authEpoch, 42, {}, session.dialAttempt });
+            session.authEpoch, 0 });
+        server.DrainSockets(gc);
+        if (!session.socketsRequested) return false;
+        probe.m_events.push_back({ NetworkingSocketsProbe::EventType::Closed, ClientId,
+            session.authEpoch, 0, {}, session.dialAttempt });
         server.DrainSockets(gc);
         return !session.socketsRequested && session.transport == NetworkingServer::Transport::Messages;
+    }
+
+    // A cancellation on the game thread must stop outbound inventory at once,
+    // not only when the worker gets around to applying the ticket change.
+    static bool CancelAuthBlocksSendsUntilApplied()
+    {
+        TestSteamNetworkingMessages wire;
+        NetworkingClient client{ &wire, nullptr, nullptr, true, 0, false, 2000, false, true };
+        client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+        client.ApplyTicketChanges();
+        client.m_tickets[1].steamId = ServerId;
+        client.m_serverSteamId = ServerId;
+        if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultOK) return false;
+        client.ClearAuthTicket(1);
+        if (!client.m_ticketRevocationPending.load()) return false;
+        if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultNoConnection) return false;
+        client.ApplyTicketChanges();
+        return !client.m_ticketRevocationPending.load() && !client.m_serverSteamId;
     }
 
     // An SDK refusal for a full queue must not drop the frame: it stays first
