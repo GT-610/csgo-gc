@@ -36,27 +36,44 @@ void NetworkingClient::AnnounceSockets(uint32_t transports)
         Platform::Print("NetworkingClient: Sockets ready announcement failed: %d\n", static_cast<int>(result));
     else
         Platform::Print("NetworkingClient: announced Sockets capability to %llu (cache generation %llu, revision %llu)\n",
-            m_serverSteamId, m_cacheSyncId.generation, m_cacheRevision);
+            m_serverSteamId.load(), m_cacheSyncId.generation, m_cacheRevision);
     m_socketsProbe.AllowIncoming(true);
 }
 
 void NetworkingClient::ApplyTicketChanges()
 {
-    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> changes;
-    {
-        std::lock_guard lock{ m_ticketMutex };
-        changes.swap(m_ticketChanges);
-    }
-    // A cancel may land after this swap; the flag it set must survive until
-    // the change it queued is actually applied.
-    if (changes.empty()) return;
+    auto [changes, batchSeq] = DetachTicketChanges();
+    ApplyDetachedTicketChanges(batchSeq, std::move(changes));
+}
+
+std::pair<std::vector<std::pair<uint32_t, std::vector<uint8_t>>>, uint64_t> NetworkingClient::DetachTicketChanges()
+{
+    std::lock_guard lock{ m_ticketMutex };
+    std::pair<std::vector<std::pair<uint32_t, std::vector<uint8_t>>>, uint64_t> out;
+    out.first.swap(m_ticketChanges);
+    out.second = m_ticketChangeSeq;
+    return out;
+}
+
+void NetworkingClient::ApplyDetachedTicketChanges(uint64_t batchSeq,
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> &&changes)
+{
     for (auto &[handle, ticket] : changes)
     {
         RemoveTicket(handle);
         if (!ticket.empty()) m_tickets[handle].buffer = std::move(ticket);
     }
-    m_socketsProbe.AllowIncoming(!m_tickets.empty());
-    m_ticketRevocationPending.store(false, std::memory_order_release);
+    if (!changes.empty()) m_socketsProbe.AllowIncoming(!m_tickets.empty());
+    // Only acknowledge revocations queued at or before this batch was detached.
+    // A cancellation posted after the detach keeps the gate closed until its
+    // own removal is applied.
+    std::lock_guard lock{ m_ticketMutex };
+    for (auto it = m_activeRevocationSeqs.begin(); it != m_activeRevocationSeqs.end();)
+    {
+        if (it->second <= batchSeq) it = m_activeRevocationSeqs.erase(it);
+        else ++it;
+    }
+    m_ticketRevocationPending.store(!m_activeRevocationSeqs.empty(), std::memory_order_release);
 }
 
 void NetworkingClient::Tick(SharedGC &gc)
@@ -85,7 +102,7 @@ void NetworkingClient::Tick(SharedGC &gc)
             gc.PostToGC(GCEvent::NetMessage, event.peer, event.payload.data(), size, m_gcEventGeneration);
     }
     if (std::exchange(m_refreshMusicKitState, false))
-        gc.PostToGC(GCEvent::RefreshMusicKitState, m_serverSteamId, nullptr, 0, m_gcEventGeneration);
+        gc.PostToGC(GCEvent::RefreshMusicKitState, m_serverSteamId.load(), nullptr, 0, m_gcEventGeneration);
     m_backoff.Refill(now);
     Pump(now);
 }
@@ -133,7 +150,7 @@ void NetworkingClient::Update(ClientGC *gc, std::chrono::steady_clock::time_poin
         message->Release();
     }
     if (gc && std::exchange(m_refreshMusicKitState, false))
-        gc->PostToGC(GCEvent::RefreshMusicKitState, m_serverSteamId, nullptr, 0, m_gcEventGeneration);
+        gc->PostToGC(GCEvent::RefreshMusicKitState, m_serverSteamId.load(), nullptr, 0, m_gcEventGeneration);
     m_backoff.Refill(now);
     Pump(now);
     FlushOrdinary(now);
@@ -176,6 +193,10 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
             {
                 if (m_socketsProbe.SyncEnabled() && auth.steamId && auth.steamId != steamId) return true;
                 auth.steamId = steamId;
+                {
+                    std::lock_guard lock{ m_ticketMutex };
+                    m_ticketPeers[handle] = steamId;
+                }
                 validTicket = true;
                 break;
             }
@@ -338,7 +359,7 @@ void NetworkingClient::RequestResync(const char *reason)
     m_resync = true;
     m_backoff.Interrupted();
     Platform::Print("NetworkingClient: requesting SOCache resync with %llu (transport generation %llu, cache generation %llu, previous revision %llu): %s\n",
-        m_serverSteamId, m_transportGeneration, m_cacheSyncId.generation, previousRevision, reason);
+        m_serverSteamId.load(), m_transportGeneration, m_cacheSyncId.generation, previousRevision, reason);
 }
 
 InventorySync::Batch NetworkingClient::TakePendingBatch(bool full)
@@ -430,7 +451,6 @@ void NetworkingClient::Pump(std::chrono::steady_clock::time_point now)
 
 void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady_clock::time_point now)
 {
-    if (m_ticketRevocationPending.load(std::memory_order_acquire)) return;
     std::unique_lock<std::recursive_mutex> lock{ m_stateMutex, std::defer_lock };
     if (m_socketsProbe.SyncEnabled())
     {
@@ -445,6 +465,10 @@ void NetworkingClient::SendHostEvent(const EventData &event, std::chrono::steady
         {
         }
     }
+    // A cancelled event routed through the host queue still releases its
+    // backlog slot above, so reauthorization cannot leave direct routing
+    // permanently disabled.
+    if (m_ticketRevocationPending.load(std::memory_order_acquire)) return;
     if (!m_serverSteamId || event.id != m_serverSteamId || event.generation != m_gcEventGeneration) return;
     GCMessageRead message{ 0, event.buffer.data(), static_cast<uint32_t>(event.buffer.size()) };
     if (!message.IsValid()) return;
@@ -489,7 +513,7 @@ EResult NetworkingClient::SendRaw(const void *data, uint32_t size, int flags, bo
     EResult result = m_networkingMessages.load()->SendMessageToUser(identity, data, size,
         flags, NetMessageChannel);
     if (result != k_EResultOK)
-        Platform::Print("NetworkingClient: send to %llu failed: %d\n", m_serverSteamId, static_cast<int>(result));
+        Platform::Print("NetworkingClient: send to %llu failed: %d\n", m_serverSteamId.load(), static_cast<int>(result));
     return result;
 }
 
@@ -529,6 +553,7 @@ void NetworkingClient::SetAuthTicket(uint32_t handle, const void *data, uint32_t
         m_ticketChanges.back().first = handle;
         const auto *bytes = static_cast<const uint8_t *>(data);
         if (bytes && size) ticket.assign(bytes, bytes + size);
+        ++m_ticketChangeSeq;
         return;
     }
     if (m_tickets.contains(handle)) ClearAuthTicket(handle);
@@ -544,11 +569,17 @@ void NetworkingClient::ClearAuthTicket(uint32_t handle)
 {
     if (m_socketsProbe.SyncEnabled())
     {
-        // The worker applies the removal on its next tick. Stop sending to the
-        // previously authorised server in the meantime instead of waiting for
-        // it; the worker's generation bump then invalidates queued work too.
-        m_ticketRevocationPending.store(true, std::memory_order_release);
-        return SetAuthTicket(handle, nullptr, 0);
+        std::lock_guard lock{ m_ticketMutex };
+        const auto peer = m_ticketPeers.find(handle);
+        // Removing an unbound or unrelated ticket does not reset the active
+        // session (see RemoveTicket); only gate sends to the affected server.
+        const uint64_t server = m_serverSteamId.load(std::memory_order_acquire);
+        const uint64_t seq = ++m_ticketChangeSeq;
+        m_ticketChanges.push_back({ handle, {} });
+        if (server && peer != m_ticketPeers.end() && peer->second == server)
+            m_activeRevocationSeqs[handle] = seq;
+        m_ticketRevocationPending.store(!m_activeRevocationSeqs.empty(), std::memory_order_release);
+        return;
     }
     RemoveTicket(handle);
 }
@@ -566,6 +597,7 @@ void NetworkingClient::RemoveTicket(uint32_t handle)
         {
             m_serverSteamId = 0;
             m_cacheSyncId = {};
+            m_hostQueuedNetMessages.store(0, std::memory_order_release);
             m_retiredInstances.clear();
             ClearPending();
             m_backoff = {};
@@ -577,6 +609,10 @@ void NetworkingClient::RemoveTicket(uint32_t handle)
             if (m_socketsProbe.SyncEnabled()) m_socketsProbe.CloseClient();
             else NetworkingSocketsProbe::SetClientExpectedPeer(0);
         }
+    }
+    {
+        std::lock_guard lock{ m_ticketMutex };
+        m_ticketPeers.erase(handle);
     }
     m_tickets.erase(it);
 }

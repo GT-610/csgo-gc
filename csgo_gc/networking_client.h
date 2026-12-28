@@ -43,6 +43,9 @@ private:
     friend struct SyncTests::SocketRecovery;
     friend struct SyncTests::UpgradeNegotiation;
     void ApplyTicketChanges();
+    std::pair<std::vector<std::pair<uint32_t, std::vector<uint8_t>>>, uint64_t> DetachTicketChanges();
+    void ApplyDetachedTicketChanges(uint64_t batchSeq,
+        std::vector<std::pair<uint32_t, std::vector<uint8_t>>> &&changes);
     // Tells a Sockets-capable server that this peer will accept a dial. Sent
     // over Messages so a peer running an older build simply never answers.
     void AnnounceSockets(uint32_t transports);
@@ -69,7 +72,7 @@ private:
     // Refreshed from the game thread while the worker may still send Messages.
     std::atomic<ISteamNetworkingMessages *> m_networkingMessages;
     NetworkingSocketsProbe m_socketsProbe{ NetworkingSocketsProbe::Role::Client };
-    uint64_t m_serverSteamId{};
+    std::atomic<uint64_t> m_serverSteamId{};
     uint64_t m_transportGeneration{};
     uint64_t m_gcEventGeneration{}; // Invalidates queued work between the host and ClientGC.
     InventorySync::SyncId m_cacheSyncId;
@@ -93,8 +96,8 @@ private:
     // event must not overtake them.
     std::atomic<uint32_t> m_hostQueuedNetMessages{};
     // CancelAuthTicket runs on the game thread but ticket state is applied by
-    // the worker. Block outbound traffic from the moment the cancel is posted
-    // until that revocation has been applied.
+    // the worker. Block outbound traffic to the active server only when a ticket
+    // bound to it is being removed, until that removal has been applied.
     std::atomic<bool> m_ticketRevocationPending{};
 
     bool m_clearGCContext{};
@@ -102,6 +105,12 @@ private:
     std::unordered_map<uint32_t, AuthTicket> m_tickets;
     std::mutex m_ticketMutex;
     std::vector<std::pair<uint32_t, std::vector<uint8_t>>> m_ticketChanges;
+    // Guarded by m_ticketMutex. Sequence numbers prevent a batch detached
+    // before a newer cancellation from clearing that cancellation's gate, and
+    // m_ticketPeers scopes cancellation suppression to the affected session.
+    uint64_t m_ticketChangeSeq{};
+    std::unordered_map<uint32_t, uint64_t> m_activeRevocationSeqs;
+    std::unordered_map<uint32_t, uint64_t> m_ticketPeers;
 
     NetRetry::OrdinaryQueue m_ordinary;
     // Guards cache revision, pending/in-flight envelopes, tickets and generation

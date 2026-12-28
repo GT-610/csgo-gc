@@ -1350,6 +1350,10 @@ struct UpgradeNegotiation
         client.SetAuthTicket(1, Ticket, sizeof(Ticket));
         client.ApplyTicketChanges();
         client.m_tickets[1].steamId = ServerId;
+        {
+            std::lock_guard lock{ client.m_ticketMutex };
+            client.m_ticketPeers[1] = ServerId;
+        }
         client.m_serverSteamId = ServerId;
         if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultOK) return false;
         client.ClearAuthTicket(1);
@@ -1357,6 +1361,123 @@ struct UpgradeNegotiation
         if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultNoConnection) return false;
         client.ApplyTicketChanges();
         return !client.m_ticketRevocationPending.load() && !client.m_serverSteamId;
+    }
+
+    // A batch detached before a newer cancellation must not acknowledge that
+    // cancellation or reopen sends to the revoked server.
+    static bool CancelGateSurvivesOlderBatch()
+    {
+        TestSteamNetworkingMessages wire;
+        TestSteamNetworkingSockets sockets;
+        NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+        client.ApplyTicketChanges();
+        client.m_tickets[1].steamId = ServerId;
+        {
+            std::lock_guard lock{ client.m_ticketMutex };
+            client.m_ticketPeers[1] = ServerId;
+        }
+        client.m_serverSteamId = ServerId;
+        if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultOK) return false;
+
+        // Detach an older batch (ticket 2 only), then post the cancellation of
+        // active ticket 1 before applying that detached batch.
+        client.SetAuthTicket(2, Ticket, sizeof(Ticket));
+        auto [batch, batchSeq] = client.DetachTicketChanges();
+        client.ClearAuthTicket(1);
+        client.ApplyDetachedTicketChanges(batchSeq, std::move(batch));
+        if (!client.m_ticketRevocationPending.load()) return false;
+        if (client.SendRaw(Ticket, sizeof(Ticket)) != k_EResultNoConnection) return false;
+        client.ApplyTicketChanges();
+        return !client.m_ticketRevocationPending.load() && !client.m_serverSteamId;
+    }
+
+    // Cancelling a ticket for a different server must neither close the
+    // outbound gate nor drop queued/incoming traffic for the active server.
+    static bool UnrelatedTicketCancelPreservesActiveTraffic()
+    {
+        TestSteamNetworkingMessages wire;
+        TestSteamNetworkingSockets sockets;
+        NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+        client.ApplyTicketChanges();
+        client.m_tickets[1].steamId = ServerId;
+        {
+            std::lock_guard lock{ client.m_ticketMutex };
+            client.m_ticketPeers[1] = ServerId;
+        }
+        client.m_serverSteamId = ServerId;
+        client.m_cacheSyncId = { 42, 1 };
+        client.m_cacheRevision = 1;
+        const uint64_t generation = client.m_gcEventGeneration;
+
+        const auto d1 = Delta(501);
+        EventData event{ static_cast<int>(HostEvent::NetMessage), ServerId, d1, generation };
+        client.SendHostEvent(event);
+        // SendHostEvent pumps immediately, so the delta may now sit in m_inFlight.
+        const auto envelopeCount = [&] {
+            return (client.m_inFlight.empty() ? size_t{ 0 } : size_t{ 1 }) + client.m_pending.size();
+        };
+        const size_t queuedBefore = envelopeCount();
+        if (!queuedBefore) return false;
+
+        client.SetAuthTicket(2, Ticket, sizeof(Ticket));
+        {
+            std::lock_guard lock{ client.m_ticketMutex };
+            client.m_ticketPeers[2] = ServerId + 1;
+        }
+        client.ClearAuthTicket(2);
+        if (client.m_ticketRevocationPending.load()) return false;
+        if (client.SendRaw(d1.data(), static_cast<uint32_t>(d1.size())) != k_EResultOK) return false;
+
+        const auto d2 = Delta(502);
+        EventData next{ static_cast<int>(HostEvent::NetMessage), ServerId, d2, generation };
+        client.SendHostEvent(next);
+        if (envelopeCount() != queuedBefore + 1 || client.m_gcEventGeneration != generation
+            || client.m_serverSteamId.load() != ServerId) return false;
+
+        client.ApplyTicketChanges();
+        return client.m_serverSteamId.load() == ServerId
+            && client.m_gcEventGeneration == generation
+            && client.m_cacheSyncId == InventorySync::SyncId{ 42, 1 }
+            && !client.m_ticketRevocationPending.load();
+    }
+
+    // An event queued on the host before cancellation still consumes its
+    // backlog slot when discarded, and direct routing resumes after reauth.
+    static bool CancelledEventReleasesBacklogSlot()
+    {
+        TestSteamNetworkingMessages wire;
+        TestSteamNetworkingSockets sockets;
+        NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        client.SetAuthTicket(1, Ticket, sizeof(Ticket));
+        client.ApplyTicketChanges();
+        client.m_tickets[1].steamId = ServerId;
+        {
+            std::lock_guard lock{ client.m_ticketMutex };
+            client.m_ticketPeers[1] = ServerId;
+        }
+        client.m_serverSteamId = ServerId;
+        client.m_cacheSyncId = { 43, 1 };
+        const uint64_t generation = client.m_gcEventGeneration;
+        EventData event{ static_cast<int>(HostEvent::NetMessage), ServerId, Delta(601), generation };
+        if (client.RouteNetMessage(event)) return false;
+        if (client.m_hostQueuedNetMessages.load() != 1) return false;
+
+        client.ClearAuthTicket(1);
+        if (!client.m_ticketRevocationPending.load()) return false;
+        client.SendHostEvent(event);
+        if (client.m_hostQueuedNetMessages.load() != 0) return false;
+        client.ApplyTicketChanges();
+
+        client.SetAuthTicket(3, Ticket, sizeof(Ticket));
+        client.ApplyTicketChanges();
+        client.m_tickets[3].steamId = ServerId;
+        client.m_serverSteamId = ServerId;
+        client.m_cacheSyncId = { 44, 1 };
+        client.m_socketsProbe.m_bound.store(true, std::memory_order_release);
+        EventData next{ static_cast<int>(HostEvent::NetMessage), ServerId, Delta(602), client.m_gcEventGeneration };
+        return client.RouteNetMessage(next) && client.m_hostQueuedNetMessages.load() == 0;
     }
 
     // An SDK refusal for a full queue must not drop the frame: it stays first
