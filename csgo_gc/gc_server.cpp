@@ -13,12 +13,12 @@
 // yuck!! needed for CSteamID (construct full id from account id)
 #include "steam/steamclientpublic.h"
 
-ServerGC::ServerGC()
+ServerGC::ServerGC(GCWorkerService *workerService)
 {
     // also called from ClientGC's constructor
     Graffiti::Initialize();
 
-    StartThread();
+    StartThread(workerService);
 
     Platform::Print("ServerGC spawned\n");
 }

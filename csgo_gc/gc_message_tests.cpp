@@ -53,6 +53,8 @@ S_API void S_CALLTYPE SteamAPI_UnregisterCallback(CCallbackBase *)
 {
 }
 
+ISteamNetworkingSockets::~ISteamNetworkingSockets() {}
+
 struct InventoryTestAccess
 {
     static size_t ForceNextInsertionToRehash(Inventory &inventory)
@@ -276,10 +278,17 @@ public:
         return sendResult;
     }
 
-    int ReceiveMessagesOnChannel(int, SteamNetworkingMessage_t **, int) override
+    int ReceiveMessagesOnChannel(int channel, SteamNetworkingMessage_t **out, int capacity) override
     {
         ++receiveCalls;
-        return 0;
+        if (channel != NetMessageChannel) return 0;
+        int count = 0;
+        while (!incoming.empty() && count < capacity)
+        {
+            out[count++] = incoming.front();
+            incoming.pop();
+        }
+        return count;
     }
 
     bool AcceptSessionWithUser(const SteamNetworkingIdentity &identity) override
@@ -312,6 +321,7 @@ public:
     std::vector<EResult> queuedSendResults;
     size_t queuedSendResultIndex{};
     int receiveCalls{};
+    std::queue<SteamNetworkingMessage_t *> incoming;
     std::vector<uint64_t> sentSteamIds;
     std::vector<std::vector<uint8_t>> sentPayloads;
     std::vector<int> sentFlags;
@@ -319,6 +329,14 @@ public:
     std::vector<uint64_t> closedSteamIds;
     std::vector<uint64_t> closedChannelSteamIds;
 };
+
+// Finish the callback that queued a handshake and run the next pass. No time
+// elapses: a callback boundary alone must not refill the transport budget.
+static void AdvanceServerPasses(NetworkingServer &server, NetRetry::Time now = std::chrono::steady_clock::now(),
+    unsigned passes = 2)
+{
+    for (unsigned i = 0; i < passes; ++i) server.Update(now);
+}
 
 static bool NetworkingClientRefreshesInterfacesAndSkipsIdlePolling()
 {
@@ -353,8 +371,12 @@ static bool NetworkingServerPreservesHostEventSteamId()
     event.id = SteamId;
     event.buffer = { 1, 2, 3, 4 };
     networking.SendHostEvent(event);
-
+    if (!messages.sentPayloads.empty()) return false;
+    networking.Update();
+    if (!messages.sentPayloads.empty()) return false;
+    networking.Update();
     return messages.sentSteamIds.size() == 2
+        && messages.sentFlags.front() == NetMessageSendFlags
         && messages.sentSteamIds.back() == SteamId
         && messages.sentPayloads.back() == event.buffer;
 }
@@ -369,12 +391,17 @@ static bool NetworkingServerRefreshesTicketOnDuplicateConnect()
     const uint8_t secondTicket[]{ 4, 5 };
 
     networking.ClientConnected(SteamId, firstTicket, sizeof(firstTicket));
+    networking.Update();
+    networking.SendMessage(SteamId, firstTicket, sizeof(firstTicket));
     networking.ClientConnected(SteamId, secondTicket, sizeof(secondTicket));
+    networking.Update();
+    if (!messages.sentPayloads.empty()) return false;
+    networking.Update();
 
     // The basic GC message header is 18 bytes, followed by the ticket size and the
     // ticket itself.
     constexpr size_t TicketSizeOffset = 4 + 4 + 8 + 2;
-    if (messages.sentPayloads.size() != 2)
+    if (messages.sentPayloads.size() != 1)
     {
         return false;
     }
@@ -457,6 +484,53 @@ static bool AcceptServerSOCache(NetworkingServer &networking, uint64_t steamId,
     return false;
 }
 
+static bool NetworkingServerBatchesReceivesOnlyWhileConnected()
+{
+    TestSteamNetworkingMessages messages;
+    NetworkingServer networking{ &messages };
+    ServerGC gc;
+    networking.ReceiveMessages(gc);
+    if (messages.receiveCalls) return false;
+
+    constexpr uint64_t SteamId = 76561198083722517ull;
+    constexpr uint8_t Ticket = 1;
+    networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
+    AdvanceServerPasses(networking);
+    auto payload = BuildServerSocacheMessage(SteamId);
+    struct TestMessage : SteamNetworkingMessage_t
+    {
+        TestMessage() = default;
+        int releases{};
+    } batch[33]{};
+    for (auto &message : batch)
+    {
+        message.m_identityPeer.SetSteamID64(SteamId);
+        message.m_pData = payload.data();
+        message.m_cbSize = static_cast<int>(payload.size());
+        message.m_pfnRelease = [](SteamNetworkingMessage_t *m) { ++static_cast<TestMessage *>(m)->releases; };
+        messages.incoming.push(&message);
+    }
+    // A dropped message must not stop delivery to the next peer in the batch.
+    batch[0].m_identityPeer.SetSteamID64(SteamId + 1);
+    auto events = CollectServerEvents(gc, [&] { networking.ReceiveMessages(gc); });
+    if (!events || messages.receiveCalls != 1 || messages.incoming.size() != 1 || batch[32].releases) return false;
+    int validated = 0;
+    for (const auto &event : *events)
+    {
+        if (event.type != static_cast<int>(HostEvent::ValidatedNetMessage)) continue;
+        if (event.id != SteamId || event.generation != networking.CacheGeneration(SteamId)
+            || event.buffer != payload) return false;
+        ++validated;
+    }
+    if (validated != 31) return false;
+    networking.ReceiveMessages(gc);
+    for (const auto &message : batch)
+        if (message.releases != 1) return false;
+    networking.ClientDisconnected(SteamId);
+    networking.ReceiveMessages(gc);
+    return messages.receiveCalls == 2 && messages.incoming.empty();
+}
+
 static bool NetworkingServerRetriesConnectUntilSocacheArrives()
 {
     TestSteamNetworkingMessages messages;
@@ -467,8 +541,12 @@ static bool NetworkingServerRetriesConnectUntilSocacheArrives()
     networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
     const auto connected = std::chrono::steady_clock::now();
 
+    if (!messages.sentPayloads.empty()) return false;
+    networking.Update(connected);
+    if (!messages.sentPayloads.empty()) return false;
+    networking.Update(connected);
     bool valid = messages.sentPayloads.size() == 1
-        && messages.sentFlags.back() == NetMessageHandshakeSendFlags;
+        && messages.sentFlags.back() == NetMessageSendFlags;
 
     // Nothing is due yet.
     networking.Update(connected);
@@ -476,7 +554,7 @@ static bool NetworkingServerRetriesConnectUntilSocacheArrives()
 
     // The first retry is the base delay after the initial send.
     networking.Update(connected + std::chrono::seconds{ 3 });
-    valid &= messages.sentPayloads.size() == 2;
+    valid &= messages.sentPayloads.size() == 2 && messages.sentFlags.back() == NetMessageHandshakeSendFlags;
 
     // The socache answers the handshake, so the retries stop for good.
     const std::vector<uint8_t> socache = BuildServerSocacheMessage(SteamId);
@@ -496,53 +574,72 @@ static bool NetworkingServerRetriesHandshakeOnSessionRequest()
     constexpr uint64_t SteamId = 76561198083722517ull;
     constexpr uint8_t Ticket = 1;
     networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
-
+    AdvanceServerPasses(networking);
     networking.HandleSessionRequest(SteamId);
+    if (messages.sentPayloads.size() != 1) return false;
+    networking.Update();
+    if (messages.sentPayloads.size() != 1) return false;
+    networking.HandleSessionRequest(SteamId);
+    networking.Update();
     bool valid = messages.sentPayloads.size() == 2
-        && messages.acceptedSteamIds.size() == 1
+        && messages.acceptedSteamIds.size() == 2
         && messages.acceptedSteamIds.back() == SteamId;
+
+    // Accept the transport each time, but only the first live request may
+    // expedite a probe until we actually get a healthy inventory baseline.
+    for (int i = 0; i < 10; ++i)
+    {
+        networking.HandleSessionFailed(SteamId);
+        networking.HandleSessionRequest(SteamId);
+        networking.Update();
+    }
+    valid &= messages.sentPayloads.size() == 2 && messages.acceptedSteamIds.size() == 12;
 
     // Peers we have no session with are not accepted and get nothing.
     networking.HandleSessionRequest(0x1234);
-    valid &= messages.sentPayloads.size() == 2 && messages.acceptedSteamIds.size() == 1;
+    valid &= messages.sentPayloads.size() == 2 && messages.acceptedSteamIds.size() == 12;
 
     return valid;
 }
 
 static bool NetworkingServerRetriesHandshakeAfterSessionFailure()
 {
+    using namespace std::chrono_literals;
     TestSteamNetworkingMessages messages;
     NetworkingServer networking{ &messages };
 
     constexpr uint64_t SteamId = 76561198083722517ull;
     constexpr uint8_t Ticket = 1;
     networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
-
+    AdvanceServerPasses(networking);
     const std::vector<uint8_t> socache = BuildServerSocacheMessage(SteamId);
     if (!AcceptServerSOCache(networking, SteamId, socache.data(), static_cast<uint32_t>(socache.size()))) return false;
 
-    networking.Update(std::chrono::steady_clock::now() + std::chrono::seconds{ 120 });
+    const auto failed = std::chrono::steady_clock::now() + 120s;
+    networking.Update(failed);
     bool valid = messages.sentPayloads.size() == 1;
 
-    // A broken session invalidates the previous handshake, so the socache has to be
-    // fetched again.
-    networking.HandleSessionFailed(SteamId);
-    networking.Update(std::chrono::steady_clock::now() + std::chrono::milliseconds{ 1 });
+    // Legacy cache must be fetched again, but not in the failure callback.
+    networking.HandleSessionFailed(SteamId, failed);
+    networking.Update(failed + 1539ms);
+    valid &= !networking.CacheReady(SteamId) && messages.sentPayloads.size() == 1;
+    networking.Update(failed + 1540ms);
     valid &= messages.sentPayloads.size() == 2;
 
     return valid;
 }
 
-// Drives the handshake past its fast burst: 2s, 4s, 8s, 16s, 30s doubling delays put the
-// sixth connect message at 60s, so 119 seconds of one-second steps lands right after the
-// burst is spent and before the first idle probe.
+// Exact jittered delays for peer 76561198083722517. Step to each deadline
+// rather than relying on the host's frame rate or time spent in the GC worker.
 static std::chrono::steady_clock::time_point ExhaustConnectBurst(
     NetworkingServer &networking, std::chrono::steady_clock::time_point connected)
 {
+    using namespace std::chrono_literals;
     auto time = connected;
-    for (int i = 0; i < 119; i++)
+    AdvanceServerPasses(networking, connected);
+    for (auto delay : { 1540ms, 3840ms, 8880ms, 12160ms, 27600ms })
     {
-        time += std::chrono::seconds{ 1 };
+        time += delay;
         networking.Update(time);
     }
 
@@ -551,26 +648,28 @@ static std::chrono::steady_clock::time_point ExhaustConnectBurst(
 
 static bool NetworkingServerKeepsProbingAfterFastBurst()
 {
+    using namespace std::chrono_literals;
     TestSteamNetworkingMessages messages;
     NetworkingServer networking{ &messages };
 
     constexpr uint64_t SteamId = 76561198083722517ull;
     constexpr uint8_t Ticket = 1;
-    networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
     const auto connected = std::chrono::steady_clock::now();
-
+    networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket), connected);
     const auto burstEnd = ExhaustConnectBurst(networking, connected);
     bool valid = messages.sentPayloads.size() == 6;
 
     // The burst is spent, but the handshake keeps probing: a client that was not ready
     // during the burst has to be able to recover without reconnecting.
-    networking.Update(burstEnd + std::chrono::seconds{ 1 });
+    networking.Update(burstEnd + 49799ms);
+    valid &= messages.sentPayloads.size() == 6;
+    networking.Update(burstEnd + 49800ms);
     valid &= messages.sentPayloads.size() == 7;
 
-    networking.Update(burstEnd + std::chrono::seconds{ 60 });
+    networking.Update(burstEnd + 49800ms + 99599ms);
     valid &= messages.sentPayloads.size() == 7;
 
-    networking.Update(burstEnd + std::chrono::seconds{ 61 });
+    networking.Update(burstEnd + 49800ms + 99600ms);
     valid &= messages.sentPayloads.size() == 8;
 
     // The probe stops as soon as the socache answers it.
@@ -593,7 +692,7 @@ static bool NetworkingServerRetriesHandshakeOnSessionRequestAfterBurst()
     networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
     const auto connected = std::chrono::steady_clock::now();
 
-    ExhaustConnectBurst(networking, connected);
+    const auto burstEnd = ExhaustConnectBurst(networking, connected);
     if (messages.sentPayloads.size() != 6)
     {
         return false;
@@ -602,6 +701,8 @@ static bool NetworkingServerRetriesHandshakeOnSessionRequestAfterBurst()
     // A session request means the path is up right now, so it is worth a connect
     // message even though the fast burst is spent.
     networking.HandleSessionRequest(SteamId);
+    if (messages.sentPayloads.size() != 6) return false;
+    AdvanceServerPasses(networking, burstEnd);
     bool valid = messages.sentPayloads.size() == 7
         && messages.acceptedSteamIds.size() == 1
         && messages.acceptedSteamIds.back() == SteamId;
@@ -610,66 +711,303 @@ static bool NetworkingServerRetriesHandshakeOnSessionRequestAfterBurst()
     const std::vector<uint8_t> socache = BuildServerSocacheMessage(SteamId);
     if (!AcceptServerSOCache(networking, SteamId, socache.data(), static_cast<uint32_t>(socache.size()))) return false;
     networking.HandleSessionRequest(SteamId);
+    AdvanceServerPasses(networking, burstEnd);
     valid &= messages.sentPayloads.size() == 7;
 
     return valid;
 }
 
-static bool NetworkingServerReArmsBurstAfterSessionFailure()
+static bool RetryCreditsRequireStableSync()
 {
+    using namespace std::chrono_literals;
     constexpr uint64_t SteamId = 76561198083722517ull;
-    constexpr uint8_t Ticket = 1;
-
-    // A lost session means the path may come back at any moment, so the handshake goes
-    // back to its fast schedule instead of waiting out the slow idle probe. Without the
-    // re-arm the client would sit without a session for up to a minute longer.
-    auto failuresReArmBurst = [&](bool acknowledgedFirst)
-    {
-        TestSteamNetworkingMessages messages;
-        NetworkingServer networking{ &messages };
-        networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
-        const auto connected = std::chrono::steady_clock::now();
-
-        ExhaustConnectBurst(networking, connected);
-        if (messages.sentPayloads.size() != 6)
-        {
-            return false;
-        }
-
-        if (acknowledgedFirst)
-        {
-            const std::vector<uint8_t> socache = BuildServerSocacheMessage(SteamId);
-            if (!AcceptServerSOCache(networking, SteamId, socache.data(),
-                static_cast<uint32_t>(socache.size()))) return false;
-        }
-
-        networking.HandleSessionFailed(SteamId);
-
-        // Due straight away, because the failure just proved the path was in use.
-        const auto failed = std::chrono::steady_clock::now();
-        networking.Update(failed + std::chrono::milliseconds{ 1 });
-        if (messages.sentPayloads.size() != 7)
-        {
-            return false;
-        }
-
-        // And the retry after that is on the 2 second fast delay, not the 60 second idle
-        // one: at +2s nothing is due yet, at +3s the next connect goes out.
-        networking.Update(failed + std::chrono::seconds{ 2 });
-        if (messages.sentPayloads.size() != 7)
-        {
-            return false;
-        }
-
-        networking.Update(failed + std::chrono::seconds{ 3 });
-        return messages.sentPayloads.size() == 8;
-    };
-
-    return failuresReArmBurst(true) && failuresReArmBurst(false);
+    const auto now = std::chrono::steady_clock::now();
+    NetRetry::Backoff retry;
+    for (int i = 0; i < 5; ++i) retry.Retried();
+    retry.Healthy(now);
+    retry.Refill(now + 29999ms);
+    if (retry.Delay(SteamId) != 49800ms) return false;
+    retry.Interrupted();
+    retry.Refill(now + 120s);
+    if (retry.Delay(SteamId) != 49800ms) return false;
+    retry.Healthy(now + 120s);
+    retry.Healthy(now + 140s); // Further ACKs don't postpone the first credit.
+    retry.Refill(now + 150s);
+    auto one = retry;
+    if (one.Delay(SteamId) != 1540ms) return false;
+    one.Retried();
+    if (one.Delay(SteamId) != 49800ms) return false;
+    retry.Refill(now + 165s);
+    retry.Retried();
+    if (retry.Delay(SteamId) != 3840ms) return false;
+    retry.Retried();
+    return retry.Delay(SteamId) == 49800ms;
 }
 
-static bool NetworkingServerRetriesOrdinarySendAfterClosingSession()
+static bool RetryJitterAndIdleCap()
 {
+    using namespace std::chrono_literals;
+    std::unordered_set<int64_t> observed;
+    for (uint64_t peer = 1; peer <= 128; ++peer)
+    {
+        auto delay = NetRetry::Jitter(2s, peer, 1);
+        if (delay < 1500ms || delay > 2500ms || delay != NetRetry::Jitter(2s, peer, 1)) return false;
+        observed.insert(delay.count());
+    }
+    return observed.size() > 1 && NetRetry::IdleProbeDelay(0) == 60s
+        && NetRetry::IdleProbeDelay(3) == 480s && NetRetry::IdleProbeDelay(4) == 600s
+        && NetRetry::IdleProbeDelay(1000) == 600s;
+}
+
+// With no probe running, the host pump guard must be inert: a stock server
+// keeps its original SteamAPI/SteamGameServer callback dispatch untouched.
+static bool HostPumpGuardIsInertWithoutProbe()
+{
+    if (NetworkingSocketsProbe::PumpSerialized()) return false;
+    if (NetworkingSocketsProbe::EnterHostPump()) return false;
+    return true;
+}
+
+static bool TidalBudgetReservesAndLending()
+{
+    using namespace std::chrono_literals;
+    using Lane = NetRetry::TidalBudget::Lane;
+    NetRetry::TidalBudget budget;
+    const auto now = std::chrono::steady_clock::now();
+    for (int i = 0; i < 4; ++i) if (!budget.TryTake(Lane::FirstConnect, now)) return false;
+    if (budget.TryTake(Lane::FirstConnect, now) || !budget.TryTake(Lane::Recovery, now)
+        || !budget.TryTake(Lane::Recovery, now) || budget.TryTake(Lane::Recovery, now)
+        || !budget.TryTake(Lane::Resync, now) || budget.TryTake(Lane::Resync, now)) return false;
+    // All reserves are empty: only one shared token is available at 500ms.
+    if (budget.TryTake(Lane::Resync, now + 499ms) || !budget.TryTake(Lane::Resync, now + 500ms)
+        || budget.TryTake(Lane::Recovery, now + 500ms) || !budget.TryTake(Lane::FirstConnect, now + 500ms)) return false;
+    // With the other two lanes idle, resync can borrow after just 200ms.
+    NetRetry::TidalBudget idle;
+    return idle.TryTake(Lane::Resync, now) && idle.TryTake(Lane::Resync, now + 200ms)
+        && !idle.TryTake(Lane::Resync, now + 200ms) && idle.TryTake(Lane::Recovery, now + 200ms);
+}
+
+static bool NetworkingServerBoundsRepeatedSessionFailures()
+{
+    using namespace std::chrono_literals;
+    TestSteamNetworkingMessages messages;
+    NetworkingServer networking{ &messages };
+    constexpr uint64_t SteamId = 76561198083722517ull;
+    constexpr uint8_t Ticket = 1;
+    const auto start = std::chrono::steady_clock::now();
+    networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket), start);
+    AdvanceServerPasses(networking, start);
+    auto due = start;
+    size_t sent = 1;
+    const auto cache = networking.CacheSyncId(SteamId);
+    for (auto delay : { 1540ms, 3840ms, 8880ms, 12160ms, 27600ms, 49800ms, 99600ms })
+    {
+        const auto old = networking.TransportGeneration(SteamId);
+        networking.HandleSessionFailed(SteamId, due);
+        if (networking.TransportGeneration(SteamId) == old || networking.CacheSyncId(SteamId) != cache) return false;
+        due += delay;
+        networking.Update(due - 1ms);
+        if (messages.sentPayloads.size() != sent) return false;
+        networking.HandleSessionFailed(SteamId, due);
+        networking.Update(due);
+        if (messages.sentPayloads.size() != ++sent || networking.CacheSyncId(SteamId) != cache) return false;
+    }
+    const auto socache = BuildServerSocacheMessage(SteamId);
+    if (!AcceptServerSOCache(networking, SteamId, socache.data(), static_cast<uint32_t>(socache.size()))) return false;
+    networking.HandleSessionFailed(SteamId, due);
+    networking.Update(due + 49799ms);
+    if (messages.sentPayloads.size() != sent) return false;
+    networking.Update(due + 49800ms);
+    return messages.sentPayloads.size() == sent + 1;
+}
+
+static bool SilentPeersLeaveRoomForNewLogins()
+{
+    using namespace std::chrono_literals;
+    TestSteamNetworkingMessages messages;
+    NetworkingServer networking{ &messages };
+    constexpr uint64_t First = 76561198083722517ull;
+    constexpr uint8_t Ticket = 1;
+    const auto now = std::chrono::steady_clock::now();
+    for (uint64_t peer = First; peer < First + 10; ++peer)
+        networking.ClientConnected(peer, &Ticket, sizeof(Ticket), now);
+    AdvanceServerPasses(networking, now, 3);
+    AdvanceServerPasses(networking, now + 1250ms, 3);
+    if (messages.sentSteamIds.size() != 10) return false;
+
+    // All sends returned OK, but no SOCache or failure callback arrived.
+    // Every retry is due. Only recovery and shared capacity may be spent.
+    AdvanceServerPasses(networking, now + 4s, 3);
+    if (messages.sentSteamIds.size() != 16) return false;
+    for (uint64_t peer = First + 10; peer < First + 14; ++peer)
+        networking.ClientConnected(peer, &Ticket, sizeof(Ticket), now + 4s);
+    AdvanceServerPasses(networking, now + 4s, 3);
+    return messages.sentSteamIds.size() == 20 && messages.sentSteamIds[16] == First + 10
+        && messages.sentSteamIds.back() == First + 13;
+}
+
+static bool NetworkingServerSpreadsSimultaneousFailures()
+{
+    using namespace std::chrono_literals;
+    TestSteamNetworkingMessages messages;
+    NetworkingServer networking{ &messages };
+    constexpr uint64_t First = 76561198083722517ull;
+    constexpr uint8_t Ticket = 1;
+    const auto now = std::chrono::steady_clock::now();
+    for (uint64_t peer = First; peer < First + 10; ++peer)
+        networking.ClientConnected(peer, &Ticket, sizeof(Ticket), now);
+    for (int i = 0; i < 100; ++i) networking.Update(now);
+    if (messages.sentSteamIds.size() != 4) return false;
+    networking.Update(now + 500ms);
+    if (messages.sentSteamIds.size() != 6) return false;
+    AdvanceServerPasses(networking, now + 1250ms);
+    if (messages.sentSteamIds.size() != 10
+        || std::unordered_set<uint64_t>(messages.sentSteamIds.begin(), messages.sentSteamIds.end()).size() != 10)
+        return false;
+    for (uint64_t peer = First; peer < First + 10; ++peer)
+        networking.HandleSessionFailed(peer, now + 1250ms);
+    for (int i = 0; i < 100; ++i) networking.Update(now + 4s);
+    if (messages.sentSteamIds.size() != 16) return false; // two recovery + four shared
+    // Even with recovery queued, resync and first connects retain their reserves.
+    networking.ResetSOCache(messages.sentSteamIds.back());
+    networking.ResetSOCache(messages.sentSteamIds[14]);
+    networking.Update(now + 4s);
+    if (messages.sentSteamIds.size() != 17) return false;
+    for (uint64_t peer = First + 10; peer < First + 14; ++peer)
+        networking.ClientConnected(peer, &Ticket, sizeof(Ticket), now + 4s);
+    AdvanceServerPasses(networking, now + 4s, 3);
+    if (messages.sentSteamIds.size() != 21) return false;
+    AdvanceServerPasses(networking, now + 6s, 3);
+    std::unordered_set<uint64_t> recovered;
+    for (size_t i = 10; i < messages.sentSteamIds.size(); ++i)
+        if (messages.sentSteamIds[i] < First + 10) recovered.insert(messages.sentSteamIds[i]);
+    return recovered.size() == 10 && messages.closedSteamIds.empty();
+}
+
+static bool NetworkingServerDefersOrdinaryThroughFailedProbes()
+{
+    using namespace std::chrono_literals;
+    constexpr uint64_t Peer = 76561198083722517ull;
+    constexpr uint8_t Ticket = 1;
+    TestSteamNetworkingMessages wire;
+    NetworkingServer server{ &wire };
+    const auto start = std::chrono::steady_clock::now();
+    wire.queuedSendResults = { k_EResultNoConnection, k_EResultConnectFailed, k_EResultOK };
+    server.ClientConnected(Peer, &Ticket, sizeof(Ticket), start);
+    const auto stale = BuildServerSocacheMessage(Peer);
+    if (server.HandleIncomingMessage(Peer, stale.data(), static_cast<uint32_t>(stale.size()))) return false;
+    server.HandleSessionRequest(Peer);
+    server.SendMessage(Peer, &Ticket, sizeof(Ticket));
+    server.Update(start);
+    if (!wire.sentPayloads.empty()) return false;
+    server.Update(start);
+    AdvanceServerPasses(server, start + 1539ms, 10);
+    if (wire.sentPayloads.size() != 1 || wire.closedSteamIds != std::vector<uint64_t>{ Peer }) return false;
+    server.Update(start + 1540ms);
+    server.Update(start + 1540ms + 3839ms);
+    if (wire.sentPayloads.size() != 2 || wire.closedSteamIds.size() != 1) return false;
+    server.Update(start + 1540ms + 3840ms);
+    return wire.sentFlags == std::vector<int>{ NetMessageSendFlags, NetMessageHandshakeSendFlags,
+        NetMessageHandshakeSendFlags, NetMessageSendFlags } && wire.sentPayloads.back() == std::vector<uint8_t>{ Ticket };
+}
+
+static bool NetworkingServerBoundsMixedLoginStorms()
+{
+    using namespace std::chrono_literals;
+    constexpr uint64_t First = 76561198083722517ull;
+    constexpr uint8_t Ticket = 1;
+    for (const size_t count : { 32u, 64u })
+    {
+        TestSteamNetworkingMessages wire;
+        NetworkingServer server{ &wire };
+        auto now = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < count; ++i) server.ClientConnected(First + i, &Ticket, sizeof(Ticket), now);
+        server.Update(now);
+        if (!wire.sentSteamIds.empty()) return false;
+        std::unordered_set<uint64_t> attempted;
+        auto step = [&]
+        {
+            const auto before = wire.sentSteamIds.size();
+            server.Update(now);
+            if (wire.sentSteamIds.size() > before + 2) return false;
+            for (size_t i = before; i < wire.sentSteamIds.size(); ++i) attempted.insert(wire.sentSteamIds[i]);
+            now += 16ms;
+            return true;
+        };
+        // Silent clients are already retrying while the tail of the burst logs in.
+        wire.sendResult = k_EResultConnectFailed;
+        for (int i = 0; i < 2100 && attempted.size() < count; ++i) if (!step()) return false;
+        if (attempted.size() != count) return false;
+        for (size_t i = 0; i < count; ++i) server.HandleSessionFailed(First + i, now);
+        // Idle long enough to fill all buckets. Make room for a fresh login with
+        // older recovery deadlines queued, then require progress on both lanes.
+        now += 800s;
+        server.ClientDisconnected(First);
+        server.ClientConnected(First + count, &Ticket, sizeof(Ticket), now);
+        wire.sendResult = k_EResultOK;
+        attempted.clear();
+        if (!step() || attempted.size() != 2 || attempted.contains(First + count)) return false;
+        if (!step() || attempted.size() != 4 || !attempted.contains(First + count)) return false;
+        for (int i = 0; i < 2100 && attempted.size() < count; ++i) if (!step()) return false;
+        if (attempted.size() != count || attempted.contains(First)) return false;
+    }
+    return true;
+}
+
+static bool ServerSteamTraceRecordsAndThrottlesSlowCalls()
+{
+    using namespace std::chrono_literals;
+    ServerSteamTrace trace;
+    const auto before = Platform::g_printCount.load();
+    const auto start = ServerSteamTrace::Clock::time_point{} + 1s;
+    auto &call = trace.Begin(ServerSteamTrace::Op::Connect, 123, start);
+    if (call.peer != 123 || call.startedUs != 1000000 || call.elapsedUs != -1) return false;
+    trace.Finish(call, k_EResultConnectFailed, start + 19999us);
+    if (call.elapsedUs != 19999 || call.result != 35 || Platform::g_printCount.load() != before) return false;
+    for (int i = 0; i < 128; ++i)
+    {
+        const auto time = start + 1s + i * 25ms;
+        auto &receive = trace.Begin(ServerSteamTrace::Op::Receive, 0, time);
+        trace.Finish(receive, 32, time + 20ms);
+        if (receive.result != 32 || receive.elapsedUs != 20000) return false;
+    }
+    if (Platform::g_printCount.load() != before + 1) return false;
+    auto &accept = trace.Begin(ServerSteamTrace::Op::Accept, 456, start + 6s);
+    trace.Finish(accept, 1, start + 6s + 20ms);
+    return Platform::g_printCount.load() == before + 2;
+}
+
+static bool OrdinaryQueueBoundsPendingWork()
+{
+    NetRetry::OrdinaryQueue queue;
+    for (uint32_t i = 0; i < 260; ++i) queue.Push(&i, sizeof(i));
+    uint32_t expected = 4;
+    const auto now = std::chrono::steady_clock::now();
+    if (!queue.Flush(1, now, [&](const void *data, uint32_t size)
+    {
+        if (size != sizeof(expected) || memcmp(data, &expected, size)) return false;
+        ++expected;
+        return true;
+    }) || expected != 260) return false;
+    std::vector<uint8_t> payload(1024 * 1024 + 1);
+    for (uint8_t i = 0; i < 4; ++i)
+    {
+        payload.front() = i;
+        queue.Push(payload.data(), 400000);
+    }
+    queue.Push(payload.data(), static_cast<uint32_t>(payload.size()));
+    std::vector<uint8_t> sent;
+    queue.Flush(1, now, [&](const void *data, uint32_t)
+    {
+        sent.push_back(*static_cast<const uint8_t *>(data));
+        return true;
+    });
+    return sent == std::vector<uint8_t>{ 2, 3 };
+}
+
+static bool NetworkingServerRetriesOrdinaryBeforeClosingSession()
+{
+    using namespace std::chrono_literals;
     constexpr uint64_t SteamId = 76561198083722517ull;
     constexpr uint8_t Ticket = 1;
     constexpr uint8_t Payload[]{ 9, 8, 7 };
@@ -679,6 +1017,7 @@ static bool NetworkingServerRetriesOrdinarySendAfterClosingSession()
         TestSteamNetworkingMessages messages;
         NetworkingServer networking{ &messages };
         networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
+        AdvanceServerPasses(networking);
 
         networking.SendMessage(SteamId, Payload, sizeof(Payload));
 
@@ -690,37 +1029,32 @@ static bool NetworkingServerRetriesOrdinarySendAfterClosingSession()
         }
     }
 
-    // A broken session is closed outright (a channel close would leave the session broken
-    // while another channel to the peer is open), then the same message is retried once.
-    {
-        TestSteamNetworkingMessages messages;
-        messages.queuedSendResults = { k_EResultOK, k_EResultNoConnection, k_EResultOK };
-        NetworkingServer networking{ &messages };
-        networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
-
-        networking.SendMessage(SteamId, Payload, sizeof(Payload));
-
-        const std::vector<uint8_t> expected{ std::begin(Payload), std::end(Payload) };
-
-        if (messages.sentPayloads.size() != 3)
-        {
-            return false;
-        }
-
-        // The handshake keeps its own auto-restart flag; the ordinary path must not use it.
-        if (messages.sentFlags[0] != NetMessageHandshakeSendFlags
-            || messages.sentFlags[1] != NetMessageSendFlags
-            || messages.sentFlags[2] != NetMessageSendFlags)
-        {
-            return false;
-        }
-
-        return messages.closedSteamIds.size() == 1
-            && messages.closedSteamIds.back() == SteamId
-            && messages.closedChannelSteamIds.empty()
-            && messages.sentPayloads[1] == expected
-            && messages.sentPayloads[2] == expected;
-    }
+    TestSteamNetworkingMessages messages;
+    NetworkingServer networking{ &messages };
+    networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
+    AdvanceServerPasses(networking);
+    const auto full = BuildServerSocacheMessage(SteamId);
+    if (!AcceptServerSOCache(networking, SteamId, full.data(), static_cast<uint32_t>(full.size()))) return false;
+    messages.queuedSendResults = { k_EResultNoConnection, k_EResultOK };
+    messages.sendResult = k_EResultNoConnection;
+    networking.SendMessage(SteamId, Payload, sizeof(Payload));
+    networking.SendMessage(SteamId, &Ticket, sizeof(Ticket));
+    const auto now = std::chrono::steady_clock::now();
+    networking.Update(now + 500ms);
+    if (messages.sentPayloads.size() != 2 || !messages.closedSteamIds.empty()) return false;
+    networking.Update(now + 2s); // Success resets the failure streak before the next payload.
+    if (messages.sentPayloads.size() != 4 || messages.sentPayloads[1] != messages.sentPayloads[2]
+        || messages.sentPayloads[3] != std::vector<uint8_t>{ Ticket }) return false;
+    networking.Update(now + 4s);
+    if (messages.sentPayloads.size() != 5 || !messages.closedSteamIds.empty()) return false;
+    networking.Update(now + 7s);
+    if (messages.sentPayloads.size() != 6 || messages.closedSteamIds != std::vector<uint64_t>{ SteamId }
+        || !messages.closedChannelSteamIds.empty() || networking.CacheReady(SteamId)) return false;
+    for (size_t i = 1; i < messages.sentFlags.size(); ++i)
+        if (messages.sentFlags[i] != NetMessageSendFlags) return false;
+    messages.sendResult = k_EResultOK;
+    networking.Update(now + 10s);
+    return messages.sentPayloads.size() == 7 && messages.sentFlags.back() == NetMessageHandshakeSendFlags;
 }
 
 static bool NetworkingServerForgetsClientOnDisconnect()
@@ -731,15 +1065,14 @@ static bool NetworkingServerForgetsClientOnDisconnect()
     constexpr uint64_t SteamId = 76561198083722517ull;
     constexpr uint8_t Ticket = 1;
     networking.ClientConnected(SteamId, &Ticket, sizeof(Ticket));
+    networking.HandleSessionRequest(SteamId);
+    networking.Update();
     networking.ClientDisconnected(SteamId);
 
-    networking.Update(std::chrono::steady_clock::now() + std::chrono::seconds{ 120 });
-    bool valid = messages.sentPayloads.size() == 1;
-
+    AdvanceServerPasses(networking, std::chrono::steady_clock::now() + std::chrono::seconds{ 120 });
     networking.HandleSessionRequest(SteamId);
-    valid &= messages.sentPayloads.size() == 1 && messages.acceptedSteamIds.empty();
-
-    return valid;
+    return messages.sentPayloads.empty() && messages.acceptedSteamIds == std::vector<uint64_t>{ SteamId }
+        && messages.closedChannelSteamIds == std::vector<uint64_t>{ SteamId };
 }
 
 static bool WaitForHostMessage(ClientGC &gc, uint32_t type, EventData &result,
@@ -5866,11 +6199,49 @@ int main(int argc, char **argv)
         { "SyncResyncBoundsPendingWork", SyncTests::ResyncRebuildsSnapshotAndBoundsPendingWork },
         { "SyncSnapshotsRejectSanitization", SyncTests::VersionedSnapshotsRejectSanitizationAndPartialBatches },
         { "SyncAuthAndStatusesStayBoundToPeer", SyncTests::AuthAndStatusesStayBoundToTheCurrentPeer },
+        { "SyncLateFirstBatchSurvivesFailure", SyncTests::LateFirstBatchSurvivesTransportFailure },
+        { "SyncFirstBatchCommitSurvivesFailure", SyncTests::FirstBatchCommitSurvivesTransportFailure },
+        { "SyncFailedAckUsesScheduledRecovery", SyncTests::FailedAckUsesScheduledRecovery },
+        { "SyncBusyAckKeepsBlockedTrafficRecoverable", SyncTests::BusyAckKeepsBlockedTrafficRecoverable },
         { "SyncTransportReconnectPreservesCache", SyncTests::TransportReconnectPreservesCacheBaseline },
-        { "SyncServerReconnectShortensClientBackoff", SyncTests::ServerReconnectShortensClientBackoff },
+        { "SyncServerReconnectPreservesClientBackoff", SyncTests::ServerReconnectPreservesClientBackoff },
+        { "SyncClientOrdinaryRetries", SyncTests::ClientOrdinaryRetries },
+        { "SyncClientRetriesSpreadAcrossSameServer", SyncTests::ClientRetriesSpreadAcrossSameServer },
+        { "SyncTenClientsRecoverAndCommitOnce", SyncTests::TenClientsRecoverAndCommitOnce },
+        { "SyncClientBoundsRepeatedSessionFailures", SyncTests::ClientBoundsRepeatedSessionFailures },
         { "SyncTransportRecoveryProbesAreBounded", SyncTests::TransportRecoveryProbesAreBounded },
+        { "SyncMissedStatusDoesNotSurviveFailedProbe", SyncTests::MissedStatusDoesNotSurviveFailedProbe },
         { "SyncCacheResetRequiresFullBaseline", SyncTests::CacheResetRequiresNewFullBaseline },
         { "SyncNativeRefreshTargetsOnlyOwner", SyncTests::NativeRefreshTargetsOnlyItsOwner },
+        { "ConnectExtensionNegotiatesTransports", SyncTests::ConnectExtensionNegotiatesTransports },
+        { "UpgradeDialsOnlyAfterPeerOffer", SyncTests::UpgradeNegotiation::Run },
+        { "UpgradeClientAnswersWithProbeOnly", SyncTests::UpgradeNegotiation::ClientAnswersWithProbeOnly },
+        { "UpgradeClientAcceptsMessagesSession", SyncTests::UpgradeNegotiation::AcceptsMessagesSessionInUpgrade },
+        { "UpgradeReoffersAfterSocketClose", SyncTests::UpgradeNegotiation::ReupgradesAfterSocketClose },
+        { "UpgradeInterruptUsesMessagesImmediately", SyncTests::UpgradeNegotiation::InterruptSwitchesStatusToMessages },
+        { "UpgradeFailedDialReleasesOfferSlot", SyncTests::UpgradeNegotiation::FailedUpgradeDialReleasesOfferSlot },
+        { "UpgradeConcurrentHostWorkerConsistent", SyncTests::UpgradeNegotiation::ConcurrentHostAndWorkerStayConsistent },
+        { "ControlFramesOutrankPayloads", SyncTests::UpgradeNegotiation::ControlFramesOutrankPayloads },
+        { "RefusedSendRetained", SyncTests::UpgradeNegotiation::RefusedSendRetained },
+        { "StaleDialClosureIgnored", SyncTests::UpgradeNegotiation::StaleDialClosureIgnored },
+        { "CancelAuthBlocksSendsUntilApplied", SyncTests::UpgradeNegotiation::CancelAuthBlocksSendsUntilApplied },
+        { "CancelGateSurvivesOlderBatch", SyncTests::UpgradeNegotiation::CancelGateSurvivesOlderBatch },
+        { "CancelDuringHandshakeBlocksAfterPublish", SyncTests::UpgradeNegotiation::CancelDuringHandshakeBlocksAfterPublish },
+        { "UnrelatedTicketCancelKeepsTraffic", SyncTests::UpgradeNegotiation::UnrelatedTicketCancelPreservesActiveTraffic },
+        { "CancelledEventReleasesBacklogSlot", SyncTests::UpgradeNegotiation::CancelledEventReleasesBacklogSlot },
+        { "SocketsModeNeverFallsBackToMessages", SyncTests::SocketsModeNeverFallsBackToMessages },
+        { "SocketsRetainedCacheRetriesLostHandshake", SyncTests::SocketRecovery::Run },
+        { "SocketsTraceDistinguishesJoinSlots", SyncTests::SocketRecovery::AdmissionTrace },
+        { "SocketsFreshRedialRetiresOnlyProvisional", SyncTests::SocketRecovery::FreshRedialRetiresProvisional },
+        { "SyncTraceDistinguishesPaintedLoadouts", SyncTests::SocketRecovery::PaintedSnapshot },
+        { "SocketsRedialControlsOnlyAffectSelectedAttempt", SyncTests::SocketRecovery::RedialControls },
+        { "SocketsDeltaFaultsPreserveCommitOrder", SyncTests::SocketRecovery::DeltaFaults },
+        { "SocketsLostAckTiming", SyncTests::SocketRecovery::LostAckTiming },
+        { "SocketsPollGroupBoundaries", SyncTests::SocketRecovery::PollGroupBoundaries },
+        { "SocketsConcurrentJoins", SyncTests::SocketRecovery::ConcurrentJoins },
+        { "SocketsPackQueuedDeltasWithinFifoBoundaries", SyncTests::SocketRecovery::PackQueuedDeltas },
+        { "SocketsLateDeltaStatusDoesNotReleasePendingWork", SyncTests::SocketRecovery::LateDeltaStatus },
+        { "WorkerRoutesSnapshotWithoutHostPump", SyncTests::WorkerRoutesSnapshotWithoutHostPump },
         { "MalformedMessageLengthsAreRejected", MalformedMessageLengthsAreRejected },
         { "ProtobufHeaderAcceptsOptionalRoutingFields", ProtobufHeaderAcceptsOptionalRoutingFields },
         { "ItemAcknowledgementPreservesAttributeBits", ItemAcknowledgementPreservesAttributeBits },
@@ -5896,10 +6267,20 @@ int main(int argc, char **argv)
             NetworkingServerKeepsProbingAfterFastBurst },
         { "NetworkingServerRetriesHandshakeOnSessionRequestAfterBurst",
             NetworkingServerRetriesHandshakeOnSessionRequestAfterBurst },
-        { "NetworkingServerReArmsBurstAfterSessionFailure",
-            NetworkingServerReArmsBurstAfterSessionFailure },
-        { "NetworkingServerRetriesOrdinarySendAfterClosingSession",
-            NetworkingServerRetriesOrdinarySendAfterClosingSession },
+        { "NetworkingServerBatchesReceivesOnlyWhileConnected", NetworkingServerBatchesReceivesOnlyWhileConnected },
+        { "NetworkingServerBoundsRepeatedSessionFailures", NetworkingServerBoundsRepeatedSessionFailures },
+        { "RetryCreditsRequireStableSync", RetryCreditsRequireStableSync },
+        { "RetryJitterAndIdleCap", RetryJitterAndIdleCap },
+        { "HostPumpGuardIsInertWithoutProbe", HostPumpGuardIsInertWithoutProbe },
+        { "TidalBudgetReservesAndLending", TidalBudgetReservesAndLending },
+        { "OrdinaryQueueBoundsPendingWork", OrdinaryQueueBoundsPendingWork },
+        { "SilentPeersLeaveRoomForNewLogins", SilentPeersLeaveRoomForNewLogins },
+        { "NetworkingServerSpreadsSimultaneousFailures", NetworkingServerSpreadsSimultaneousFailures },
+        { "NetworkingServerDefersOrdinaryThroughFailedProbes", NetworkingServerDefersOrdinaryThroughFailedProbes },
+        { "NetworkingServerBoundsMixedLoginStorms", NetworkingServerBoundsMixedLoginStorms },
+        { "ServerSteamTraceRecordsAndThrottlesSlowCalls", ServerSteamTraceRecordsAndThrottlesSlowCalls },
+        { "NetworkingServerRetriesOrdinaryBeforeClosingSession",
+            NetworkingServerRetriesOrdinaryBeforeClosingSession },
         { "NetworkingServerForgetsClientOnDisconnect",
             NetworkingServerForgetsClientOnDisconnect },
         { "PlayerProfileRequestsReturnMinimalProfiles",

@@ -14,6 +14,7 @@
 #include "appid.h"
 #include "gc_client.h"
 #include "gc_server.h"
+#include "inventory_sync_trace.h"
 #include "local_user_stats.h"
 #include "mm_probe.h"
 #include "watch_passthrough.h"
@@ -51,6 +52,7 @@ struct SteamNetworkingIdentity;
 // these should come after steam includes
 #include "networking_client.h"
 #include "networking_server.h"
+#include "networking_sockets_probe.h"
 
 // glue for the old interfaces below...
 #define STEAM_METHOD_DESC(DESC) STEAM_DESC(DESC)
@@ -172,17 +174,19 @@ class GCWrapper final
 {
 public:
     template<typename... Args>
-    GCWrapper(ISteamNetworkingMessages *networkingMessages, HSteamPipe steamPipe,
-        HSteamUser steamUser, Args &&...args)
-        : m_gc{ std::forward<Args>(args)... }
-        , m_networking{ networkingMessages }
+    GCWrapper(ISteamNetworkingMessages *networkingMessages,
+        ISteamNetworkingSockets *networkingSockets, ISteamNetworkingUtils *networkingUtils,
+        bool socketsProbeEnabled, HSteamPipe steamPipe, HSteamUser steamUser, Args &&...args)
+        : m_networking{ networkingMessages, networkingSockets, networkingUtils,
+            socketsProbeEnabled, false, GetConfig().m_networkingSocketsProbeUpgrade }
+        , m_gc{ std::forward<Args>(args)..., &m_networking }
         , m_steamPipe{ steamPipe }
         , m_steamUser{ steamUser }
     {
     }
 
-    GC m_gc;
     Networking m_networking;
+    GC m_gc;
     GCMessageQueue m_messageQueue;
     HSteamPipe m_steamPipe;
     HSteamUser m_steamUser;
@@ -735,8 +739,17 @@ public:
                 return;
             }
 
+            const bool socketsProbeEnabled = GetConfig().m_networkingSocketsProbe;
+            auto *networkingSockets = socketsProbeEnabled
+                ? static_cast<ISteamNetworkingSockets *>(s_actualSteamClient->GetISteamGenericInterface(
+                    user, pipe, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION))
+                : nullptr;
+            auto *networkingUtils = socketsProbeEnabled
+                ? static_cast<ISteamNetworkingUtils *>(s_actualSteamClient->GetISteamGenericInterface(
+                    user, pipe, STEAMNETWORKINGUTILS_INTERFACE_VERSION))
+                : nullptr;
             auto *serverGC = new GCWrapper<ServerGC, NetworkingServer>{
-                networkingMessages, pipe, user };
+                networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled, pipe, user };
             {
                 std::lock_guard lifecycleLock{ s_serverGCLifecycleMutex };
                 // Publish the pointer only after the wrapper is fully constructed;
@@ -756,8 +769,17 @@ public:
                 return;
             }
 
+            const bool socketsProbeEnabled = GetConfig().m_networkingSocketsProbe;
+            auto *networkingSockets = socketsProbeEnabled
+                ? static_cast<ISteamNetworkingSockets *>(s_actualSteamClient->GetISteamGenericInterface(
+                    user, pipe, STEAMNETWORKINGSOCKETS_INTERFACE_VERSION))
+                : nullptr;
+            auto *networkingUtils = socketsProbeEnabled
+                ? static_cast<ISteamNetworkingUtils *>(s_actualSteamClient->GetISteamGenericInterface(
+                    user, pipe, STEAMNETWORKINGUTILS_INTERFACE_VERSION))
+                : nullptr;
             s_clientGC = new GCWrapper<ClientGC, NetworkingClient>{
-                networkingMessages, pipe, user, steamId };
+                networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled, pipe, user, steamId };
             s_rconServer.RegisterClient(&s_clientGC->m_gc);
         }
     }
@@ -896,6 +918,10 @@ public:
             return k_EGCResultNoMessage;
         }
 
+        if (m_server && (*punMsgType & ProtobufMask) && InventorySync::IsSOCacheMessage(*punMsgType & ~ProtobufMask))
+            InventorySync::Trace("retrieve", 0, *pcubMsgSize, *punMsgType & ~ProtobufMask);
+        if (m_server && *punMsgType == (k_ESOMsg_CacheSubscribed | ProtobufMask))
+            InventorySync::TraceLoadout("retrieve", pubDest, *pcubMsgSize);
         MMProbe::Observe(m_server, false, *punMsgType, pubDest, *pcubMsgSize);
 
         return k_EGCResultOK;
@@ -2148,6 +2174,13 @@ static void StartPanoramaWatch()
 
 static void Hk_SteamAPI_RunCallbacks()
 {
+    if (NetworkingSocketsProbe::ShouldPauseNormalCallbacks()) return;
+    // The GC worker owns the NetworkingSockets pump while the probe runs. Only
+    // serialize Og_SteamAPI_RunCallbacks itself: skipping or locking the entire
+    // function also stalls Messages refresh, GC frames, MicroTxn timers and host
+    // events. With the probe off this is a no-op and the stock pump is unchanged.
+    const bool serializedPump = NetworkingSocketsProbe::PumpSerialized();
+
     const auto callbackPassStarted = std::chrono::steady_clock::now();
     std::optional<uint64_t> transactionToAuthorize;
 
@@ -2163,7 +2196,22 @@ static void Hk_SteamAPI_RunCallbacks()
         RefreshClientNetworkingMessages();
     }
 
-    Og_SteamAPI_RunCallbacks();
+    const bool traceCallbacks = GetConfig().m_networkingSyncTrace;
+    const auto pumpAt = traceCallbacks ? InventorySync::TraceClock::now() : InventorySync::TraceClock::time_point{};
+    if (serializedPump)
+    {
+        NetworkingSocketsProbe::HostPumpLock pumpLock;
+        if (pumpLock) Og_SteamAPI_RunCallbacks();
+    }
+    else
+    {
+        Og_SteamAPI_RunCallbacks();
+    }
+    if (traceCallbacks)
+    {
+        static thread_local InventorySync::PumpTrace client;
+        client.Finish("client_host_gap", "client_host_call", pumpAt);
+    }
 
     UpdateClientGameEventListeners();
 
@@ -2286,7 +2334,28 @@ static void Hk_SteamAPI_RunCallbacks()
 
 static void Hk_SteamGameServer_RunCallbacks()
 {
-    Og_SteamGameServer_RunCallbacks();
+    const bool serializedPump = NetworkingSocketsProbe::PumpSerialized();
+    // Steam callbacks can release or replace s_serverGC. Keep the outer trace
+    // independent of its lifetime and of any calls nested inside the pump.
+    static thread_local ServerSteamTrace callbackTrace;
+    auto &pump = callbackTrace.Begin(ServerSteamTrace::Op::Callbacks, 0);
+    const bool traceCallbacks = GetConfig().m_networkingSyncTrace;
+    const auto pumpAt = traceCallbacks ? InventorySync::TraceClock::now() : InventorySync::TraceClock::time_point{};
+    if (serializedPump)
+    {
+        NetworkingSocketsProbe::HostPumpLock pumpLock;
+        if (pumpLock) Og_SteamGameServer_RunCallbacks();
+    }
+    else
+    {
+        Og_SteamGameServer_RunCallbacks();
+    }
+    callbackTrace.Finish(pump, 0);
+    if (traceCallbacks)
+    {
+        static thread_local InventorySync::PumpTrace server;
+        server.Finish("server_host_gap", "server_host_call", pumpAt);
+    }
 
     UpdateServerGameEventListener();
 
@@ -2354,14 +2423,10 @@ static void Hk_SteamGameServer_RunCallbacks()
             GetCallbackHooks().RunCallback(true, GCMessageAvailable_t::k_iCallback, &param);
         }
 
-        SteamNetworkingMessage_t *message;
-        while (s_serverGC->m_networking.ReceiveMessage(message))
-        {
-            const uint64_t peer = message->m_identityPeer.GetSteamID64();
-            s_serverGC->m_gc.PostToGC(GCEvent::NetMessage, peer, message->GetData(), message->GetSize(),
-                s_serverGC->m_networking.CacheGeneration(peer));
-            message->Release();
-        }
+        // The game callback above may have released the server interfaces.
+        if (!s_serverGC) return;
+        s_serverGC->m_networking.DrainSockets(s_serverGC->m_gc);
+        s_serverGC->m_networking.ReceiveMessages(s_serverGC->m_gc);
 
         // Drive snapshot requests, transport recovery, and versioned cache status.
         s_serverGC->m_networking.Update();
@@ -2467,38 +2532,8 @@ static void ShutdownSteamAPI(void *steamApi, bool dedicated)
     }
 }
 
-void SteamHookInstall(bool dedicated)
+static void InstallSteamClientProxy(const void *steamClientPath)
 {
-    AppId::Init();
-
-    // no need to write steam_appid.txt, the env var takes precedence
-    Platform::SetEnvVar("SteamAppId", std::to_string(AppId::GetOverride()).c_str());
-
-    // load steam api and don't free it so our hooks persist
-    void *steamApi = Platform::LoadDynamicLibrary(STEAM_API_LIB);
-    if (!steamApi)
-    {
-        Platform::Error("Could not load steam_api");
-    }
-
-    if (!InitializeSteamAPI(steamApi, dedicated))
-    {
-        Platform::Error("Steam initialization failed. Please try the following steps:\n"
-                        "- Ensure that Steam is running.\n"
-                        "- Restart Steam and try again.\n"
-                        "- Verify that you have launched app %u through Steam at least once.",
-            AppId::GetOverride());
-    }
-
-    uint8_t steamClientPath[4096]; // NOTE: text encoding stored depends on the platform (wchar_t on windows)
-    if (!Platform::SteamClientPath(steamClientPath, sizeof(steamClientPath)))
-    {
-        Platform::Error("Could not get steamclient module path");
-    }
-
-    // decrement reference count
-    ShutdownSteamAPI(steamApi, dedicated);
-
     // load steamclient and don't free it so our hooks persist
     void *steamClient = Platform::LoadDynamicLibrary(steamClientPath);
     if (!steamClient)
@@ -2522,6 +2557,41 @@ void SteamHookInstall(bool dedicated)
             STEAMCLIENT_INTERFACE_VERSION);
     }
 
+    INLINE_HOOK(CreateInterface);
+}
+
+#if defined(__linux__)
+static decltype(SteamInternal_GameServer_Init) *Og_SteamInternal_GameServer_Init;
+
+static bool Hk_SteamInternal_GameServer_Init(uint32 ip, uint16 steamPort, uint16 gamePort,
+    uint16 queryPort, EServerMode mode, const char *version)
+{
+    // Do not pin steamclient across the engine's preliminary Steam shutdown.
+    // Its file writer must still be alive when the server creates its pipe.
+    static std::once_flag installed;
+    std::call_once(installed, []
+    {
+        char path[4096];
+        InstallSteamClientProxy(Platform::SteamClientPath(path, sizeof(path)) ? path : "steamclient.so");
+    });
+    return Og_SteamInternal_GameServer_Init(ip, steamPort, gamePort, queryPort, mode, version);
+}
+#endif
+
+void SteamHookInstall(bool dedicated)
+{
+    AppId::Init();
+
+    // no need to write steam_appid.txt, the env var takes precedence
+    Platform::SetEnvVar("SteamAppId", std::to_string(AppId::GetOverride()).c_str());
+
+    // load steam api and don't free it so our hooks persist
+    void *steamApi = Platform::LoadDynamicLibrary(STEAM_API_LIB);
+    if (!steamApi)
+    {
+        Platform::Error("Could not load steam_api");
+    }
+
     // see if we should write funchook logs to file
     if (GetConfig().m_logOutput == LogOutputFile)
     {
@@ -2529,8 +2599,32 @@ void SteamHookInstall(bool dedicated)
         funchook_set_debug_file("gc_log.txt");
     }
 
-    // hook for steamclient proxy
-    INLINE_HOOK(CreateInterface);
+#if defined(__linux__)
+    auto pSteamInternal_GameServer_Init = Platform::GetSymbol(steamApi, "SteamInternal_GameServer_Init");
+    if (dedicated && pSteamInternal_GameServer_Init)
+    {
+        INLINE_HOOK(SteamInternal_GameServer_Init);
+    }
+    else
+#endif
+    {
+        if (!InitializeSteamAPI(steamApi, dedicated))
+        {
+            Platform::Error("Steam initialization failed. Please try the following steps:\n"
+                            "- Ensure that Steam is running.\n"
+                            "- Restart Steam and try again.\n"
+                            "- Verify that you have launched app %u through Steam at least once.",
+                AppId::GetOverride());
+        }
+
+        uint8_t steamClientPath[4096]; // wchar_t on Windows
+        if (!Platform::SteamClientPath(steamClientPath, sizeof(steamClientPath)))
+        {
+            Platform::Error("Could not get steamclient module path");
+        }
+        ShutdownSteamAPI(steamApi, dedicated);
+        InstallSteamClientProxy(steamClientPath);
+    }
 
 #define GET_STEAM_API_FUNC_CHECKED(name) \
     void *p##name = Platform::GetSymbol(steamApi, #name); \

@@ -46,6 +46,15 @@ public:
     // default: it is a diagnostic aid, not runtime behavior.
     bool m_mmProbe{ false };
 
+    // Experimental Issue #192 NetworkingSockets probe. Off by default.
+    bool m_networkingSocketsProbe{ false };
+    // Server: keep Messages serving every peer and move one session to Sockets
+    // only after that peer offers to accept it. Probe-enabled clients answer
+    // automatically; this switch is not required on the player side.
+    bool m_networkingSocketsProbeUpgrade{};
+    bool m_networkingSocketsProbeBatchDeltas{}; // Client: pack adjacent queued SO deltas without waiting.
+    bool m_networkingSyncTrace{}; // Local timings for either versioned transport.
+
     // Optional Watch page passthrough to the Valve GC on AppID 730.
     // The local ClientGC uses the bundled tournament archive by default.
     bool m_watchPassthrough{ false };

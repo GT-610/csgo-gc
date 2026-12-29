@@ -7,11 +7,22 @@
 namespace InventorySync
 {
 constexpr uint32_t Magic = 0x534f4347; // GCOS, little endian
-constexpr uint32_t Version = 1;
+// v1 carries only the sync id. v2 appends a transport capability word, so a
+// peer that predates Sockets reports Unsupported and keeps using the legacy
+// full-subscription path instead of silently losing its inventory.
+constexpr uint32_t VersionLegacy = 1;
+constexpr uint32_t Version = 2;
 constexpr uint32_t ExtensionBytes = 20;
+// Length field counts the bytes after itself: version + id + capabilities.
+constexpr uint32_t ExtensionBytesWithCaps = 24;
 constexpr uint32_t MaxPacketBytes = 256 * 1024;
 constexpr uint32_t MaxMessages = 64;
 constexpr size_t MaxPendingBytes = 1024 * 1024;
+
+// Advertised transports. Zero means "Messages only", which is what a v1 or
+// absent extension implies.
+constexpr uint32_t TransportMessages = 1u << 0;
+constexpr uint32_t TransportSockets = 1u << 1;
 
 struct SyncId
 {
@@ -19,6 +30,12 @@ struct SyncId
     uint64_t generation{};
     bool operator==(const SyncId &) const = default;
     bool IsValid() const { return instance && generation; }
+};
+
+struct ConnectExtension
+{
+    SyncId id;
+    uint32_t transports{};
 };
 
 enum class ExtensionResult { Legacy, Supported, Unsupported, Malformed };
@@ -37,17 +54,18 @@ inline SyncId ReadId(GCMessageRead &message)
     return id;
 }
 
-inline void WriteConnectExtension(GCMessageWrite &message, SyncId id)
+inline void WriteConnectExtension(GCMessageWrite &message, SyncId id, uint32_t transports)
 {
     message.WriteUint32(Magic);
-    message.WriteUint32(ExtensionBytes);
+    message.WriteUint32(ExtensionBytesWithCaps);
     message.WriteUint32(Version);
     WriteId(message, id);
+    message.WriteUint32(transports);
 }
 
-inline ExtensionResult ReadConnectExtension(GCMessageRead &message, SyncId &id)
+inline ExtensionResult ReadConnectExtension(GCMessageRead &message, ConnectExtension &extension)
 {
-    id = {};
+    extension = {};
     if (!message.IsValid()) return ExtensionResult::Malformed;
     if (!message.Remaining()) return ExtensionResult::Legacy;
     if (message.Remaining() < 12 || message.ReadUint32() != Magic)
@@ -56,11 +74,41 @@ inline ExtensionResult ReadConnectExtension(GCMessageRead &message, SyncId &id)
     if (length < 4 || length > 1024 || length != message.Remaining())
         return ExtensionResult::Malformed;
     uint32_t version = message.ReadUint32();
+    if (version == VersionLegacy)
+    {
+        if (length != ExtensionBytes) return ExtensionResult::Malformed;
+        extension.id = ReadId(message);
+        return message.IsValid() && extension.id.IsValid() && !message.Remaining()
+            ? ExtensionResult::Supported : ExtensionResult::Malformed;
+    }
     if (version != Version) return ExtensionResult::Unsupported;
-    if (length != ExtensionBytes) return ExtensionResult::Malformed;
-    id = ReadId(message);
-    return message.IsValid() && id.IsValid() && !message.Remaining()
+    if (length != ExtensionBytesWithCaps) return ExtensionResult::Malformed;
+    extension.id = ReadId(message);
+    extension.transports = message.ReadUint32();
+    return message.IsValid() && extension.id.IsValid() && !message.Remaining()
         ? ExtensionResult::Supported : ExtensionResult::Malformed;
+}
+
+// Client -> server: this peer can accept a server-initiated Sockets connection
+// for the advertised cache generation. Sent over Messages, which both peers
+// already have, so the server never dials a client that cannot answer.
+inline GCMessageWrite BuildSocketsReady(SyncId id, uint32_t transports)
+{
+    GCMessageWrite message{ k_EMsgNetworkSocketsReady };
+    WriteId(message, id);
+    message.WriteUint32(transports);
+    return message;
+}
+
+inline bool ReadSocketsReady(GCMessageRead &message, SyncId &id, uint32_t &transports)
+{
+    id = {};
+    transports = 0;
+    if (!message.IsValid() || message.IsProtobuf()
+        || message.TypeUnmasked() != k_EMsgNetworkSocketsReady) return false;
+    id = ReadId(message);
+    transports = message.ReadUint32();
+    return message.IsValid() && id.IsValid() && !message.Remaining();
 }
 
 inline bool IsSOCacheMessage(uint32_t type)
