@@ -1086,9 +1086,9 @@ struct UpgradeNegotiation
         client.m_socketsProbe.m_bound.store(true, std::memory_order_release);
         client.SetAuthTicket(7, Ticket, sizeof(Ticket));
 
-        // A tiny valid protobuf SOCache-like payload (private frames are fine:
-        // SendHostEvent only requires protobuf + SOCache type when batching).
-        std::vector<uint8_t> delta(64, 0x2A);
+        // A real SOCache delta, so SendHostEvent takes its normal path into
+        // m_pending and charges m_pendingBytes like production inventory.
+        std::vector<uint8_t> delta = Delta(1);
         EventData hostEvent{ static_cast<int>(HostEvent::NetMessage), ServerId, delta };
         hostEvent.generation = client.m_gcEventGeneration;
 
@@ -1117,7 +1117,9 @@ struct UpgradeNegotiation
             }
             else
             {
-                client.SendMessage(delta.data(), static_cast<uint32_t>(delta.size()), std::chrono::steady_clock::now());
+                // Exercise the host-event enqueue path (m_pending/m_pendingBytes)
+                // while the worker is inside Tick.
+                client.SendHostEvent(hostEvent, std::chrono::steady_clock::now());
             }
             client.SetAuthTicket(handle, Ticket, sizeof(Ticket));
             if (handle % 5 == 0) client.ClearAuthTicket(handle);
