@@ -17,9 +17,10 @@ public:
     NetworkingSocketsProbe(const NetworkingSocketsProbe &) = delete;
     NetworkingSocketsProbe &operator=(const NetworkingSocketsProbe &) = delete;
 
+    // pauseCallbacksMs and sync are test-only diagnostics; the config file no
+    // longer exposes them. sync forces Sockets without a Messages fallback.
     void Configure(ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-        bool enabled, uint32_t pauseCallbacksMs = 0, bool singleClose = false, uint32_t redialDelayMs = 2000,
-        bool sync = false, bool upgrade = false);
+        bool enabled, uint32_t pauseCallbacksMs = 0, bool sync = false, bool upgrade = false);
     bool Start();
     void Tick();
     void Stop();
@@ -30,7 +31,6 @@ public:
     // a session to Sockets after that peer has offered to accept one.
     bool UpgradeEnabled() const { return m_upgrade; }
     bool ForcedSync() const { return m_forcedSync; }
-    bool SingleCloseEnabled() const { return m_singleClose; }
     bool NormalCallbacksPaused() const;
     static bool ShouldPauseNormalCallbacks();
 
@@ -60,7 +60,6 @@ public:
     // These queue work for the owning GC worker; they never call Steam on the caller thread.
     void ConnectToClient(uint64_t steamId, uint64_t epoch = 0, uint64_t attempt = 0);
     void DisconnectClient(uint64_t steamId);
-    void ArmSingleClose(uint64_t steamId);
     static void SetClientExpectedPeer(uint64_t steamId);
 
     // Server host <-> worker. Epoch is the auth session, not the cache revision.
@@ -130,7 +129,6 @@ private:
     void HandleConnectionStatusChanged(const StatusChange &change);
     void ProcessCommands();
     void ProcessStatusChanges();
-    void ProcessSingleClose(std::chrono::steady_clock::time_point now);
     void MaybePauseCallbacks(bool boundClose);
     int DialOptions(unsigned failures, SteamNetworkingConfigValue_t (&options)[2]) const;
     void DialClient(uint64_t steamId);
@@ -198,17 +196,9 @@ private:
     std::mutex m_statusChangeMutex;
     std::vector<StatusChange> m_statusChanges;
     std::atomic<bool> m_active{};
-    std::atomic<uint64_t> m_singleCloseArmedPeer{};
-    uint64_t m_singleRedialPeer{};
-    std::chrono::milliseconds m_singleRedialDelay{ 2000 };
     std::chrono::steady_clock::time_point m_previousPumpAt{};
-    std::chrono::steady_clock::time_point m_singleCloseAt{};
-    std::chrono::steady_clock::time_point m_singleCloseObservedAt{};
-    std::chrono::steady_clock::time_point m_singleRedialAt{};
     uint64_t m_nextSequence{};
     bool m_enabled{};
-    bool m_singleClose{};
-    bool m_singleCloseFired{};
     bool m_started{};
     bool m_stopping{};
     bool m_pauseAnnounced{};

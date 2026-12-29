@@ -176,12 +176,9 @@ public:
     template<typename... Args>
     GCWrapper(ISteamNetworkingMessages *networkingMessages,
         ISteamNetworkingSockets *networkingSockets, ISteamNetworkingUtils *networkingUtils,
-        bool socketsProbeEnabled, uint32_t pauseCallbacksMs, bool singleClose, uint32_t redialDelayMs,
-        HSteamPipe steamPipe, HSteamUser steamUser, Args &&...args)
+        bool socketsProbeEnabled, HSteamPipe steamPipe, HSteamUser steamUser, Args &&...args)
         : m_networking{ networkingMessages, networkingSockets, networkingUtils,
-            socketsProbeEnabled, pauseCallbacksMs, singleClose, redialDelayMs,
-            GetConfig().m_networkingSocketsProbeSync,
-            GetConfig().m_networkingSocketsProbeUpgrade }
+            socketsProbeEnabled, false, GetConfig().m_networkingSocketsProbeUpgrade }
         , m_gc{ std::forward<Args>(args)..., &m_networking }
         , m_steamPipe{ steamPipe }
         , m_steamUser{ steamUser }
@@ -752,10 +749,7 @@ public:
                     user, pipe, STEAMNETWORKINGUTILS_INTERFACE_VERSION))
                 : nullptr;
             auto *serverGC = new GCWrapper<ServerGC, NetworkingServer>{
-                networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled,
-                GetConfig().m_networkingSocketsProbePauseCallbacksMs,
-                GetConfig().m_networkingSocketsProbeSingleClose,
-                GetConfig().m_networkingSocketsProbeRedialDelayMs, pipe, user };
+                networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled, pipe, user };
             {
                 std::lock_guard lifecycleLock{ s_serverGCLifecycleMutex };
                 // Publish the pointer only after the wrapper is fully constructed;
@@ -785,9 +779,7 @@ public:
                     user, pipe, STEAMNETWORKINGUTILS_INTERFACE_VERSION))
                 : nullptr;
             s_clientGC = new GCWrapper<ClientGC, NetworkingClient>{
-                networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled,
-                GetConfig().m_networkingSocketsProbePauseCallbacksMs,
-                GetConfig().m_networkingSocketsProbeSingleClose, 0, pipe, user, steamId };
+                networkingMessages, networkingSockets, networkingUtils, socketsProbeEnabled, pipe, user, steamId };
             s_rconServer.RegisterClient(&s_clientGC->m_gc);
         }
     }
@@ -930,12 +922,6 @@ public:
             InventorySync::Trace("retrieve", 0, *pcubMsgSize, *punMsgType & ~ProtobufMask);
         if (m_server && *punMsgType == (k_ESOMsg_CacheSubscribed | ProtobufMask))
             InventorySync::TraceLoadout("retrieve", pubDest, *pcubMsgSize);
-        if (m_server && GetConfig().m_networkingSocketsProbe
-            && (GetConfig().m_networkingSocketsProbeSingleClose || GetConfig().m_networkingSocketsProbeSync)
-            && *punMsgType == (k_ESOMsg_CacheSubscribed | ProtobufMask))
-        {
-            Platform::Print("NetworkingServer: game retrieved SOCache subscription (%u bytes)\n", *pcubMsgSize);
-        }
         MMProbe::Observe(m_server, false, *punMsgType, pubDest, *pcubMsgSize);
 
         return k_EGCResultOK;

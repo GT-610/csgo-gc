@@ -10,13 +10,12 @@ constexpr auto FastRetryDelay = std::chrono::seconds{ 2 };
 
 NetworkingClient::NetworkingClient(ISteamNetworkingMessages *networkingMessages,
     ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-    bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose, uint32_t redialDelayMs, bool sync,
-    bool upgrade)
+    bool probeEnabled, bool sync, bool upgrade)
     : m_networkingMessages{ networkingMessages }
     , m_sessionRequest{ this, &NetworkingClient::OnSessionRequest }
     , m_sessionFailed{ this, &NetworkingClient::OnSessionFailed }
 {
-    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs, singleClose, redialDelayMs, sync, upgrade);
+    m_socketsProbe.Configure(sockets, utils, probeEnabled, 0, sync, upgrade);
     m_batchDeltas = m_socketsProbe.SyncEnabled() && GetConfig().m_networkingSocketsProbeBatchDeltas;
 }
 
@@ -315,7 +314,7 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
             if (m_cacheRevision) RequestResync("server reported a missing baseline");
             return true;
         }
-        if ((m_socketsProbe.SyncEnabled() || m_socketsProbe.SingleCloseEnabled())
+        if (m_socketsProbe.SyncEnabled()
             && status.revision == m_cacheRevision && m_cacheRevision)
         {
             Platform::Print("NetworkingClient: received matching %s status (transport generation %llu, cache instance %llu, cache generation %llu, revision %llu)\n",
@@ -340,12 +339,11 @@ bool NetworkingClient::HandleMessage(SharedGC *gc, uint64_t steamId, GCMessageRe
         }
         m_cacheRevision = status.revision;
         InventorySync::Trace("ack", m_cacheRevision);
-        if (m_socketsProbe.SyncEnabled() || m_socketsProbe.SingleCloseEnabled())
+        if (m_socketsProbe.SyncEnabled())
         {
             Platform::Print("NetworkingClient: received %s ACK (transport generation %llu, cache instance %llu, cache generation %llu, revision %llu)\n",
                 m_socketsProbe.SyncEnabled() ? "Sockets" : "Messages", m_transportGeneration,
                 m_cacheSyncId.instance, m_cacheSyncId.generation, m_cacheRevision);
-            if (m_cacheRevision == 1) m_socketsProbe.ArmSingleClose(steamId);
         }
         if (UseSockets())
         {

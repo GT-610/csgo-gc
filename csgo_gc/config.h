@@ -48,21 +48,12 @@ public:
 
     // Experimental Issue #192 NetworkingSockets probe. Off by default.
     bool m_networkingSocketsProbe{ false };
-    bool m_networkingSocketsProbeSync{}; // Both peers must opt in. No Messages fallback.
     // Server: keep Messages serving every peer and move one session to Sockets
     // only after that peer offers to accept it. Probe-enabled clients answer
     // automatically; this switch is not required on the player side.
     bool m_networkingSocketsProbeUpgrade{};
     bool m_networkingSocketsProbeBatchDeltas{}; // Client: pack adjacent queued SO deltas without waiting.
-    bool m_networkingSocketsProbeDropFirstSnapshot{}; // Server fault injection before validation.
-    std::string m_networkingSocketsProbeDeltaFault; // Server only: before_validation, drop_ack, before_ack.
-    uint32_t m_networkingSocketsProbeDeltaFaultCount{ 1 };
     bool m_networkingSyncTrace{}; // Local timings for either versioned transport.
-    uint32_t m_networkingSocketsProbePauseCallbacksMs{};
-    bool m_networkingSocketsProbePauseOnClose{}; // Move the one-shot client pause to a bound socket loss.
-    bool m_networkingSocketsProbeSingleClose{};
-    uint32_t m_networkingSocketsProbeRedialDelayMs{ 2000 }; // Server: first sync retry or single-close.
-    uint32_t m_networkingSocketsProbeRedialTimeoutMs{}; // Server: first sync retry only; 0 keeps SDK defaults.
 
     // Optional Watch page passthrough to the Valve GC on AppID 730.
     // The local ClientGC uses the bundled tournament archive by default.

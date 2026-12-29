@@ -31,22 +31,13 @@ static uint64_t NewInstanceId()
 
 NetworkingServer::NetworkingServer(ISteamNetworkingMessages *networkingMessages,
     ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-    bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose, uint32_t redialDelayMs, bool sync,
-    bool upgrade)
+    bool probeEnabled, bool sync, bool upgrade)
     : m_networkingMessages{ networkingMessages }
     , m_instance{ NewInstanceId() }
     , m_sessionRequest{ this, &NetworkingServer::OnSessionRequest }
     , m_sessionFailed{ this, &NetworkingServer::OnSessionFailed }
 {
-    m_socketsProbe.Configure(sockets, utils, probeEnabled, pauseCallbacksMs, singleClose, redialDelayMs, sync, upgrade);
-    if (m_socketsProbe.SyncEnabled())
-    {
-        const auto &fault = GetConfig().m_networkingSocketsProbeDeltaFault;
-        if (fault == "before_validation") m_deltaFault = DeltaFault::BeforeValidation;
-        else if (fault == "drop_ack") m_deltaFault = DeltaFault::DropAck;
-        else if (fault == "before_ack") m_deltaFault = DeltaFault::BeforeAck;
-        m_deltaFaultCount = std::min(GetConfig().m_networkingSocketsProbeDeltaFaultCount, 32u);
-    }
+    m_socketsProbe.Configure(sockets, utils, probeEnabled, 0, sync, upgrade);
 }
 
 uint64_t NetworkingServer::TransportGeneration(uint64_t steamId) const
@@ -154,19 +145,6 @@ void NetworkingServer::DrainSockets(SharedGC &gc)
         const auto size = static_cast<uint32_t>(event.payload.size());
         GCMessageRead message{ 0, event.payload.data(), size };
         if (!message.IsValid()) continue;
-        if (message.TypeMasked() == k_EMsgNetworkInventoryBatch && !session.cacheReady
-            && !m_droppedSnapshot && GetConfig().m_networkingSocketsProbeDropFirstSnapshot)
-        {
-            InventorySync::Batch batch;
-            if (InventorySync::ReadBatch(message, batch) && batch.id == session.cacheSyncId && batch.full)
-            {
-                m_droppedSnapshot = true;
-                Platform::Print("NetworkingServer: dropping first Sockets snapshot before validation handle=%u generation=%llu revision=%llu\n",
-                    event.handle, session.cacheSyncId.generation, session.cacheRevision);
-                InterruptSocket(event.peer, session);
-                continue;
-            }
-        }
         if (HandleIncomingMessage(event.peer, event.payload.data(), size))
             gc.PostToGC(GCEvent::NetMessage, event.peer, event.payload.data(), size, session.cacheSyncId.generation);
     }
@@ -461,12 +439,6 @@ void NetworkingServer::SendStatus(uint64_t steamId, ClientSession &session, Stat
         return;
     }
     const auto result = SendToUser(Op::Status, steamId, message.Data(), message.Size(), NetMessageSendFlags);
-    if (m_socketsProbe.SingleCloseEnabled())
-    {
-        Platform::Print("NetworkingServer: Messages status for %llu (transport generation %llu, cache instance %llu, cache generation %llu, revision %llu, ready %d, recovery pending %d, send result %d)\n",
-            steamId, session.transportGeneration, session.cacheSyncId.instance, session.cacheSyncId.generation,
-            session.cacheRevision, int(session.cacheReady), int(session.transportRecoveryPending), static_cast<int>(result));
-    }
     if (result == k_EResultNoConnection || result == k_EResultConnectFailed)
     {
         // A peer close need not post a callback. Let the next CONNECT restart

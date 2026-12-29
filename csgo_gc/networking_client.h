@@ -18,10 +18,9 @@ class NetworkingClient : public GCWorkerService
 public:
     NetworkingClient(ISteamNetworkingMessages *networkingMessages,
         ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-        bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000,
-        bool sync = false, bool upgrade = false);
+        bool probeEnabled, bool sync = false, bool upgrade = false);
     explicit NetworkingClient(ISteamNetworkingMessages *networkingMessages)
-        : NetworkingClient(networkingMessages, nullptr, nullptr, false, 0) {}
+        : NetworkingClient(networkingMessages, nullptr, nullptr, false) {}
 
     void SetNetworkingMessages(ISteamNetworkingMessages *networkingMessages);
     void Update(ClientGC *gc, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());

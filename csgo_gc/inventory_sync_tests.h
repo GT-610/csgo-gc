@@ -234,8 +234,8 @@ struct Fixture
 static bool SocketsModeNeverFallsBackToMessages()
 {
     TestSteamNetworkingMessages wire;
-    NetworkingServer server{ &wire, nullptr, nullptr, true, 0, false, 2000, true };
-    NetworkingClient client{ &wire, nullptr, nullptr, true, 0, false, 2000, true };
+    NetworkingServer server{ &wire, nullptr, nullptr, true, true, false };
+    NetworkingClient client{ &wire, nullptr, nullptr, true, true, false };
     server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
     const auto id = server.CacheSyncId(ClientId);
     const auto transport = server.TransportGeneration(ClientId);
@@ -415,7 +415,7 @@ struct SocketRecovery
     {
         using Probe = NetworkingSocketsProbe;
         Probe server{ Probe::Role::Server };
-        server.Configure(nullptr, nullptr, true, 0, false, 2000, true);
+        server.Configure(nullptr, nullptr, true, 0, true);
         SteamNetworkingConfigValue_t options[2]{};
         if (server.DialOptions(1, options) != 1) return false;
         server.m_redialTimeoutMs = 20000;
@@ -424,11 +424,11 @@ struct SocketRecovery
             || options[0].m_eValue != k_ESteamNetworkingConfig_Callback_ConnectionStatusChanged
             || !options[0].m_val.m_ptr || options[1].m_eValue != k_ESteamNetworkingConfig_TimeoutInitial
             || options[1].m_val.m_int32 != 20000) return false;
-        server.Configure(nullptr, nullptr, true, 0, false, 2000, false);
+        server.Configure(nullptr, nullptr, true, 0, false);
         if (server.DialOptions(1, options) != 1) return false;
 
         Probe client{ Probe::Role::Client };
-        client.Configure(nullptr, nullptr, true, 5000, false, 2000, true);
+        client.Configure(nullptr, nullptr, true, 5000, true);
         client.m_pauseOnClose = true;
         client.MaybePauseCallbacks(false);
         const bool initial = client.m_pauseStarted;
@@ -442,7 +442,7 @@ struct SocketRecovery
     static bool PackQueuedDeltas()
     {
         TestSteamNetworkingMessages unused;
-        NetworkingClient client{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        NetworkingClient client{ &unused, nullptr, nullptr, true, true, false };
         client.m_serverSteamId = ServerId;
         client.m_cacheSyncId = { 42, 1 };
         client.m_waitingSnapshot = true;
@@ -517,7 +517,7 @@ struct SocketRecovery
         using Type = Probe::EventType;
         using namespace std::chrono_literals;
         TestSteamNetworkingMessages unused;
-        NetworkingServer server{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        NetworkingServer server{ &unused, nullptr, nullptr, true, true, false };
         ServerGC gc;
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
         server.m_deltaFault = fault;
@@ -611,8 +611,8 @@ struct SocketRecovery
         using Probe = NetworkingSocketsProbe;
         TestSteamNetworkingMessages unused;
         TestSteamNetworkingSockets wire;
-        NetworkingClient client{ &unused, &wire, nullptr, true, 0, false, 2000, true };
-        NetworkingServer server{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        NetworkingClient client{ &unused, &wire, nullptr, true, true, false };
+        NetworkingServer server{ &unused, nullptr, nullptr, true, true, false };
         ServerGC gc;
         auto now = std::chrono::steady_clock::now();
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket), now);
@@ -720,7 +720,7 @@ struct SocketRecovery
         using Probe = NetworkingSocketsProbe;
         TestSteamNetworkingSockets wire;
         Probe probe{ Probe::Role::Server };
-        probe.Configure(&wire, nullptr, true, 0, false, 2000, true);
+        probe.Configure(&wire, nullptr, true, 0, true);;
         probe.ConnectToClient(ClientId, 1);
         probe.ProcessCommands();
         probe.ServiceSync(std::chrono::steady_clock::now());
@@ -762,7 +762,7 @@ struct SocketRecovery
         using Probe = NetworkingSocketsProbe;
         TestSteamNetworkingMessages unused;
         TestSteamNetworkingSockets wire;
-        NetworkingServer server{ &unused, &wire, nullptr, true, 0, false, 2000, true };
+        NetworkingServer server{ &unused, &wire, nullptr, true, true, false };
         auto &probe = server.m_socketsProbe;
         ServerGC gc;
         constexpr unsigned peers = 32;
@@ -818,7 +818,7 @@ struct SocketRecovery
     static bool LateDeltaStatus()
     {
         TestSteamNetworkingMessages unused;
-        NetworkingClient client{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        NetworkingClient client{ &unused, nullptr, nullptr, true, true, false };
         const InventorySync::SyncId id{ 42, 1 };
         client.SetAuthTicket(1, Ticket, sizeof(Ticket));
         client.ApplyTicketChanges();
@@ -856,7 +856,7 @@ struct SocketRecovery
         using Probe = NetworkingSocketsProbe;
         using namespace std::chrono_literals;
         TestSteamNetworkingMessages unused;
-        NetworkingServer server{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        NetworkingServer server{ &unused, nullptr, nullptr, true, true, false };
         ServerGC gc;
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
         auto &probe = server.m_socketsProbe;
@@ -931,7 +931,7 @@ struct SocketRecovery
 
         // A Sockets redial is not a new login. Keep the acknowledged envelope
         // once so a same-cache handshake can replay it for a duplicate ACK.
-        NetworkingClient client{ &unused, nullptr, nullptr, true, 0, false, 2000, true };
+        NetworkingClient client{ &unused, nullptr, nullptr, true, true, false };
         client.m_serverSteamId = ServerId;
         client.m_cacheSyncId = id;
         client.m_inFlight = { 7, 8, 9 };
@@ -1078,7 +1078,7 @@ struct UpgradeNegotiation
     {
         TestSteamNetworkingMessages wire;
         TestSteamNetworkingSockets sockets;
-        NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        NetworkingClient client{ &wire, &sockets, nullptr, true, false, true };
         client.m_serverSteamId = ServerId;
         client.m_cacheSyncId = { 77, 1 };
         client.m_socketsProbe.m_clientConnection = 1;
@@ -1144,7 +1144,7 @@ struct UpgradeNegotiation
     {
         TestSteamNetworkingMessages wire;
         TestSteamNetworkingSockets sockets;
-        NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        NetworkingServer server{ &wire, &sockets, nullptr, true, false, true };
         ServerGC gc;
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
         AdvanceServerPasses(server);
@@ -1186,7 +1186,7 @@ struct UpgradeNegotiation
         TestSteamNetworkingMessages wire;
         TestSteamNetworkingSockets sockets;
         sockets.dialFails = true;
-        NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        NetworkingServer server{ &wire, &sockets, nullptr, true, false, true };
         ServerGC gc;
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
         auto &probe = server.m_socketsProbe;
@@ -1210,7 +1210,7 @@ struct UpgradeNegotiation
     {
         TestSteamNetworkingMessages wire;
         TestSteamNetworkingSockets sockets;
-        NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        NetworkingServer server{ &wire, &sockets, nullptr, true, false, true };
         ServerGC gc;
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
         auto &probe = server.m_socketsProbe;
@@ -1234,7 +1234,7 @@ struct UpgradeNegotiation
     static bool AcceptsMessagesSessionInUpgrade()
     {
         TestSteamNetworkingMessages wire;
-        NetworkingClient client{ &wire, nullptr, nullptr, true, 0, false, 2000, false, false };
+        NetworkingClient client{ &wire, nullptr, nullptr, true, false, false };
         SteamNetworkingIdentity serverIdentity;
         CSteamID gsSteamId{ 90100000000000001ull };
         serverIdentity.SetSteamID(gsSteamId);
@@ -1251,7 +1251,7 @@ struct UpgradeNegotiation
     static bool ClientAnswersWithProbeOnly()
     {
         TestSteamNetworkingMessages wire;
-        NetworkingClient client{ &wire, nullptr, nullptr, true, 0, false, 2000, false, false };
+        NetworkingClient client{ &wire, nullptr, nullptr, true, false, false };
         client.SetAuthTicket(1, Ticket, sizeof(Ticket));
         client.ApplyTicketChanges();
         const InventorySync::SyncId id{ 42, 1 };
@@ -1279,7 +1279,7 @@ struct UpgradeNegotiation
     using namespace std::chrono_literals;
     TestSteamNetworkingMessages wire;
     TestSteamNetworkingSockets sockets;
-    NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+    NetworkingServer server{ &wire, &sockets, nullptr, true, false, true };
     server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
     AdvanceServerPasses(server);
     auto &probe = server.m_socketsProbe;
@@ -1318,7 +1318,7 @@ struct UpgradeNegotiation
     {
         TestSteamNetworkingMessages wire;
         TestSteamNetworkingSockets sockets;
-        NetworkingServer server{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        NetworkingServer server{ &wire, &sockets, nullptr, true, false, true };
         ServerGC gc;
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
         auto &probe = server.m_socketsProbe;
@@ -1348,7 +1348,7 @@ struct UpgradeNegotiation
     static bool CancelAuthBlocksSendsUntilApplied()
     {
         TestSteamNetworkingMessages wire;
-        NetworkingClient client{ &wire, nullptr, nullptr, true, 0, false, 2000, false, true };
+        NetworkingClient client{ &wire, nullptr, nullptr, true, false, true };
         client.SetAuthTicket(1, Ticket, sizeof(Ticket));
         client.ApplyTicketChanges();
         client.m_tickets[1].steamId = ServerId;
@@ -1392,7 +1392,7 @@ struct UpgradeNegotiation
         {
             TestSteamNetworkingMessages wire;
             TestSteamNetworkingSockets sockets;
-            NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+            NetworkingClient client{ &wire, &sockets, nullptr, true, false, true };
             client.SetAuthTicket(1, Ticket, sizeof(Ticket));
             client.ApplyTicketChanges();
             client.ClearAuthTicket(1);
@@ -1416,7 +1416,7 @@ struct UpgradeNegotiation
         {
             TestSteamNetworkingMessages wire;
             TestSteamNetworkingSockets sockets;
-            NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+            NetworkingClient client{ &wire, &sockets, nullptr, true, false, true };
             client.SetAuthTicket(1, Ticket, sizeof(Ticket));
             client.ApplyTicketChanges();
             client.m_tickets[1].steamId = ServerId;
@@ -1441,7 +1441,7 @@ struct UpgradeNegotiation
     {
         TestSteamNetworkingMessages wire;
         TestSteamNetworkingSockets sockets;
-        NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        NetworkingClient client{ &wire, &sockets, nullptr, true, false, true };
         client.SetAuthTicket(1, Ticket, sizeof(Ticket));
         client.ApplyTicketChanges();
         client.m_tickets[1].steamId = ServerId;
@@ -1470,7 +1470,7 @@ struct UpgradeNegotiation
     {
         TestSteamNetworkingMessages wire;
         TestSteamNetworkingSockets sockets;
-        NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        NetworkingClient client{ &wire, &sockets, nullptr, true, false, true };
         client.SetAuthTicket(1, Ticket, sizeof(Ticket));
         client.ApplyTicketChanges();
         client.m_tickets[1].steamId = ServerId;
@@ -1521,7 +1521,7 @@ struct UpgradeNegotiation
     {
         TestSteamNetworkingMessages wire;
         TestSteamNetworkingSockets sockets;
-        NetworkingClient client{ &wire, &sockets, nullptr, true, 0, false, 2000, false, true };
+        NetworkingClient client{ &wire, &sockets, nullptr, true, false, true };
         client.SetAuthTicket(1, Ticket, sizeof(Ticket));
         client.ApplyTicketChanges();
         client.m_tickets[1].steamId = ServerId;
@@ -1590,7 +1590,7 @@ struct UpgradeNegotiation
         using Probe = NetworkingSocketsProbe;
         TestSteamNetworkingSockets wire;
         Probe probe{ Probe::Role::Server };
-        probe.Configure(&wire, nullptr, true, 0, false, 2000, true);
+        probe.Configure(&wire, nullptr, true, 0, true);;
         probe.m_serverConnections[ClientId] = 1;
         probe.m_serverPeers[1] = ClientId;
         probe.m_dials[ClientId] = { 1 };
@@ -1612,7 +1612,7 @@ struct UpgradeNegotiation
     static bool ControlFramesOutrankPayloads()
     {
         TestSteamNetworkingMessages wire;
-        NetworkingServer server{ &wire, nullptr, nullptr, true, 0, false, 2000, true };
+        NetworkingServer server{ &wire, nullptr, nullptr, true, true, false };
         server.ClientConnected(ClientId, Ticket, sizeof(Ticket));
         auto &session = server.m_clients.at(ClientId);
         session.socket = 7;

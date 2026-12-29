@@ -16,10 +16,9 @@ class NetworkingServer : public GCWorkerService
 public:
     NetworkingServer(ISteamNetworkingMessages *networkingMessages,
         ISteamNetworkingSockets *sockets, ISteamNetworkingUtils *utils,
-        bool probeEnabled, uint32_t pauseCallbacksMs, bool singleClose = false, uint32_t redialDelayMs = 2000,
-        bool sync = false, bool upgrade = false);
+        bool probeEnabled, bool sync = false, bool upgrade = false);
     explicit NetworkingServer(ISteamNetworkingMessages *networkingMessages)
-        : NetworkingServer(networkingMessages, nullptr, nullptr, false, 0) {}
+        : NetworkingServer(networkingMessages, nullptr, nullptr, false) {}
 
     void ReceiveMessages(SharedGC &gc);
     bool ReceiveMessage(SteamNetworkingMessage_t *&message);
@@ -97,7 +96,6 @@ private:
         return m_socketsProbe.ForcedSync() || session.transport == Transport::Sockets;
     }
     EResult SendControl(uint64_t steamId, const ClientSession &session, const GCMessageWrite &message);
-    bool m_droppedSnapshot{};
     DeltaFault m_deltaFault{};
     uint32_t m_deltaFaultCount{};
     void InterruptSocket(uint64_t steamId, ClientSession &session);
