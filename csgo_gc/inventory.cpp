@@ -14,6 +14,44 @@
 constexpr const char *InventoryFilePath = "csgo_gc/inventory.txt";
 constexpr uint64_t StatsSubscriptionCycleSeconds = 30ull * 24 * 60 * 60;
 
+// m_items is an unordered_map whose iteration order depends on the standard
+// library and insertion order. With libstdc++ (Linux), writing m_items in
+// iteration order and re-inserting that file order on the next launch reverses
+// the iteration order on every launch (MSVC happens to keep it stable). The
+// client walks the SOCache subscription in order and later items overwrite
+// m_LoadoutItems for an already-claimed slot, so an alternating order makes
+// conflicting equipped states flip between a skin and a default item across
+// launches. Persist and publish items in one canonical ID order instead.
+static std::vector<const CSOEconItem *> SortedInventoryItems(const ItemMap &items)
+{
+    std::vector<const CSOEconItem *> sorted;
+    sorted.reserve(items.size());
+    for (const auto &pair : items)
+    {
+        sorted.push_back(&pair.second);
+    }
+
+    std::sort(sorted.begin(), sorted.end(), [](const CSOEconItem *left, const CSOEconItem *right) {
+        return left->id() < right->id();
+    });
+    return sorted;
+}
+
+static std::vector<CSOEconItem *> SortedMutableInventoryItems(ItemMap &items)
+{
+    std::vector<CSOEconItem *> sorted;
+    sorted.reserve(items.size());
+    for (auto &pair : items)
+    {
+        sorted.push_back(&pair.second);
+    }
+
+    std::sort(sorted.begin(), sorted.end(), [](const CSOEconItem *left, const CSOEconItem *right) {
+        return left->id() < right->id();
+    });
+    return sorted;
+}
+
 static std::optional<uint64_t> StorageReference(const CSOEconItem &item,
     const ItemSchema &schema);
 
@@ -717,11 +755,10 @@ bool Inventory::WriteToFile() const
     {
         KeyValue &itemsKey = inventoryKey.AddSubkey("items");
 
-        for (const auto &pair : m_items)
+        for (const CSOEconItem *item : SortedInventoryItems(m_items))
         {
-            const CSOEconItem &item = pair.second;
-            KeyValue &itemKey = itemsKey.AddSubkey(std::to_string(HighItemId(item.id())));
-            WriteItem(itemKey, item);
+            KeyValue &itemKey = itemsKey.AddSubkey(std::to_string(HighItemId(item->id())));
+            WriteItem(itemKey, *item);
         }
     }
 
@@ -733,8 +770,17 @@ bool Inventory::WriteToFile() const
 
     {
         KeyValue &seasonalOperationsKey = inventoryKey.AddSubkey("seasonal_operations");
+        std::vector<uint32_t> seasonValues;
+        seasonValues.reserve(m_seasonalOperations.size());
         for (const auto &[seasonValue, operation] : m_seasonalOperations)
         {
+            seasonValues.push_back(seasonValue);
+        }
+        std::sort(seasonValues.begin(), seasonValues.end());
+
+        for (uint32_t seasonValue : seasonValues)
+        {
+            const CSOAccountSeasonalOperation &operation = m_seasonalOperations.at(seasonValue);
             KeyValue &operationKey = seasonalOperationsKey.AddSubkey(std::to_string(seasonValue));
             if (operation.has_tier_unlocked())
             {
@@ -872,22 +918,21 @@ void Inventory::BuildCacheSubscription(CMsgSOCacheSubscribed &message, bool serv
         CMsgSOCacheSubscribed_SubscribedType *object = message.add_objects();
         object->set_type_id(SOTypeItem);
 
-        for (const auto &pair : m_items)
+        for (const CSOEconItem *item : SortedInventoryItems(m_items))
         {
-            const CSOEconItem &item = pair.second;
-            if (server && !item.equipped_state_size())
+            if (server && !item->equipped_state_size())
             {
                 continue;
             }
-            if (!server && StorageReference(item, m_itemSchema).has_value())
+            if (!server && StorageReference(*item, m_itemSchema).has_value())
             {
                 continue;
             }
 
-            object->add_object_data(item.SerializeAsString());
+            object->add_object_data(item->SerializeAsString());
             if (!server)
             {
-                m_clientCacheItemIds.insert(item.id());
+                m_clientCacheItemIds.insert(item->id());
             }
         }
     }
@@ -906,10 +951,16 @@ void Inventory::BuildCacheSubscription(CMsgSOCacheSubscribed &message, bool serv
     {
         CMsgSOCacheSubscribed_SubscribedType *object = message.add_objects();
         object->set_type_id(SOTypeAccountSeasonalOperation);
-        for (const auto &entry : m_seasonalOperations)
+        std::vector<uint32_t> seasonValues;
+        seasonValues.reserve(m_seasonalOperations.size());
+        for (const auto &[seasonValue, operation] : m_seasonalOperations)
         {
-            const CSOAccountSeasonalOperation &operation = entry.second;
-            object->add_object_data(operation.SerializeAsString());
+            seasonValues.push_back(seasonValue);
+        }
+        std::sort(seasonValues.begin(), seasonValues.end());
+        for (uint32_t seasonValue : seasonValues)
+        {
+            object->add_object_data(m_seasonalOperations.at(seasonValue).SerializeAsString());
         }
     }
 
@@ -962,18 +1013,17 @@ std::vector<CMsgSOSingleObject> Inventory::LoadCasketContents(uint64_t casketId)
         return creates;
     }
 
-    for (const auto &pair : m_items)
+    for (const CSOEconItem *item : SortedInventoryItems(m_items))
     {
-        const CSOEconItem &item = pair.second;
-        std::optional<uint64_t> storageId = StorageReference(item, m_itemSchema);
+        std::optional<uint64_t> storageId = StorageReference(*item, m_itemSchema);
         if (!storageId || *storageId != casketId
-            || m_clientCacheItemIds.contains(item.id()))
+            || m_clientCacheItemIds.contains(item->id()))
         {
             continue;
         }
 
         CMsgSOSingleObject &create = creates.emplace_back();
-        ToSingleObject(create, item);
+        ToSingleObject(create, *item);
     }
     return creates;
 }
@@ -1090,9 +1140,9 @@ bool Inventory::EquipItem(uint64_t itemId, uint32_t classId, uint32_t slotId, bo
         if (swap && previousSlot && *previousSlot != slotId)
         {
             bool movedDisplacedItem = false;
-            for (auto &pair : m_items)
+            for (CSOEconItem *candidate : SortedMutableInventoryItems(m_items))
             {
-                CSOEconItem &item = pair.second;
+                CSOEconItem &item = *candidate;
                 if (EquippedSlotForClass(item, classId) == slotId)
                 {
                     SetEquippedStateForClass(item, classId, *previousSlot);
@@ -2302,9 +2352,9 @@ static MusicKit::AttributeValues ReadKillEaterAttributes(const ItemSchema &itemS
 
 uint64_t Inventory::EquippedStatTrakMusicKitItemId() const
 {
-    for (const auto &pair : m_items)
+    for (const CSOEconItem *candidate : SortedInventoryItems(m_items))
     {
-        const CSOEconItem &item = pair.second;
+        const CSOEconItem &item = *candidate;
         if (!IsEquippedMusicKitItem(item))
         {
             continue;
@@ -3350,9 +3400,9 @@ void Inventory::UnequipSlotForClass(uint32_t classId, uint32_t slotId,
     CMsgSOMultipleObjects &update)
 {
     // check non default items first
-    for (auto &pair : m_items)
+    for (CSOEconItem *candidate : SortedMutableInventoryItems(m_items))
     {
-        CSOEconItem &item = pair.second;
+        CSOEconItem &item = *candidate;
 
         bool modified = false;
 
@@ -3360,7 +3410,7 @@ void Inventory::UnequipSlotForClass(uint32_t classId, uint32_t slotId,
         {
             if (it->new_class() == classId && it->new_slot() == slotId)
             {
-                Platform::Print("Unequip %llu class %d slot %d\n", pair.first, classId, slotId);
+                Platform::Print("Unequip %llu class %d slot %d\n", item.id(), classId, slotId);
 
                 it = item.mutable_equipped_state()->erase(it);
                 modified = true;
