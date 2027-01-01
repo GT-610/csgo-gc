@@ -1376,6 +1376,128 @@ static bool InventoryPersistenceProtectsFiles()
     return preserved && validEmptyInventory;
 }
 
+static bool InventoryPersistenceOrderIsCanonical()
+{
+    constexpr uint64_t SteamId = 76561197960265729ull;
+    constexpr const char *InventoryPath = "csgo_gc/inventory.txt";
+    constexpr uint32_t HighItemIds[] = { 12, 3, 25, 1, 40, 7 };
+    constexpr uint32_t SortedHighItemIds[] = { 1, 3, 7, 12, 25, 40 };
+
+    TestFilesystem::RemoveFile(InventoryPath);
+    if (!TestFilesystem::MakeDirectory("csgo_gc"))
+    {
+        return false;
+    }
+
+    auto writeUnsortedFixture = [&]() {
+        KeyValue root{ "inventory" };
+        root.AddNumber("format_version", 1);
+        KeyValue &items = root.AddSubkey("items");
+        for (uint32_t highItemId : HighItemIds)
+        {
+            KeyValue &item = items.AddSubkey(std::to_string(highItemId));
+            item.AddNumber("inventory", 1073741824u + highItemId);
+            item.AddNumber("def_index", 7 + highItemId);
+            item.AddNumber("quality", 9);
+            item.AddNumber("origin", 3);
+            item.AddNumber("rarity", 6);
+            // Deliberate slot conflict between two items so that subscription
+            // order decides which one the client reports as equipped.
+            KeyValue &equipped = item.AddSubkey("equipped_state");
+            equipped.AddNumber("2", highItemId <= 7 ? 0 : 1);
+        }
+        return root.WriteToFile(InventoryPath);
+    };
+
+    auto subscriptionItemIds = [](Inventory &inventory) {
+        std::vector<uint64_t> ids;
+        CMsgSOCacheSubscribed message;
+        inventory.BuildCacheSubscription(message, false);
+        for (const CMsgSOCacheSubscribed_SubscribedType &object : message.objects())
+        {
+            if (object.type_id() != SOTypeItem)
+            {
+                continue;
+            }
+            for (const std::string &data : object.object_data())
+            {
+                CSOEconItem item;
+                if (!item.ParseFromString(data))
+                {
+                    return std::vector<uint64_t>{};
+                }
+                ids.push_back(item.id());
+            }
+        }
+        return ids;
+    };
+
+    bool valid = writeUnsortedFixture();
+    std::string firstSavedFile;
+    std::vector<uint64_t> expectedIds;
+
+    for (int launch = 0; launch < 6 && valid; ++launch)
+    {
+        if (launch > 0 && launch % 2 == 0)
+        {
+            // Restore the exact original backup before every launch, just as
+            // players restoring a saved inventory.txt do.
+            valid &= writeUnsortedFixture();
+        }
+        if (!valid)
+        {
+            break;
+        }
+
+        Inventory inventory{ SteamId };
+        valid &= inventory.Save();
+        if (!valid)
+        {
+            break;
+        }
+
+        const std::string savedText = LoadFile(InventoryPath);
+        std::vector<uint64_t> ids = subscriptionItemIds(inventory);
+
+        if (launch == 0)
+        {
+            firstSavedFile = savedText;
+            for (uint32_t highItemId : SortedHighItemIds)
+            {
+                expectedIds.push_back((static_cast<uint64_t>(highItemId) << 32)
+                    | (SteamId & 0xffffffffu));
+            }
+        }
+        else
+        {
+            valid &= savedText == firstSavedFile && ids == expectedIds;
+        }
+
+        KeyValue parsed{ "inventory" };
+        valid &= parsed.ParseFromFile(InventoryPath);
+        const KeyValue *itemsKey = valid ? parsed.GetSubkey("items") : nullptr;
+        valid &= itemsKey
+            && itemsKey->SubkeyCount() == sizeof(SortedHighItemIds) / sizeof(SortedHighItemIds[0]);
+        if (valid)
+        {
+            size_t index = 0;
+            for (const KeyValue &itemKey : *itemsKey)
+            {
+                if (FromString<uint32_t>(itemKey.Name()) != SortedHighItemIds[index])
+                {
+                    valid = false;
+                    break;
+                }
+                ++index;
+            }
+        }
+    }
+
+    TestFilesystem::RemoveFile(InventoryPath);
+    TestFilesystem::RemoveDirectory("csgo_gc");
+    return valid;
+}
+
 static bool StatsSubscriptionDuplicatesKeepNewest()
 {
     constexpr uint64_t SteamId = 76561197960265729ull;
@@ -6286,6 +6408,7 @@ int main(int argc, char **argv)
         { "PlayerProfileRequestsReturnMinimalProfiles",
             PlayerProfileRequestsReturnMinimalProfiles },
         { "InventoryPersistenceProtectsFiles", InventoryPersistenceProtectsFiles },
+        { "InventoryPersistenceOrderIsCanonical", InventoryPersistenceOrderIsCanonical },
         { "StatsSubscriptionDuplicatesKeepNewest", StatsSubscriptionDuplicatesKeepNewest },
         { "LoadoutStateTransitionsPreserveClassesAndSwapSlots",
             LoadoutStateTransitionsPreserveClassesAndSwapSlots },
