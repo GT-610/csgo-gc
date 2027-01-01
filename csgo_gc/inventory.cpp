@@ -1140,9 +1140,10 @@ bool Inventory::EquipItem(uint64_t itemId, uint32_t classId, uint32_t slotId, bo
         if (swap && previousSlot && *previousSlot != slotId)
         {
             bool movedDisplacedItem = false;
-            for (CSOEconItem *candidate : SortedMutableInventoryItems(m_items))
+            const std::vector<CSOEconItem *> items = SortedMutableInventoryItems(m_items);
+            for (auto it = items.rbegin(); it != items.rend(); ++it)
             {
-                CSOEconItem &item = *candidate;
+                CSOEconItem &item = **it;
                 if (EquippedSlotForClass(item, classId) == slotId)
                 {
                     SetEquippedStateForClass(item, classId, *previousSlot);
@@ -1150,6 +1151,18 @@ bool Inventory::EquipItem(uint64_t itemId, uint32_t classId, uint32_t slotId, bo
                     movedDisplacedItem = true;
                     break;
                 }
+            }
+
+            if (movedDisplacedItem)
+            {
+                // Items are published in ascending ID order and later items
+                // overwrite an already claimed slot, so the moved item above
+                // is the one the client showed in the destination slot. Lower
+                // items with duplicate claims on the slot would otherwise
+                // survive the swap next to the new default equip and get saved
+                // back to the inventory file. UnequipSlotForClass leaves the
+                // moved item alone because it now claims *previousSlot.
+                UnequipSlotForClass(classId, slotId, update);
             }
 
             if (!movedDisplacedItem)
@@ -2352,18 +2365,20 @@ static MusicKit::AttributeValues ReadKillEaterAttributes(const ItemSchema &itemS
 
 uint64_t Inventory::EquippedStatTrakMusicKitItemId() const
 {
-    for (const CSOEconItem *candidate : SortedInventoryItems(m_items))
+    // Items are published in ascending ID order and later items overwrite an
+    // already claimed slot, so the highest-ID equipped music kit is the one
+    // the client shows. Decide from that kit alone: if it is not StatTrak, a
+    // lower-ID StatTrak kit stays hidden and must not collect MVPs.
+    const std::vector<const CSOEconItem *> items = SortedInventoryItems(m_items);
+    for (auto it = items.rbegin(); it != items.rend(); ++it)
     {
-        const CSOEconItem &item = *candidate;
+        const CSOEconItem &item = **it;
         if (!IsEquippedMusicKitItem(item))
         {
             continue;
         }
 
-        if (MusicKit::IsStatTrak(ReadKillEaterAttributes(m_itemSchema, item)))
-        {
-            return item.id();
-        }
+        return MusicKit::IsStatTrak(ReadKillEaterAttributes(m_itemSchema, item)) ? item.id() : 0;
     }
 
     return 0;
